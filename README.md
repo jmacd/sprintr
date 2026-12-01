@@ -157,6 +157,35 @@ renumbered. The verifier rejects this incorrect attribution. Use the combined
 request above for the working demonstration; do not treat split-batch resource
 or thread attribution as reliable until the exporter remaps both sides.
 
+### Open the static record browser
+
+Publish the verified combined-batch pond and its matching JSON Lines logs.
+Watertown/DataFusion supplies the records and edges; sprintr supplies the
+formatted messages. The publisher checks the address and process/thread
+identity before writing `records.parquet` and `edges.parquet`. This example
+is for a small recording: publishing and browser loading fit it in memory.
+
+```sh
+# One-time build of local browser assets (requires npm and curl).
+sh examples/rpc_graph/browser/assets.sh
+# Requires Python with pyarrow, and the binaries built above.
+python3 examples/rpc_graph/browser/publish.py "$work/query/pond" "$work/site" \
+    "$work/server.jsonl" "$work/client.jsonl"
+python3 -m http.server 8000 --bind 127.0.0.1 --directory "$work/site"
+```
+
+Visit `http://127.0.0.1:8000/`. Select server record 1: **Outgoing** leads
+to the client send, and **Incoming** leads to the client reply. The selected
+address, filters, and view live in the URL, so Back and deep links work.
+**Frequency** ranks message formats by matching record count; click a format
+to return to its timeline. Following a reference can show a record outside
+the current filters without discarding them.
+
+Only the published directory is needed at serving time. It includes the
+DuckDB-WASM worker and its matching signed Parquet extension; browser
+queries stay on the page's origin. Anyone who can access the site can
+download the whole recording, regardless of which filters are selected.
+
 ## Earlier ClickHouse navigation experiment
 
 `examples/rpc_graph/run.py` starts a loopback TCP server on an ephemeral port,

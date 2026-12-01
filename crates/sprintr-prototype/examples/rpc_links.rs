@@ -236,7 +236,7 @@ fn client(guid: NonZeroU128, addr: &str) -> io::Result<()> {
 /// not a general graph loader. Each file has an independent definition stream.
 fn read_log(
     path: &str,
-    mut visit: impl FnMut(GlobalRecordRef, &str, &Message, &Renderer, &str) -> io::Result<()>,
+    mut visit: impl FnMut(GlobalRecordRef, &str, &Message, &Renderer, &str, &str) -> io::Result<()>,
 ) -> io::Result<()> {
     let mut reader = Renderer::default();
     let mut peer = None;
@@ -244,7 +244,7 @@ fn read_log(
         let result = (|| -> io::Result<()> {
             let raw = line?;
             let event: Message = serde_json::from_str(&raw)?;
-            reader.render(&event).map_err(invalid)?;
+            let body = reader.render_body(&event).map_err(invalid)?;
             let key = &event
                 .context
                 .get(origin_process.name())
@@ -286,7 +286,7 @@ fn read_log(
                 guid: *guid,
                 record,
             };
-            visit(address, name, &event, &reader, &raw)
+            visit(address, name, &event, &reader, &raw, &body)
         })();
         result.map_err(|e| io::Error::new(e.kind(), format!("{path}:{}: {e}", i + 1)))?;
     }
@@ -319,7 +319,7 @@ fn rpc_links<'a>(
 
 fn rows(path: &str) -> io::Result<()> {
     let mut out = io::stdout().lock();
-    read_log(path, |address, name, event, reader, raw| {
+    read_log(path, |address, name, event, reader, raw, _| {
         let stmt = reader
             .statement(event.attrs[STATEMENT])
             .expect("accepted statement");
@@ -340,15 +340,34 @@ fn rows(path: &str) -> io::Result<()> {
     out.flush()
 }
 
+fn display_rows(path: &str) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    read_log(path, |address, peer, event, reader, _, body| {
+        let id = event.attrs[STATEMENT];
+        let stmt = reader.statement(id).expect("accepted statement");
+        serde_json::to_writer(
+            &mut out,
+            &serde_json::json!({
+                "address": address.to_string(), "peer":peer, "guid": format!("{:032x}", address.guid),
+                "thread":address.record.thread().to_string(), "seq":address.record.sequence().to_string(),
+                "statement":id.to_string(), "ts_ns":event.timestamp, "template":stmt.msg, "message":body,
+            }),
+        )?;
+        writeln!(out)
+    })?;
+    out.flush()
+}
+
 fn main() -> io::Result<()> {
     match std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
         [cmd, log] if cmd == "server" => peer("server", log, server),
         [cmd, log, target] if cmd == "client" => peer("client", log, |guid| client(guid, target)),
         [cmd, log] if cmd == "rows" => rows(log),
+        [cmd, log] if cmd == "display" => display_rows(log),
         [cmd, logs @ ..] if cmd == "spans" && !logs.is_empty() => projection::export(logs),
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "usage: rpc_links server NEW_LOG | client NEW_LOG HOST:PORT | rows LOG | spans LOG...",
+            "usage: rpc_links server NEW_LOG | client NEW_LOG HOST:PORT | rows LOG | display LOG | spans LOG...",
         )),
     }
 }

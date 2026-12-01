@@ -823,6 +823,20 @@ impl Renderer {
 
     /// Invalid records never install definitions, claim span identities or advance a thread's sequence.
     pub fn render(&mut self, message: &Message) -> Result<String, FormatError> {
+        self.render_parts(message).map(|(text, _)| text)
+    }
+
+    /// Accept the record exactly as `render` does, returning only its formatted
+    /// message body (including literal newlines, without the timestamp or associations).
+    pub fn render_body(&mut self, message: &Message) -> Result<String, FormatError> {
+        let (text, body) = self.render_parts(message)?;
+        Ok(text[body].into())
+    }
+
+    fn render_parts(
+        &mut self,
+        message: &Message,
+    ) -> Result<(String, std::ops::Range<usize>), FormatError> {
         let (id, address) = event_identity(&message.attrs)?;
         if let Some(address) = address
             && !self.history.increases(address)
@@ -1015,7 +1029,7 @@ impl Renderer {
             statement,
             message,
             address,
-            &output[body],
+            &output[body.clone()],
             relation,
         )?;
         let exception_refs = arguments.inline_exceptions;
@@ -1057,7 +1071,7 @@ impl Renderer {
         if let Some(address) = address {
             self.history.record(address);
         }
-        Ok(output)
+        Ok((output, body))
     }
 
     fn resolve_definition<'a>(

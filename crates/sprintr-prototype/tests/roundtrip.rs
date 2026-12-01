@@ -75,6 +75,25 @@ fn positional_and_captured_roundtrip() {
     assert_eq!(name, "Ada");
 }
 
+/// Scenario: a published message contains a newline that is part of an argument.
+/// Guarantees: body-only playback preserves the whole message and reuses the
+/// statement across records, without parsing the timestamp or association text.
+#[test]
+fn rendered_body_retains_multiline_values() {
+    let mut logger = started_logger();
+    logger.with_default(|| {
+        for value in ["first\nsecond", "third"] {
+            info!("body {value:s}");
+        }
+    });
+    let mut reader = sprintr_prototype::Renderer::default();
+    let got: Vec<_> = lines(&logger.into_inner())
+        .iter()
+        .map(|m| reader.render_body(m).unwrap())
+        .collect();
+    assert_eq!(&got[1..], ["body first\nsecond", "body third"]);
+}
+
 /// Scenario: mixed implicit and explicit arguments include an AsRef-only value and a side effect.
 /// Guarantees: recording borrows strings and evaluates each expression once at the logging call.
 #[test]

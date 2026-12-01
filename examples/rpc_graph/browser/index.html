@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>RPC recording | sprintr</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header><strong>sprintr</strong><span>RPC recording</span></header>
+  <main>
+    <h1>Record browser</h1>
+    <p id="status" role="status">Loading the recording…</p>
+    <noscript>Enable JavaScript to query this recording.</noscript>
+    <fieldset id="controls" disabled>
+      <legend>Selection</legend>
+      <label>Peer <select id="peer" aria-label="Peer"></select></label>
+      <label>Message format <select id="format" aria-label="Message format"></select></label>
+      <a href="#">Reset</a>
+    </fieldset>
+    <div class="panes">
+      <section aria-label="Results">
+        <nav class="tabs" aria-label="View"><a id="timeline" href="#">Timeline</a><a id="frequency" href="#view=frequency">Frequency</a></nav>
+        <div id="results"></div>
+        <nav id="paging" aria-label="Pages"></nav>
+      </section>
+      <aside aria-label="Selected record"><h2>Record details</h2><div id="details">Select a record to see its references.</div></aside>
+    </div>
+  </main>
+  <script type="module" src="browser.js"></script>
+</body>
+</html>

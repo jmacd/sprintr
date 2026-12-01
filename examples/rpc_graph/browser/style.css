@@ -1,0 +1,38 @@
+:root {
+  color-scheme: light dark;
+  --paper: #f5f7f8; --panel: #fff; --ink: #172d36; --muted: #465e68;
+  --line: #c9d6d9; --accent: #006451; --tint: #e4f2ee;
+  font: 16px/1.5 system-ui, sans-serif;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --paper: #10191d; --panel: #18252b; --ink: #e4eeee; --muted: #abc0c5; --line: #3b5057; --accent: #83dcc7; --tint: #203d39; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--paper); color: var(--ink); }
+header, main { padding: 1rem clamp(1rem, 3vw, 3rem); }
+header { border-bottom: 1px solid var(--line); display: flex; align-items: baseline; gap: 1.25rem; background: var(--panel); }
+header strong { color: var(--accent); font: bold 1.35rem ui-monospace, monospace; }
+h1 { margin: .25em 0; font-size: 1.8rem; }
+h2 { font-size: 1.25rem; margin: 0 0 .75rem; }
+h3 { font-size: 1rem; margin: 1.4rem 0 .3rem; }
+a { color: var(--accent); text-underline-offset: .15em; }
+a:focus-visible, select:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+fieldset { display: flex; flex-wrap: wrap; align-items: end; gap: 1rem; margin: 1rem 0; padding: .6rem 1rem 1rem; }
+fieldset, section, aside { border: 1px solid var(--line); border-radius: .5rem; background: var(--panel); min-width: 0; }
+label { display: grid; gap: .15rem; min-width: 0; }
+legend, label, #status, .meta { color: var(--muted); font-size: .88rem; }
+select { max-width: 100%; padding: .3rem; font: inherit; }
+.panes { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 1rem; align-items: start; }
+section, aside { padding: 1rem; }
+.tabs, #paging { display: flex; gap: 1rem; align-items: center; }
+.tabs a { padding: .2rem .55rem; }
+.tabs [aria-current] { border-radius: .25rem; background: var(--tint); font-weight: 650; }
+.entry { border-top: 1px solid var(--line); padding: .55rem .35rem; }
+.entry[data-selected] { border-left: .25rem solid var(--accent); background: var(--tint); }
+.entry a, .message, .address { overflow-wrap: anywhere; }
+.entry a { display: block; }
+.message { white-space: pre-wrap; }
+.address, .count { font: .85em ui-monospace, monospace; }
+.meta { display: block; }
+#status[data-error] { color: var(--ink); background: var(--tint); padding: .6rem; }
+@media (max-width: 55rem) { .panes { grid-template-columns: 1fr; } }

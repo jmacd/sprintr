@@ -196,7 +196,7 @@ fn resource_spans(path: &str) -> io::Result<ResourceSpans> {
     let mut resource = None;
     let mut threads = BTreeMap::new();
     let mut seen = BTreeSet::new();
-    read_log(path, |address, peer, event, reader, _| {
+    read_log(path, |address, peer, event, reader, _, _| {
         resource.get_or_insert_with(|| Resource {
             attributes: vec![
                 text("log.guid", format!("{:032x}", address.guid)),
