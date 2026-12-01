@@ -354,6 +354,11 @@ pub enum BorrowedArgument<'a> {
     Entity(&'a EntityHandle),
     Span(&'a crate::SpanRef),
     #[doc(hidden)]
+    GlobalRecord(
+        Option<&'static crate::Attribute<EntityHandle>>,
+        &'a crate::GlobalRecordRef,
+    ),
+    #[doc(hidden)]
     Exception(
         Option<&'static crate::Attribute<EntityHandle>>,
         Option<&'a sprintr_message::ExceptionTarget>,

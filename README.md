@@ -99,6 +99,37 @@ shows two batches traced through an engine, group, pipeline, and node.
 enum wrapping a structured cause, a warning that refers to it, and
 `Caused by:` playback in a separate process.
 
+## Navigate an RPC exchange in ClickHouse
+
+`examples/rpc_graph/run.py` starts a loopback TCP server on an ephemeral port,
+runs a separate client through two identical ping/echo exchanges, and saves
+one JSON Lines log per process. Each packet carries the sender's accepted
+record address, not just a shared request ID. The fixture derives each row's
+execution identity from the `rpc.process` entity in the log itself.
+
+```sh
+cargo build --locked -p sprintr-prototype --example rpc_links
+python3 examples/rpc_graph/run.py --host YOUR_SSH_HOST target/rpc-graph-0001
+```
+
+Use a **new output directory** on each run. The remote host needs a running
+ClickHouse server and a `clickhouse-client` config at
+`~/.config/sprintr/clickhouse-client.xml` with access to the `sprintr_rpc`
+database. The harness uses SSH; no public database port is required.
+`examples/rpc_graph/schema.sql` creates the records table, target-ordered
+backlinks, and a navigation view. The runner imports the server log first,
+checks the missing targets, then imports the client log and checks the exact
+forward and inverse paths. Its run ID and records remain available for SQL:
+
+```sql
+SELECT source_peer, source_template, role, path, target_peer, target_template, resolved
+FROM sprintr_rpc.navigation WHERE run_id = '<printed run ID>';
+```
+
+Filter `source` by the printed focus address to follow its outgoing link;
+filter `target` by the same address to see who referred to it. This fixture
+indexes the two typed RPC roles, not arbitrary fields of all sprintr events.
+
 ## Workspace
 
 | Crate | Purpose |

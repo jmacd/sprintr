@@ -15,7 +15,7 @@ mod tests;
 pub use argument::Argument;
 pub use exception::{EXCEPTION, EXCEPTION_CAUSE, EXCEPTION_CLASS, ExceptionTarget};
 pub use identity::{IdScope, IdentityComponent, IdentityValue};
-pub use reference::{definition_fragment, push_pointer_token};
+pub use reference::{GlobalRecordRef, definition_fragment, push_pointer_token};
 pub use span::{SPAN_PARENT, SPAN_START, SpanLink, SpanLinks, TRACE_START, TraceLink};
 
 use format::{FormatError, Part, Spec};

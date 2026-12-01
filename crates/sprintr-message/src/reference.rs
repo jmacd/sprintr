@@ -3,6 +3,7 @@
 use crate::RecordAddress;
 use crate::format::FormatError;
 use std::fmt::Write as _;
+use std::{fmt, num::NonZeroU128, str::FromStr};
 
 /// The URI fragment addressing `key` as one JSON Pointer token under `defs`.
 ///
@@ -81,6 +82,55 @@ impl RecordAddress {
     }
 }
 
+/// An exact record in one process execution, independent of the receiving stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GlobalRecordRef {
+    pub guid: NonZeroU128,
+    pub record: RecordAddress,
+}
+
+impl fmt::Display for GlobalRecordRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "#/log.guid/{:032x}/log.thread/{}/log.record/{}",
+            self.guid,
+            self.record.thread(),
+            self.record.sequence()
+        )
+    }
+}
+
+impl FromStr for GlobalRecordRef {
+    type Err = FormatError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let invalid = || FormatError("invalid process-qualified record reference".into());
+        let (guid, rest) = s
+            .strip_prefix("#/log.guid/")
+            .and_then(|s| s.split_once("/log.thread/"))
+            .ok_or_else(invalid)?;
+        if guid.len() != 32
+            || !guid
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(invalid());
+        }
+        let (thread, seq) = rest.split_once("/log.record/").ok_or_else(invalid)?;
+        Ok(Self {
+            guid: u128::from_str_radix(guid, 16)
+                .ok()
+                .and_then(NonZeroU128::new)
+                .ok_or_else(invalid)?,
+            record: RecordAddress::new(
+                positive_id(thread).ok_or_else(invalid)?,
+                unsigned_id(seq).ok_or_else(invalid)?,
+            )
+            .ok_or_else(invalid)?,
+        })
+    }
+}
+
 pub(super) enum Target {
     Definition {
         sequence: Option<u64>,
@@ -89,12 +139,16 @@ pub(super) enum Target {
     /// Decoded tokens *after* `/args/`, starting with the argument index.
     Argument(Vec<String>),
     SpanStart(RecordAddress),
+    GlobalRecord(GlobalRecordRef),
     Exception(crate::ExceptionTarget),
 }
 
-/// Process addresses are not URI fragments. For pointers, decode the fragment
-/// before splitting it or unescaping tokens.
+/// Recognize typed graph addresses first. For body pointers, decode the
+/// URI fragment before splitting it or unescaping tokens.
 pub(super) fn parse(target: &str) -> Result<Target, FormatError> {
+    if target.starts_with("#/log.guid/") {
+        return target.parse().map(Target::GlobalRecord);
+    }
     if target.starts_with("exception:")
         || (target.starts_with("log.thread:") && target.contains("#/defs/exception:"))
     {

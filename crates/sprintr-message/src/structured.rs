@@ -238,6 +238,10 @@ impl<'a> RecordArgs<'a> {
             Argument::String(s) => out.push_str(s),
             Argument::Unsigned(n) => write!(out, "{n}").expect("string formatting"),
             Argument::Reference { target } => match reference::parse(target)? {
+                Target::GlobalRecord(address) => {
+                    // This stream alone cannot resolve a peer's observation.
+                    write!(out, "{address}").expect("write to string");
+                }
                 Target::Exception(link) => {
                     self.inline_exceptions.push(link);
                     write!(out, "{}", link.diagnostic()).expect("write to string");

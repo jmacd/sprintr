@@ -532,9 +532,17 @@ For exchange between processes, the intended **graph** address of a record is
 The first pair must uniquely identify the process execution; a PID alone is
 not enough. An RPC peer could exchange the address of a start record and
 link to the corresponding end records using ordinary entities and attributes.
-The prototype already links spans and exceptions across threads and outputs
-of one process execution. Extending those addresses with a process identity
-for RPC propagation and lookup is future work.
+The RPC fixture implements the `log.guid` form as `GlobalRecordRef`: a
+nonzero 128-bit execution GUID in 32 lowercase hex digits, followed by native
+thread ID and record sequence in canonical decimal. This graph-root reference
+names a whole record, not a JSON Pointer into the referencing record's body.
+The client sends its accepted origin; the server records it as `rpc.request`
+and sends its own accepted origin back. `rpc.response` links the client reply
+to that server record. Both roles have type `entity(log.record)`. An isolated
+reader validates the spelling; ClickHouse joins the exact addresses after
+ingesting both streams, retaining incoming links even before a target arrives.
+The fixture's process entity supplies `log.guid`; ordinary outputs still need
+no process-wide record counter or GUID propagation.
 
 Log records collectively describe a directed graph. Loading resolves
 reference targets into graph edges, preserving shared nodes and cycles

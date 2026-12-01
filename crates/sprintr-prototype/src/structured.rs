@@ -73,6 +73,16 @@ impl StructuredArgument for crate::SpanRef {
         Value::Span(self)
     }
 }
+impl StructuredArgument for crate::GlobalRecordRef {
+    fn __sprintr_argument(&self) -> Value<'_> {
+        Value::GlobalRecord(None, self)
+    }
+}
+impl crate::declare::EntityArgument for crate::GlobalRecordRef {
+    fn with_role(&self, role: &'static crate::Attribute<EntityHandle>) -> Value<'_> {
+        Value::GlobalRecord(Some(role), self)
+    }
+}
 impl StructuredValue for EntityHandle {
     fn encode(&self, out: &mut dyn ValueWriter) -> io::Result<()> {
         out.entity(self)
@@ -181,6 +191,12 @@ impl<'a> Encoder<'a> {
         match arg {
             Value::String(s) => serde_json::to_writer(&mut self.buf, s).map_err(json_error),
             Value::Unsigned(n) => serde_json::to_writer(&mut self.buf, &n).map_err(json_error),
+            Value::GlobalRecord(role, target) => {
+                if let Some(role) = role {
+                    role.check_relation(self.record.record_relation)?;
+                }
+                write!(self.buf, "{{\"$ref\":\"{target}\"}}")
+            }
             Value::Debug(d) => {
                 serde_json::to_writer(&mut self.buf, &DebugText(d)).map_err(json_error)
             }

@@ -1,0 +1,229 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! One-shot loopback echo RPC. The request and response each carry the
+//! accepted origin of a record, not a correlation ID or wall-clock time.
+
+use serde::{Deserialize, Serialize};
+use sprintr_prototype::{
+    Argument, Context, Definition, GlobalRecordRef, IdentityValue, Logger, Message, Renderer,
+    STATEMENT, attributes, context, entities,
+};
+use std::{
+    fs::File,
+    io::{self, BufRead, BufReader, Read, Write},
+    net::{SocketAddr, TcpListener, TcpStream},
+    num::NonZeroU128,
+    time::Duration,
+};
+
+attributes! {
+    /// GUID of one execution
+    log_guid: str = "log.guid";
+    /// Process producing this record
+    origin_process: entity(process) = "rpc.process";
+    /// Client record carried by the request
+    request_ref: entity(sprintr_prototype::schema::log_record) = "rpc.request";
+    /// Server record carried by the response
+    response_ref: entity(sprintr_prototype::schema::log_record) = "rpc.response";
+}
+entities! {
+    /// A process execution
+    #[named(global, id = log_guid)]
+    process = "log.process";
+}
+
+fn invalid(s: impl std::fmt::Display) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, s.to_string())
+}
+
+fn peer(role: &str, path: &str, run: impl FnOnce(NonZeroU128) -> io::Result<()>) -> io::Result<()> {
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes).map_err(|e| io::Error::other(e.to_string()))?;
+    let guid = NonZeroU128::new(u128::from_be_bytes(bytes))
+        .ok_or_else(|| invalid("zero execution GUID"))?;
+    let handle = process.named(format!("{guid:032x}"), serde_json::json!({"peer":role}))?;
+    let mut logger = Logger::new(File::create_new(path)?);
+    origin_process.context(&handle)?.in_scope(|| {
+        logger.start()?;
+        logger.with_default(|| run(guid))?;
+        logger.flush()
+    })
+}
+
+fn accepted(guid: NonZeroU128, event: Context) -> io::Result<GlobalRecordRef> {
+    let record = event
+        .origin()
+        .ok_or_else(|| io::Error::other("RPC record not accepted"))?;
+    Ok(GlobalRecordRef { guid, record })
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Packet {
+    body: String,
+    origin: String,
+}
+
+struct Rpc(BufReader<TcpStream>);
+impl Rpc {
+    fn new(stream: TcpStream) -> io::Result<Self> {
+        let timeout = Some(Duration::from_secs(10));
+        stream.set_read_timeout(timeout)?;
+        stream.set_write_timeout(timeout)?;
+        Ok(Self(BufReader::new(stream)))
+    }
+
+    fn send(&mut self, body: &str, origin: GlobalRecordRef) -> io::Result<()> {
+        let stream = self.0.get_mut();
+        serde_json::to_writer(
+            &mut *stream,
+            &Packet {
+                body: body.into(),
+                origin: origin.to_string(),
+            },
+        )?;
+        stream.write_all(b"\n")
+    }
+
+    fn read(&mut self) -> io::Result<(String, GlobalRecordRef)> {
+        let mut bytes = Vec::new();
+        (&mut self.0).take(4097).read_until(b'\n', &mut bytes)?;
+        if bytes.len() > 4096 || bytes.last() != Some(&b'\n') {
+            return Err(invalid("incomplete or oversized RPC packet"));
+        }
+        let packet: Packet = serde_json::from_slice(&bytes)?;
+        Ok((packet.body, packet.origin.parse().map_err(invalid)?))
+    }
+}
+
+fn server(guid: NonZeroU128) -> io::Result<()> {
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    writeln!(io::stdout().lock(), "{}", listener.local_addr()?)?;
+    io::stdout().flush()?;
+    let mut rpc = Rpc::new(listener.accept()?.0)?;
+    for _ in 0..2 {
+        let (body, client) = rpc.read()?;
+        let received = accepted(
+            guid,
+            context!("received {body:s} from {}", request_ref = client),
+        )?;
+        rpc.send(&body, received)?;
+    }
+    Ok(())
+}
+
+fn client(guid: NonZeroU128, addr: &str) -> io::Result<()> {
+    let addr: SocketAddr = addr.parse().map_err(invalid)?;
+    if !addr.ip().is_loopback() {
+        return Err(invalid("fixture requires a loopback RPC server"));
+    }
+    let mut rpc = Rpc::new(TcpStream::connect_timeout(&addr, Duration::from_secs(10))?)?;
+    for _ in 0..2 {
+        let sent = accepted(guid, context!("sending ping"))?;
+        rpc.send("ping", sent)?;
+        let (body, reply) = rpc.read()?;
+        if body != "ping" {
+            return Err(invalid("unexpected echo response"));
+        }
+        accepted(
+            guid,
+            context!("echo {body:s} returned by {}", response_ref = reply),
+        )?;
+    }
+    Ok(())
+}
+
+/// Project this fixture's typed top-level RPC roles. This is intentionally
+/// not a general graph loader. Each file has an independent definition stream.
+fn rows(path: &str) -> io::Result<()> {
+    let mut reader = Renderer::default();
+    let mut peer = None;
+    let mut out = io::stdout().lock();
+    for (i, line) in BufReader::new(File::open(path)?).lines().enumerate() {
+        let result = (|| -> io::Result<()> {
+            let raw = line?;
+            let event: Message = serde_json::from_str(&raw)?;
+            reader.render(&event).map_err(invalid)?;
+            let key = &event
+                .context
+                .get(origin_process.name())
+                .ok_or_else(|| invalid("missing rpc.process"))?
+                .entity;
+            if peer.is_none() {
+                let ids = reader.identity_components(key).map_err(invalid)?;
+                let [component] = ids.as_slice() else {
+                    return Err(invalid("invalid execution identity"));
+                };
+                let [IdentityValue::String(hex)] = component.values.as_slice() else {
+                    return Err(invalid("missing process GUID"));
+                };
+                let guid = u128::from_str_radix(hex, 16)
+                    .ok()
+                    .and_then(NonZeroU128::new)
+                    .ok_or_else(|| invalid("invalid GUID"))?;
+                if format!("{guid:032x}") != *hex {
+                    return Err(invalid("noncanonical GUID"));
+                }
+                let Some(Definition::Entity(obj)) = event.defs.get(key) else {
+                    return Err(invalid("missing process definition"));
+                };
+                let name = obj
+                    .get("peer")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| invalid("missing process description"))?;
+                peer = Some((key.clone(), guid, name.to_owned()));
+            }
+            let (origin, guid, name) = peer.as_ref().unwrap();
+            if key != origin {
+                return Err(invalid("multiple processes in fixture file"));
+            }
+            let record = event
+                .address()
+                .map_err(invalid)?
+                .ok_or_else(|| invalid("unaddressed event"))?;
+            let address = GlobalRecordRef {
+                guid: *guid,
+                record,
+            };
+            let stmt = reader
+                .statement(event.attrs[STATEMENT])
+                .expect("accepted statement");
+            let mut links = Vec::new();
+            for (role, binding) in stmt
+                .refs
+                .iter()
+                .flatten()
+                .filter(|(k, _)| matches!(k.as_str(), "rpc.request" | "rpc.response"))
+            {
+                let n = binding.argument;
+                let Some(Argument::Reference { target }) = event.args.get(n) else {
+                    return Err(invalid("missing RPC argument reference"));
+                };
+                let dst: GlobalRecordRef = target.parse().map_err(invalid)?;
+                links.push((role, format!("#/args/{n}"), dst.to_string()));
+            }
+            serde_json::to_writer(
+                &mut out,
+                &serde_json::json!({
+                    "address":address.to_string(),"guid":format!("{guid:032x}"),"thread":record.thread(),"seq":record.sequence(),
+                    "peer":name,"template":stmt.msg,"record_json":raw,"links":links,
+                }),
+            )?;
+            writeln!(out)
+        })();
+        result.map_err(|e| io::Error::new(e.kind(), format!("{path}:{}: {e}", i + 1)))?;
+    }
+    out.flush()
+}
+
+fn main() -> io::Result<()> {
+    match std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
+        [cmd, log] if cmd == "server" => peer("server", log, server),
+        [cmd, log, target] if cmd == "client" => peer("client", log, |guid| client(guid, target)),
+        [cmd, log] if cmd == "rows" => rows(log),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "usage: rpc_links server NEW_LOG | client NEW_LOG HOST:PORT | rows LOG",
+        )),
+    }
+}

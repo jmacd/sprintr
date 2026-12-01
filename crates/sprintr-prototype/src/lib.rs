@@ -38,10 +38,10 @@ pub use exception::{ExceptionRef, StructuredError};
 pub use replay::{ReplayMode, replay};
 pub use span::{Span, SpanOwner, SpanRef};
 pub use sprintr_message::{
-    Argument, ArgumentBinding, ContextRef, Definition, EncodeDefinition, IdScope, IdentityValue,
-    Message, RECORD, RELATION, RELATION_PREFIX, RecordAddress, RelationDefinition, RelationKind,
-    RelationType, Renderer, SOURCE, STACK, STATEMENT, STATEMENT_PREFIX, STRUCT_ENCODE,
-    StatementSource, StatementTemplate, THREAD, format, format::FormatError,
+    Argument, ArgumentBinding, ContextRef, Definition, EncodeDefinition, GlobalRecordRef, IdScope,
+    IdentityValue, Message, RECORD, RELATION, RELATION_PREFIX, RecordAddress, RelationDefinition,
+    RelationKind, RelationType, Renderer, SOURCE, STACK, STATEMENT, STATEMENT_PREFIX,
+    STRUCT_ENCODE, StatementSource, StatementTemplate, THREAD, format, format::FormatError,
 };
 pub use structured::{StructuredValue, ValueWriter};
 
