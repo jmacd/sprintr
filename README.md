@@ -99,7 +99,65 @@ shows two batches traced through an engine, group, pipeline, and node.
 enum wrapping a structured cause, a warning that refers to it, and
 `Caused by:` playback in a separate process.
 
-## Navigate an RPC exchange in ClickHouse
+## An RPC exchange as OTAP Parquet
+
+The two `ping` calls use identical application data. What distinguishes them
+is their accepted `(process GUID, thread, sequence)` addresses. Each RPC
+packet carries that address **and** the actual native trace/span IDs of the
+sending observation. The responding observation inherits the trace and has
+its own span ID. Capture new logs for this example: older RPC recordings
+contain addresses but no native IDs.
+
+From the repository root, build the DFE and Watertown from their pinned
+submodules and record the two peers. The fixture accepts only a new output
+directory; it does not use a ClickHouse server.
+
+```sh
+sh examples/rpc_graph/otap/build.sh
+root=$PWD
+work=$root/target/rpc-otap-0001
+python3 examples/rpc_graph/run.py --record-only "$work"
+target/debug/examples/rpc_links spans "$work/server.jsonl" "$work/client.jsonl" > "$work/trace.pb"
+mkdir "$work/parquet"
+(cd "$work" && "$root/target/dfe/debug/df_engine" --num-cores 1 \
+    --config "$root/examples/rpc_graph/otap/dfe.yaml")
+```
+
+In another terminal at the repository root, send the binary OTLP request:
+
+```sh
+work=$PWD/target/rpc-otap-0001
+curl --fail-with-body --header 'Content-Type: application/x-protobuf' \
+    --data-binary @"$work/trace.pb" http://127.0.0.1:14318/v1/traces
+```
+
+Gracefully stop the DFE after the export succeeds so all Parquet writers
+close. Install two read-time views in a **new local pond** and compare the
+result with the original recordings:
+
+```sh
+python3 examples/rpc_graph/otap/pond_fixture.py --pond-bin "$PWD/target/watertown/debug/pond" \
+    "$work/parquet" "$work/query" "$work/server.jsonl" "$work/client.jsonl"
+target/watertown/debug/pond --pond "$work/query/pond" cat /graph/edges --format=table
+```
+
+`/graph/records` assembles observations using the Parquet partition and
+physical parent IDs; `/graph/edges` resolves the native span pair **and**
+the graph address. Filter `source` for outgoing links or `target` for
+backlinks. The fixture imports the original payload files as separate
+FileTables, retaining `_part_id` from each file's directory. It does not
+decode CBOR or prejoin rows outside DataFusion.
+
+To exercise separate OTLP batches rather than one combined request, export
+`spans server.jsonl` and `spans client.jsonl` individually and POST each to
+one fresh DFE run. **Known limitation at the pinned DFE revision:** all four
+native links resolve, but the second batch's spans retain the first batch's
+nested resource/scope IDs while the corresponding attribute parent IDs are
+renumbered. The verifier rejects this incorrect attribution. Use the combined
+request above for the working demonstration; do not treat split-batch resource
+or thread attribution as reliable until the exporter remaps both sides.
+
+## Earlier ClickHouse navigation experiment
 
 `examples/rpc_graph/run.py` starts a loopback TCP server on an ephemeral port,
 runs a separate client through two identical ping/echo exchanges, and saves

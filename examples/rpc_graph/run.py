@@ -35,11 +35,17 @@ def exchange(binary, directory):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path, help="new directory for both raw logs")
-    parser.add_argument("--host", required=True, help="SSH hostname of the ClickHouse server")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--host", help="SSH hostname of the ClickHouse server")
+    mode.add_argument("--record-only", action="store_true", help="save the two logs without using a database")
     parser.add_argument("--binary", type=Path, default=Path("target/debug/examples/rpc_links"))
     args = parser.parse_args()
     run_id = str(uuid.uuid4())
     binary = args.binary.resolve(strict=True)
+    server, client = exchange(binary, args.directory)
+    if args.record_only:
+        print(f"Recordings: {server}, {client}")
+        return
     remote = ["ssh", "-oBatchMode=yes", "-oConnectTimeout=8", "--", args.host,
               'clickhouse-client --config-file="$HOME/.config/sprintr/clickhouse-client.xml" --multiquery']
 
@@ -59,7 +65,6 @@ def main():
             f"SELECT * FROM sprintr_rpc.navigation WHERE run_id='{run_id}' FORMAT JSONEachRow"
         ).splitlines()]
 
-    server, client = exchange(binary, args.directory)
     sql(Path(__file__).with_name("schema.sql").read_text())
     server_rows = ingest(server)
     pending = navigation()

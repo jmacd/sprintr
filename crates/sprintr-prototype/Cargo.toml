@@ -28,6 +28,8 @@ libc = "0.2"
 
 [dev-dependencies]
 allocation-counter = "0.8"
+opentelemetry-proto = { version = "0.33", default-features = false, features = ["trace", "gen-tonic-messages"] }
+prost = "0.14"
 thiserror = "2"
 
 [lints.rust]

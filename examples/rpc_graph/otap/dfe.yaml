@@ -1,0 +1,29 @@
+version: otel_dataflow/v1
+engine: {}
+groups:
+  default:
+    pipelines:
+      rpc:
+        nodes:
+          input:
+            type: receiver:otlp
+            config:
+              protocols:
+                http:
+                  listening_addr: "127.0.0.1:14318"
+                  # The pinned Parquet exporter does not send success ACKs.
+                  # Verify persistence from the closed files, not the HTTP 200.
+                  wait_for_result: false
+          parquet:
+            type: exporter:parquet
+            config:
+              storage:
+                file:
+                  base_uri: "./parquet"
+              partitioning_strategies:
+                - schema_metadata: ["_part_id"]
+              writer_options:
+                flush_when_older_than: 2s
+        connections:
+          - from: input
+            to: parquet

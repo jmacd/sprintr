@@ -94,10 +94,8 @@ Note that every argument must have a known type inside the macro
 expansion, so that we can statically examine all logging callsites and
 build known-type data structures in advance. In the future, we expect
 to explore constructing Arrow record batches directly instead of OTLP
-bytes, and we want to know column types in advance; however, as
-discussed below, we will have to add columns to the OTAP logs
-representation, and for now we are embedding our new fields within
-the structure of the LogRecord body field.
+bytes. The first columnar experiment uses the existing OTAP **trace**
+payload tables. The JSON Lines syntax remains the human-readable form.
 
 Each callsite is represented by an anonymous `log.statement` entity
 containing its message format, static argument bindings, and level.
@@ -490,24 +488,50 @@ with a ref embedded in `my_thing:thing_name`.
 
 ## JSON Structure
 
-To stay compatible with OTLP log structure, the `body` field contains
-the fields described above, including `attrs`, `defs`, `refs`, `args`,
-and `msg`. In JSON Lines, the top-level `seq`, `stmt`, and `thread` fields abbreviate
+The logical record body contains the fields described above, including
+`attrs`, `defs`, `refs` and `args`; `msg` belongs to the statement
+definition. In JSON Lines, the top-level `seq`, `stmt`, and `thread` fields abbreviate
 `attrs["log.record"]`, `attrs["log.statement"]`, and `attrs["log.thread"]`. They have the same
 meaning as the expanded associations and must not also appear in `attrs`
 under their full names. Each emitted record has both `seq` and `thread`.
 The required `ts` field is the capture time in unsigned Unix nanoseconds.
 It is not part of the record address. Text playback shows UTC to milliseconds.
-Log attributes, scope attributes, and resource attributes
-are encoded in the appropriate level of OTLP structure.
+
+### OTLP trace carrier: RPC fixture profile `rpc/1`
+
+One observation is an instantaneous INTERNAL span. Its resource identifies
+the process execution; its instrumentation scope identifies the library and
+carries the native thread ID. Span attributes carry the statement number,
+record sequence, canonical graph address and materialized context. The
+carrier identifies **this observation**, not the surrounding operation.
+The client uses its active trace if available or starts a trace; each
+observation gets a fresh nonzero span ID. The RPC packet transmits the
+accepted address and that actual pair. They are never inferred from a
+timestamp, a hash, or the peer's current span. The JSON fixture keeps own
+and peer IDs as roles bound to compound named entities.
+
+Args and definitions become span events with explicit body-relative paths,
+type tags and scalar values. Container markers retain empty arrays/objects;
+frame events have explicit indices. Local annotations remain path facts.
+RPC links use the target's native IDs and scalar `role`, `path`, and `target`
+attributes. Unsigned values that exceed OTLP's signed integer range use
+decimal text in slots known to be unsigned. This reference projection values
+fidelity over event count. It targets the two-peer fixture, not arbitrary
+logs or an SDK producer hot path. Send raw OTLP/HTTP protobuf without an SDK
+that truncates events or samples records independently.
+
+The DFE writes one Parquet dataset per populated OTAP payload type. Watertown
+assembles the physical tables by exporter partition and parent ID, then
+navigates logical graph addresses across files. The original flat logs and
+Parquet remain independently readable; the pond views are derivative.
 
 ## Paths and graph reconstruction
 
 Reference fragments use the URI fragment representation of
 [JSON Pointer (RFC 6901)](https://www.rfc-editor.org/rfc/rfc6901#section-6).
 The pointer root is the logical record body: the JSON object itself in
-the standalone prototype, or the decoded `LogRecord.body` when using
-OTLP, not the whole OTLP record or its protobuf-JSON representation.
+the standalone prototype, or the reconstructed sprintr record for the OTLP
+span projection, not the whole OTLP span or its protobuf-JSON representation.
 For example, `#/args/0`
 identifies the first argument, and `#/defs/my_thing:thing_name/b`
 identifies a nested field in an entity definition.
