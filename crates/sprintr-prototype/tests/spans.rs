@@ -2,7 +2,9 @@
 
 mod common;
 
-use sprintr_prototype::{Argument, Context, Logger, Renderer, attributes, entities, info, span};
+use sprintr_prototype::{
+    Argument, Context, Instrument, Logger, Renderer, attributes, entities, info, span,
+};
 
 attributes! {
     /// Partition processed by this operation
@@ -166,4 +168,185 @@ fn rejected_start_has_no_close_right() {
         events[0].span_links().unwrap()
     );
     assert!(common::replayed(&entries.output).contains("span ended\nlog.kind = SPAN_END"));
+}
+
+/// Scenario: one future finishes and another is cancelled between polls.
+/// Guarantees: each poll and inner destructor sees its span, the caller's span
+/// is restored across Pending, and both paths emit exactly one end after cleanup.
+#[test]
+fn async_scope_and_close_are_separate() {
+    use std::{
+        future::Future,
+        pin::Pin,
+        task::{Context as TaskContext, Poll, Waker},
+    };
+    struct Probe(bool);
+    impl Future for Probe {
+        type Output = ();
+        fn poll(mut self: Pin<&mut Self>, _: &mut TaskContext<'_>) -> Poll<()> {
+            info!("poll");
+            if std::mem::replace(&mut self.0, true) {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        }
+    }
+    impl Drop for Probe {
+        fn drop(&mut self) {
+            info!("cleanup");
+        }
+    }
+    let mut logger = common::started_logger();
+    logger.with_default(|| {
+        let parent = span!("parent");
+        let mut cx = TaskContext::from_waker(Waker::noop());
+        parent.in_scope(|| {
+            for cancel in [false, true] {
+                let child = span!("child");
+                assert_eq!(child.parent_span_id(), parent.span_id());
+                assert_eq!(
+                    child.trace().unwrap().trace_id(),
+                    parent.trace().unwrap().trace_id()
+                );
+                let kept = child.reference().unwrap();
+                let mut work = Box::pin(Probe(false).instrument(child));
+                assert!(work.as_mut().poll(&mut cx).is_pending());
+                assert_eq!(
+                    Context::current().span().unwrap().span_id(),
+                    parent.span_id().unwrap()
+                );
+                if !cancel {
+                    assert!(work.as_mut().poll(&mut cx).is_ready());
+                }
+                drop(work);
+                info!("retained {kept}");
+            }
+        });
+    });
+    let mut renderer = Renderer::default();
+    let lines = common::lines(&logger.into_inner());
+    let mut events = Vec::new();
+    for r in &lines {
+        let text = renderer.render_body(r).unwrap();
+        if let Some(links) = r.span_links().unwrap() {
+            events.push((text, links.current));
+        }
+    }
+    let root = events[0].1;
+    let a = events[1].1;
+    let b = events[7].1;
+    let names: Vec<_> = events
+        .iter()
+        .map(|(name, _)| name.split_whitespace().next().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "parent", "child", "poll", "poll", "cleanup", "span", "retained", "child", "poll",
+            "cleanup", "span", "retained", "span"
+        ]
+    );
+    assert_ne!(a, b);
+    assert!(events[1..6].iter().all(|(_, link)| *link == a));
+    assert!(events[7..11].iter().all(|(_, link)| *link == b));
+    assert!([6, 11, 12].iter().all(|&i| events[i].1 == root));
+}
+
+/// Scenario: a child scope, a parent link, and an ordinary argument all mention
+/// span entities. Guarantees: each virtual log contains precisely its direct
+/// mentions, including after close, with one membership per record.
+#[test]
+fn entity_logs_include_definitions_context_and_ordinary_arguments() {
+    let mut logger = common::started_logger();
+    logger.with_default(|| {
+        let parent = span!("parent");
+        let child = parent.in_scope(|| span!("child"));
+        let handle = child.entity().unwrap().clone();
+        child.in_scope(|| info!("inside"));
+        drop(child);
+        drop(parent);
+        info!("outside {handle} and {handle}");
+    });
+    let events = common::lines(&logger.into_inner());
+    let key = |n: usize| {
+        events[n]
+            .defs
+            .keys()
+            .find(|k| k.starts_with("span:"))
+            .unwrap()
+            .clone()
+    };
+    let parent = key(1);
+    let child = key(2);
+    let guid = std::num::NonZeroU128::new(1).unwrap();
+    let mut reader = Renderer::default();
+    let mut seen = Vec::new();
+    for event in &events {
+        reader.render(event).unwrap();
+        seen.push(reader.entity_memberships(guid, event).unwrap());
+    }
+    let log = |key: &str| {
+        seen.iter()
+            .enumerate()
+            .flat_map(|(i, ms)| ms.iter().filter(move |m| m.key == key).map(move |_| i))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(log(&parent), [1, 2, 5]); // child start names the parent, but the child's members do not
+    assert_eq!(log(&child), [2, 3, 4, 6]);
+    let mention = seen[6].iter().find(|m| m.key == child).unwrap();
+    assert!(mention.scope.is_none() && !mention.defined);
+    assert!(mention.roles.contains("args/0") && mention.roles.contains("args/1"));
+    let thread = seen[6]
+        .iter()
+        .find(|m| m.key.starts_with("log.thread:"))
+        .unwrap();
+    assert_eq!(
+        thread.scope.as_deref(),
+        Some("00000000000000000000000000000001")
+    );
+}
+
+/// Scenario: application code logs the typed trace and span and exports a
+/// close owner. Guarantees: ordinary references reuse the eager definitions
+/// and the instrumented transferable future remains Send.
+#[test]
+fn eager_entity_handles_are_loggable() {
+    fn send<T: Send>(value: T) -> T {
+        value
+    }
+    let mut logger = common::started_logger();
+    logger.with_default(|| {
+        let root = span!("root");
+        let trace = root.trace().unwrap();
+        assert_eq!(
+            root.entity().unwrap().identity().within().unwrap().values(),
+            trace.entity().identity().values()
+        );
+        info!("operation {root} in {trace}");
+        drop(send(
+            std::future::pending::<()>().instrument(root.into_owner()),
+        ));
+    });
+    let events = common::records(&logger.into_inner());
+    assert_eq!(events.len(), 3);
+    for (i, prefix) in ["span:", "trace:"].iter().enumerate() {
+        let key = events[0]
+            .defs
+            .keys()
+            .find(|key| key.starts_with(prefix))
+            .unwrap();
+        assert!(!events[1].defs.contains_key(key));
+        let Argument::Reference { target } = &events[1].args[i] else {
+            panic!("expected an entity reference")
+        };
+        assert_eq!(
+            target,
+            &format!(
+                "{}{}",
+                events[0].attrs["log.record"],
+                sprintr_message::definition_fragment(key)
+            )
+        );
+    }
 }

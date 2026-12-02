@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Publish a small RPC recording as two Parquet tables and an offline-capable site."""
+"""Publish a small RPC recording with entity membership and record links."""
 
 import argparse
 import csv
@@ -17,10 +17,13 @@ import pyarrow.parquet as pq
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 SITEGEN = ROOT / "tools/watertown/crates/sitegen"
+SPAN_FIELDS = ("span_start", "trace_root", "parent_start", "span_phase", "app_trace_id", "app_span_id")
 RECORDS = pa.schema([(k, pa.string()) for k in (
     "address", "guid", "thread", "seq", "peer", "statement", "template", "message"
-)] + [("ts_ns", pa.uint64())])
+)] + [(k, pa.string()) for k in SPAN_FIELDS] + [("ts_ns", pa.uint64())])
 EDGES = pa.schema([(k, pa.string()) for k in ("source", "path", "role", "target", "resolved_target")])
+MEMBERSHIPS = pa.schema([("address", pa.string()), ("entity", pa.string()), ("key", pa.string()),
+                         ("scope", pa.string()), ("defined", pa.bool_()), ("roles", pa.string())])
 
 
 def publish(args, site):
@@ -40,13 +43,24 @@ def publish(args, site):
             display[row["address"]] = row
 
     records = []
-    for row in graph("records", ("address", "guid", "thread", "seq", "peer", "statement")):
+    # Older, unspanned recordings can still use their original pond views.
+    span_fields = SPAN_FIELDS if any(row.get("span_start") for row in display.values()) else ()
+    for row in graph("records", ("address", "guid", "thread", "seq", "peer", "statement", *span_fields)):
+        for key in span_fields:
+            row[key] = row[key] or None
         label = display.pop(row["address"], None)
         if label is None or any(label[k] != v for k, v in row.items()):
             raise ValueError(f"pond and flat recording disagree at {row['address']}")
         records.append(label)
     if display or not records:
         raise ValueError("pond and flat recording have different record sets")
+    memberships = []
+    for r in records:
+        for m in r.pop("memberships"):
+            memberships.append({
+                "address": r["address"], "entity": json.dumps([m["scope"], m["key"]], separators=(",", ":")),
+                "key": m["key"], "scope": m["scope"], "defined": m["defined"], "roles": ", ".join(m["roles"]),
+            })
     addresses = {r["address"] for r in records}
     edges = list(graph("edges", EDGES.names))
     for e in edges:
@@ -58,6 +72,7 @@ def publish(args, site):
     pq.write_table(pa.Table.from_pylist(sorted(records, key=lambda r: (r["ts_ns"], r["address"])),
                                         schema=RECORDS), site / "records.parquet")
     pq.write_table(pa.Table.from_pylist(edges, schema=EDGES), site / "edges.parquet")
+    pq.write_table(pa.Table.from_pylist(memberships, schema=MEMBERSHIPS), site / "memberships.parquet")
     for name in ("index.html", "browser.js", "style.css"):
         shutil.copyfile(HERE / name, site / name)
     shutil.copyfile(SITEGEN / "assets/duckdb-shared.js", site / "duckdb-shared.js")

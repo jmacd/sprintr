@@ -1,0 +1,86 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use crate::{Span, SpanOwner};
+use pin_project_lite::pin_project;
+use std::{
+    future::Future,
+    pin::Pin,
+    task::{Context, Poll},
+};
+
+#[doc(hidden)]
+pub trait Activate: private::Sealed {
+    fn activate<R>(&self, f: impl FnOnce() -> R) -> R;
+}
+mod private {
+    pub trait Sealed {}
+}
+impl private::Sealed for Span {}
+impl Activate for Span {
+    fn activate<R>(&self, f: impl FnOnce() -> R) -> R {
+        self.in_scope(f)
+    }
+}
+impl private::Sealed for SpanOwner {}
+impl Activate for SpanOwner {
+    fn activate<R>(&self, f: impl FnOnce() -> R) -> R {
+        self.in_scope(f)
+    }
+}
+
+/// Run a future in a span on any executor. Use `span.into_owner()` to allow
+/// a `Send` future to migrate without transferring thread-local baggage.
+pub trait Instrument: Future + Sized {
+    fn instrument<O: Activate>(self, owner: O) -> Instrumented<Self, O> {
+        Instrumented {
+            future: Some(self),
+            owner: Some(owner),
+        }
+    }
+}
+impl<F: Future> Instrument for F {}
+
+pin_project! {
+    /// The span is active only during polling and destruction of the inner
+    /// future. Completion and cancellation both release the sole close right.
+    #[must_use = "futures do nothing unless polled"]
+    pub struct Instrumented<F, O: Activate> {
+        #[pin]
+        future: Option<F>,
+        owner: Option<O>,
+    }
+    impl<F, O: Activate> PinnedDrop for Instrumented<F,O> {
+        fn drop(this: Pin<&mut Self>) {
+            let mut this = this.project();
+            if let Some(owner) = this.owner.as_ref() {
+                owner.activate(||this.future.set(None));
+            }
+        }
+    }
+}
+impl<F: Future, O: Activate> Future for Instrumented<F, O> {
+    type Output = F::Output;
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
+        let mut this = self.project();
+        let result = this
+            .owner
+            .as_ref()
+            .expect("polled after completion")
+            .activate(|| {
+                let result = this
+                    .future
+                    .as_mut()
+                    .as_pin_mut()
+                    .expect("active future")
+                    .poll(cx);
+                if result.is_ready() {
+                    this.future.set(None);
+                }
+                result
+            });
+        if result.is_ready() {
+            drop(this.owner.take());
+        }
+        result
+    }
+}

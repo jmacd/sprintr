@@ -399,6 +399,30 @@ explicit `end()`. Its `in_scope` and close use the destination's selected
 logger and baggage, retaining the original span and trace references. This
 handoff does not transfer local entity handles.
 
+The same start eagerly defines the ordinary `trace` entity (keyed by
+`trace.id`) and a `span` entity (`span.id` within that trace). Log the local
+owner with `info!("working on {job}")` to reference that entity. `job.trace()`,
+`job.span_id()` and `job.parent_span_id()` read materialized identity;
+`job.reference()` specifically addresses the accepted start record. Neither
+keeping the trace nor cloning a reference prolongs the operation.
+
+For asynchronous work use the `Instrument` extension trait:
+
+```rust
+use sprintr_prototype::{Instrument, span};
+# async fn process() {}
+# async fn example() {
+process().instrument(span!("process batch")).await;
+# }
+```
+
+The wrapper owns the span. It installs its context during each poll and during
+destruction of the inner future, restores the caller's context on yield, and
+closes once on completion or cancellation. A local `Span` keeps the future
+thread-bound. For migratable work use `future.instrument(span.into_owner())`;
+the wrapper is `Send` when the future is `Send`, and each worker supplies its
+own baggage and logger. The SDK adapter is executor-independent.
+
 ### Capturing and referring to errors
 
 Give an ordinary Rust error variant a `StructuredError` payload. `exception!`

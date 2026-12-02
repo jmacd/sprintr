@@ -193,6 +193,10 @@ impl StreamState {
                 }
             }
             let thread = record.thread.id;
+            if let EventKind::SpanStart(start) = args.kind {
+                pending.entity(state, record, start.entities.trace.entity())?;
+                pending.entity(state, record, &start.entities.span)?;
+            }
             pending.schema(state, record.record_relation);
             pending.entity(state, record, record.thread)?;
             self.scratch.clear();

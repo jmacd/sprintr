@@ -776,6 +776,11 @@ by its reader.
    with `end(self)` or let it drop. A `SpanRef` can outlive that owner;
    `into_owner()` explicitly transfers the close right and the span/trace
    anchors. The receiving worker supplies its own baggage and output.
+   The same start publishes ordinary named `trace` and `span` entity
+   definitions. Logging the typed local owner refers to its definition;
+   the transferable `SpanRef` refers to its origin record. Neither entity
+   retention nor a child owning work extends its parent's lifetime.
+   `future.instrument(owner)` activates only during poll and inner drop.
    General context/baggage export is separate. **Done when:**
    a span can be entered twice and closed once, child parentage survives
    replay, and consumers can compute duration from the two timestamps.
@@ -822,6 +827,14 @@ graph, entity identities and attribute-value associations connect
 their occurrences to the records containing them. Navigation can
 follow those relationships in either direction to locate every
 appearance of an entity or attribute value in the loaded records.
+
+Every entity has a *virtual log*: the set of records that directly define
+or refer to it. Context bindings are references; an active span therefore
+has a log without a special span view. A child start refers to its parent,
+but a record inside the child does not implicitly belong to all its ancestors.
+Timeline and frequency are presentations of the same selection. Multiple
+mentions of the same identity in one record contribute one member, retaining
+the definition flag and reference roles for inspection.
 
 Path expressions over the graph can select matching records by
 attribute or entity and traverse the relationships between them.

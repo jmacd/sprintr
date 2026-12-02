@@ -160,9 +160,10 @@ or thread attribution as reliable until the exporter remaps both sides.
 ### Open the static record browser
 
 Publish the verified combined-batch pond and its matching JSON Lines logs.
-Watertown/DataFusion supplies the records and edges; sprintr supplies the
-formatted messages. The publisher checks the address and process/thread
-identity before writing `records.parquet` and `edges.parquet`. This example
+Watertown/DataFusion supplies the records and RPC edges; sprintr supplies the
+formatted messages and typed entity memberships. The publisher checks the
+addresses and context before writing `records.parquet`, `edges.parquet`
+and `memberships.parquet`. This example
 is for a small recording: publishing and browser loading fit it in memory.
 
 ```sh
@@ -174,7 +175,19 @@ python3 examples/rpc_graph/browser/publish.py "$work/query/pond" "$work/site" \
 python3 -m http.server 8000 --bind 127.0.0.1 --directory "$work/site"
 ```
 
-Visit `http://127.0.0.1:8000/`. Select server record 1: **Outgoing** leads
+Visit `http://127.0.0.1:8000/`. Use **Entity log**, or click an entity in a
+record's details, to select all records defining or referring to it. Under
+`span` choose **echo call 1**: the timeline shows its start, send, reply, and
+end. Choose the root span instead and the child starts appear because they
+name it as their parent. A process, thread, exception, or application entity
+has the same kind of virtual log. A record counts once even if it mentions
+the selected entity several times. **Frequency** groups that same selection.
+Select **sending ping** to follow the RPC backlink to the server.
+The new fixture uses Tokio for real async socket I/O, with one client
+session and two instrumented child futures. Server records share the
+propagated RPC trace but do not claim a local application span.
+
+Select server record 1: **Outgoing** leads
 to the client send, and **Incoming** leads to the client reply. The selected
 address, filters, and view live in the URL, so Back and deep links work.
 **Frequency** ranks message formats by matching record count; click a format

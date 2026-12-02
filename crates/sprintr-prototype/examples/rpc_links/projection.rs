@@ -2,7 +2,7 @@
 
 //! Experimental OTLP trace carrier for the two-peer fixture, not a tracing SDK.
 
-use super::{NativeIds, invalid, observation_ids, peer_ids, read_log, rpc_links};
+use super::{NativeIds, close_marker, invalid, observation_ids, peer_ids, read_log, rpc_links};
 use opentelemetry_proto::tonic::{
     collector::trace::v1::ExportTraceServiceRequest,
     common::v1::{AnyValue, InstrumentationScope, KeyValue, any_value::Value as Scalar},
@@ -118,7 +118,31 @@ fn project(address: GlobalRecordRef, event: &Message, reader: &Renderer) -> io::
     let stmt = reader
         .statement(event.attrs[STATEMENT])
         .expect("accepted statement");
-    let (trace_id, span_id) = native(event, reader, observation_ids.name())?.bytes()?;
+    let active = event.span_links().map_err(invalid)?;
+    let phase = stmt.attrs.get("log.kind").map(String::as_str);
+    let ids = match (phase, active) {
+        (Some("SPAN_START"), Some(links)) => NativeIds {
+            trace_id: format!("{:032x}", links.root.id),
+            span_id: format!("{:016x}", links.current.id),
+        },
+        (Some("SPAN_END"), Some(links)) => {
+            let key = &event
+                .context
+                .get(close_marker.name())
+                .ok_or_else(|| invalid("missing end carrier"))?
+                .entity;
+            let identity = reader.identity_components(key).map_err(invalid)?;
+            let [IdentityValue::String(id)] = identity[0].values.as_slice() else {
+                return Err(invalid("invalid end carrier"));
+            };
+            NativeIds {
+                trace_id: format!("{:032x}", links.root.id),
+                span_id: id.clone(),
+            }
+        }
+        _ => native(event, reader, observation_ids.name())?,
+    };
+    let (trace_id, span_id) = ids.bytes()?;
     let mut span = Span {
         trace_id,
         span_id,
@@ -134,6 +158,44 @@ fn project(address: GlobalRecordRef, event: &Message, reader: &Renderer) -> io::
         ],
         ..Default::default()
     };
+    if let Some(links) = active {
+        if ids.trace_id != format!("{:032x}", links.root.id) {
+            return Err(invalid("observation and active span disagree on trace"));
+        }
+        let addr = |record| {
+            GlobalRecordRef {
+                guid: address.guid,
+                record,
+            }
+            .to_string()
+        };
+        let parent = if phase == Some("SPAN_START") {
+            links.parent.map(|p| p.id)
+        } else {
+            Some(links.current.id)
+        };
+        if let Some(parent) = parent {
+            span.parent_span_id = parent.get().to_be_bytes().to_vec();
+        }
+        span.attributes.extend([
+            text("sprintr.span.start", addr(links.current.address)),
+            text("sprintr.trace.root", addr(links.root.address)),
+            text("sprintr.span.id", format!("{:016x}", links.current.id)),
+            text("sprintr.trace.id", format!("{:032x}", links.root.id)),
+            text(
+                "sprintr.span.phase",
+                match phase {
+                    Some("SPAN_START") => "start",
+                    Some("SPAN_END") => "end",
+                    _ => "member",
+                },
+            ),
+        ]);
+        if let Some(p) = links.parent {
+            span.attributes
+                .push(text("sprintr.span.parent", addr(p.address)));
+        }
+    }
     span.attributes
         .extend(stmt.attrs.iter().map(|(k, v)| text(k, v)));
     span.attributes

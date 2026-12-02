@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::{Context, RecordAddress};
+use crate::{Context, EntityHandle, RecordAddress, StructuredValue, Value, ValueWriter, schema};
 use sprintr_message::{SPAN_PARENT, SPAN_START, TRACE_START};
 use std::io::{self, Write};
 use std::num::{NonZeroU64, NonZeroU128};
@@ -14,6 +14,7 @@ pub struct SpanRef(Arc<RecordedSpan>);
 #[derive(Debug)]
 struct RecordedSpan {
     anchors: Anchors,
+    parent: Option<NonZeroU64>,
     membership: Box<[u8]>,
 }
 
@@ -39,6 +40,11 @@ impl Anchors {
 }
 
 impl SpanRef {
+    /// Logical parent at declaration time, independent of the current thread.
+    pub fn parent_span_id(&self) -> Option<NonZeroU64> {
+        self.0.parent
+    }
+
     pub fn span_id(&self) -> NonZeroU64 {
         self.0.anchors.span
     }
@@ -61,10 +67,44 @@ pub(crate) struct Start {
     span: NonZeroU64,
     trace: NonZeroU128,
     parent: Option<Anchors>,
+    pub(crate) entities: LocalEntities,
+}
+
+/// An eagerly recorded trace entity. Keeping it alive does not own any work.
+#[derive(Clone)]
+pub struct Trace {
+    id: NonZeroU128,
+    entity: EntityHandle,
+}
+
+impl Trace {
+    pub fn trace_id(&self) -> NonZeroU128 {
+        self.id
+    }
+    pub fn entity(&self) -> &EntityHandle {
+        &self.entity
+    }
+}
+
+impl StructuredValue for Trace {
+    fn encode(&self, out: &mut dyn ValueWriter) -> io::Result<()> {
+        out.entity(&self.entity)
+    }
+    fn __borrow(&self) -> Value<'_> {
+        Value::Entity(&self.entity)
+    }
+}
+
+pub(crate) struct LocalEntities {
+    pub trace: Trace,
+    pub span: EntityHandle,
+    id: NonZeroU64,
+    parent: Option<NonZeroU64>,
 }
 
 impl Start {
-    pub(crate) fn new(parent: Option<&SpanRef>) -> io::Result<Self> {
+    pub(crate) fn new(base: &Context) -> io::Result<Self> {
+        let parent = base.span();
         let rng_error = |e| io::Error::other(format!("cannot generate tracing ID: {e}"));
         let span = loop {
             if let Some(id) = NonZeroU64::new(getrandom::u64().map_err(rng_error)?)
@@ -83,10 +123,26 @@ impl Start {
                 }
             },
         };
+        let trace_entity = match &base.trace_entity {
+            Some(existing) if existing.id == trace => existing.clone(),
+            _ => Trace {
+                id: trace,
+                entity: schema::trace.named(format!("{trace:032x}"), serde_json::json!({}))?,
+            },
+        };
+        let span_entity = schema::span
+            .within(trace_entity.entity())
+            .named(format!("{span:016x}"), serde_json::json!({}))?;
         Ok(Self {
             span,
             trace,
             parent: parent.map(|p| p.0.anchors),
+            entities: LocalEntities {
+                trace: trace_entity,
+                span: span_entity,
+                id: span,
+                parent: parent.map(SpanRef::span_id),
+            },
         })
     }
 
@@ -124,6 +180,7 @@ impl Start {
             .expect("write to Vec");
         SpanRef(Arc::new(RecordedSpan {
             anchors,
+            parent: self.entities.parent,
             membership: membership.into_boxed_slice(),
         }))
     }
@@ -133,13 +190,33 @@ impl Start {
 #[must_use = "dropping the span closes it"]
 pub struct Span {
     context: Context,
+    entities: Option<LocalEntities>,
 }
 
 impl Span {
-    pub(crate) fn new(base: Context, reference: Option<SpanRef>) -> Self {
-        Self {
-            context: base.for_span(reference),
+    pub(crate) fn new(
+        base: Context,
+        reference: Option<SpanRef>,
+        entities: Option<LocalEntities>,
+    ) -> Self {
+        let mut context = base.for_span(reference);
+        if context.span().is_some() {
+            context.trace_entity = entities.as_ref().map(|e| e.trace.clone());
         }
+        Self { context, entities }
+    }
+
+    pub fn trace(&self) -> Option<&Trace> {
+        Some(&self.entities.as_ref()?.trace)
+    }
+    pub fn span_id(&self) -> Option<NonZeroU64> {
+        Some(self.entities.as_ref()?.id)
+    }
+    pub fn parent_span_id(&self) -> Option<NonZeroU64> {
+        self.entities.as_ref()?.parent
+    }
+    pub fn entity(&self) -> Option<&EntityHandle> {
+        Some(&self.entities.as_ref()?.span)
     }
 
     pub fn context(&self) -> &Context {
@@ -164,6 +241,18 @@ impl Span {
     /// thread-local application entities. Dropping `self` no longer closes it.
     pub fn into_owner(mut self) -> SpanOwner {
         SpanOwner(self.context.take_span())
+    }
+}
+
+impl StructuredValue for Span {
+    fn encode(&self, out: &mut dyn ValueWriter) -> io::Result<()> {
+        out.entity(
+            self.entity()
+                .ok_or_else(|| io::Error::other("span identity unavailable"))?,
+        )
+    }
+    fn __borrow(&self) -> Value<'_> {
+        self.entity().map_or(Value::Structured(self), Value::Entity)
     }
 }
 

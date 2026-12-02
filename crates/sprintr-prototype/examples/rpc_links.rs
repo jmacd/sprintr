@@ -8,15 +8,20 @@ use serde::{Deserialize, Serialize};
 mod projection;
 use sprintr_prototype::{
     Argument, Attribute, Context, Definition, EntityContext, EntityHandle, GlobalRecordRef,
-    IdentityValue, Logger, Message, Renderer, STATEMENT, StatementTemplate, attributes, context,
-    entities,
+    IdentityValue, Instrument, Logger, Message, Renderer, STATEMENT, Span, StatementTemplate,
+    attributes, context, entities, span,
 };
 use std::{
     fs::File,
-    io::{self, BufRead, BufReader, Read, Write},
-    net::{SocketAddr, TcpListener, TcpStream},
+    io::{self, BufRead, BufReader, Write},
+    net::SocketAddr,
     num::NonZeroU128,
     time::Duration,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    time::timeout,
 };
 
 attributes! {
@@ -32,6 +37,8 @@ attributes! {
     observation_ids: entity(native_span) = "rpc.observation_ids";
     /// Native identity carried by the peer for the referenced observation
     peer_ids: entity(native_span) = "rpc.peer_ids";
+    /// Reserved identity for the end observation, distinct from the operation
+    close_marker: entity(end_marker) = "rpc.close_marker";
 }
 entities! {
     /// A process execution
@@ -40,6 +47,9 @@ entities! {
     /// A native OTel trace/span pair
     #[named(global, id = (sprintr_prototype::schema::trace_id, sprintr_prototype::schema::span_id))]
     native_span = "rpc.native_span";
+    /// End-marker nonce allocated at operation creation (never sent to the peer)
+    #[named(global, id = sprintr_prototype::schema::span_id)]
+    end_marker = "rpc.end_marker";
 }
 
 fn invalid(s: impl std::fmt::Display) -> io::Error {
@@ -69,6 +79,23 @@ fn accepted(guid: NonZeroU128, event: Context) -> io::Result<GlobalRecordRef> {
     Ok(GlobalRecordRef { guid, record })
 }
 
+fn random_id<const N: usize>() -> io::Result<String> {
+    let mut bytes = [0; N];
+    loop {
+        getrandom::fill(&mut bytes).map_err(|e| io::Error::other(e.to_string()))?;
+        if bytes.iter().any(|b| *b != 0) {
+            return Ok(bytes.iter().map(|b| format!("{b:02x}")).collect());
+        }
+    }
+}
+
+// The start observation represents the operation's own native ID. Its distinct
+// end observation also needs a stable carrier ID for repeated OTLP exports.
+fn operation(start: impl FnOnce() -> Span) -> io::Result<Span> {
+    let marker = end_marker.named(random_id::<8>()?, serde_json::json!({}))?;
+    Ok(close_marker.context(&marker)?.in_scope(start))
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NativeIds {
@@ -78,25 +105,16 @@ struct NativeIds {
 
 impl NativeIds {
     fn fresh(trace: Option<&str>) -> io::Result<Self> {
-        fn random<const N: usize>() -> io::Result<String> {
-            let mut bytes = [0; N];
-            loop {
-                getrandom::fill(&mut bytes).map_err(|e| io::Error::other(e.to_string()))?;
-                if bytes.iter().any(|b| *b != 0) {
-                    return Ok(bytes.iter().map(|b| format!("{b:02x}")).collect());
-                }
-            }
-        }
         let trace_id = match trace {
             Some(id) => id.to_owned(),
             None => match Context::current().span() {
                 Some(active) => format!("{:032x}", active.trace_id()),
-                None => random::<16>()?,
+                None => random_id::<16>()?,
             },
         };
         Ok(Self {
             trace_id,
-            span_id: random::<8>()?,
+            span_id: random_id::<8>()?,
         })
     }
 
@@ -157,31 +175,29 @@ struct Packet {
     ids: NativeIds,
 }
 
-struct Rpc(BufReader<TcpStream>);
+struct Rpc(tokio::io::BufReader<TcpStream>);
 impl Rpc {
-    fn new(stream: TcpStream) -> io::Result<Self> {
-        let timeout = Some(Duration::from_secs(10));
-        stream.set_read_timeout(timeout)?;
-        stream.set_write_timeout(timeout)?;
-        Ok(Self(BufReader::new(stream)))
+    fn new(stream: TcpStream) -> Self {
+        Self(tokio::io::BufReader::new(stream))
     }
 
-    fn send(&mut self, body: &str, origin: &Origin) -> io::Result<()> {
-        let stream = self.0.get_mut();
-        serde_json::to_writer(
-            &mut *stream,
-            &Packet {
-                body: body.into(),
-                origin: origin.address.to_string(),
-                ids: origin.ids.clone(),
-            },
-        )?;
-        stream.write_all(b"\n")
+    async fn send(&mut self, body: &str, origin: &Origin) -> io::Result<()> {
+        let mut bytes = serde_json::to_vec(&Packet {
+            body: body.into(),
+            origin: origin.address.to_string(),
+            ids: origin.ids.clone(),
+        })?;
+        bytes.push(b'\n');
+        timeout(Duration::from_secs(10), self.0.get_mut().write_all(&bytes)).await?
     }
 
-    fn read(&mut self) -> io::Result<(String, Origin)> {
+    async fn read(&mut self) -> io::Result<(String, Origin)> {
         let mut bytes = Vec::new();
-        (&mut self.0).take(4097).read_until(b'\n', &mut bytes)?;
+        timeout(
+            Duration::from_secs(10),
+            (&mut self.0).take(4097).read_until(b'\n', &mut bytes),
+        )
+        .await??;
         if bytes.len() > 4096 || bytes.last() != Some(&b'\n') {
             return Err(invalid("incomplete or oversized RPC packet"));
         }
@@ -197,39 +213,50 @@ impl Rpc {
     }
 }
 
-fn server(guid: NonZeroU128) -> io::Result<()> {
-    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+async fn server(guid: NonZeroU128) -> io::Result<()> {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     writeln!(io::stdout().lock(), "{}", listener.local_addr()?)?;
     io::stdout().flush()?;
-    let mut rpc = Rpc::new(listener.accept()?.0)?;
+    let mut rpc = Rpc::new(listener.accept().await?.0);
     for _ in 0..2 {
-        let (body, client) = rpc.read()?;
+        let (body, client) = rpc.read().await?;
         let received = capture(guid, Some(&client.ids.trace_id), Some(&client), || {
             context!("received {body:s} from {}", request_ref = client.address)
         })?;
-        rpc.send(&body, &received)?;
+        rpc.send(&body, &received).await?;
     }
     Ok(())
 }
 
-fn client(guid: NonZeroU128, addr: &str) -> io::Result<()> {
+async fn client(guid: NonZeroU128, addr: &str) -> io::Result<()> {
     let addr: SocketAddr = addr.parse().map_err(invalid)?;
     if !addr.ip().is_loopback() {
         return Err(invalid("fixture requires a loopback RPC server"));
     }
-    let mut rpc = Rpc::new(TcpStream::connect_timeout(&addr, Duration::from_secs(10))?)?;
-    for _ in 0..2 {
-        let sent = capture(guid, None, None, || context!("sending ping"))?;
-        rpc.send("ping", &sent)?;
-        let (body, reply) = rpc.read()?;
-        if body != "ping" || reply.ids.trace_id != sent.ids.trace_id {
-            return Err(invalid("unexpected echo response"));
+    let mut rpc = Rpc::new(timeout(Duration::from_secs(10), TcpStream::connect(addr)).await??);
+    let session = operation(|| span!("RPC client session"))?;
+    async {
+        for i in 1u32..=2 {
+            let call = operation(|| span!("echo call {i:x}"))?;
+            async {
+                let sent = capture(guid, None, None, || context!("sending ping"))?;
+                rpc.send("ping", &sent).await?;
+                let (body, reply) = rpc.read().await?;
+                if body != "ping" || reply.ids.trace_id != sent.ids.trace_id {
+                    return Err(invalid("unexpected echo response"));
+                }
+                capture(guid, Some(&sent.ids.trace_id), Some(&reply), || {
+                    context!("echo {body:s} returned by {}", response_ref = reply.address)
+                })?;
+                Ok::<(), io::Error>(())
+            }
+            .instrument(call)
+            .await?;
         }
-        capture(guid, Some(&sent.ids.trace_id), Some(&reply), || {
-            context!("echo {body:s} returned by {}", response_ref = reply.address)
-        })?;
+        Ok(())
     }
-    Ok(())
+    .instrument(session)
+    .await
 }
 
 /// Project this fixture's typed top-level RPC roles. This is intentionally
@@ -345,12 +372,27 @@ fn display_rows(path: &str) -> io::Result<()> {
     read_log(path, |address, peer, event, reader, _, body| {
         let id = event.attrs[STATEMENT];
         let stmt = reader.statement(id).expect("accepted statement");
+        let links = event.span_links().map_err(invalid)?;
+        let addr = |record| {
+            GlobalRecordRef {
+                guid: address.guid,
+                record,
+            }
+            .to_string()
+        };
         serde_json::to_writer(
             &mut out,
             &serde_json::json!({
                 "address": address.to_string(), "peer":peer, "guid": format!("{:032x}", address.guid),
                 "thread":address.record.thread().to_string(), "seq":address.record.sequence().to_string(),
                 "statement":id.to_string(), "ts_ns":event.timestamp, "template":stmt.msg, "message":body,
+                "memberships":reader.entity_memberships(address.guid,event).map_err(invalid)?,
+                "span_start":links.map(|l|addr(l.current.address)), "trace_root":links.map(|l|addr(l.root.address)),
+                "parent_start":links.and_then(|l|l.parent.map(|p|addr(p.address))),
+                "app_trace_id":links.map(|l|format!("{:032x}",l.root.id)), "app_span_id":links.map(|l|format!("{:016x}",l.current.id)),
+                "span_phase":links.map(|_|match stmt.attrs.get("log.kind").map(String::as_str) {
+                    Some("SPAN_START")=>"start",Some("SPAN_END")=>"end",_=>"member"
+                }),
             }),
         )?;
         writeln!(out)
@@ -359,9 +401,18 @@ fn display_rows(path: &str) -> io::Result<()> {
 }
 
 fn main() -> io::Result<()> {
+    let runtime = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+    };
     match std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
-        [cmd, log] if cmd == "server" => peer("server", log, server),
-        [cmd, log, target] if cmd == "client" => peer("client", log, |guid| client(guid, target)),
+        [cmd, log] if cmd == "server" => {
+            peer("server", log, |guid| runtime()?.block_on(server(guid)))
+        }
+        [cmd, log, target] if cmd == "client" => peer("client", log, |guid| {
+            runtime()?.block_on(client(guid, target))
+        }),
         [cmd, log] if cmd == "rows" => rows(log),
         [cmd, log] if cmd == "display" => display_rows(log),
         [cmd, logs @ ..] if cmd == "spans" && !logs.is_empty() => projection::export(logs),

@@ -6,6 +6,7 @@ mod argument;
 mod exception;
 pub mod format;
 mod identity;
+mod membership;
 mod reference;
 mod span;
 mod structured;
@@ -15,6 +16,7 @@ mod tests;
 pub use argument::Argument;
 pub use exception::{EXCEPTION, EXCEPTION_CAUSE, EXCEPTION_CLASS, ExceptionTarget};
 pub use identity::{IdScope, IdentityComponent, IdentityValue};
+pub use membership::EntityMembership;
 pub use reference::{GlobalRecordRef, definition_fragment, push_pointer_token};
 pub use span::{SPAN_PARENT, SPAN_START, SpanLink, SpanLinks, TRACE_START, TraceLink};
 

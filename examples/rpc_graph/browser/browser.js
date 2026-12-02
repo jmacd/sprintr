@@ -13,7 +13,7 @@ function state() {
   const p = new URLSearchParams(location.hash.slice(1));
   const n = Number(p.get("page"));
   return { view: p.get("view") === "frequency" ? "frequency" : "timeline",
-    peer: p.get("peer"), format: p.get("format"), focus: p.get("focus"),
+    entity: p.get("entity"), peer: p.get("peer"), format: p.get("format"), focus: p.get("focus"),
     page: Number.isSafeInteger(n) && n > 0 && n < 1e8 ? n : 0 };
 }
 function href(s, updates) {
@@ -42,7 +42,7 @@ async function main() {
   await conn.query(`SET custom_extension_repository = '${extensions}'`);
   await conn.query("LOAD parquet");
   const registry = createFileRegistry(db);
-  for (const table of ["records", "edges"]) {
+  for (const table of ["records", "edges", "memberships"]) {
     const file = await registry.ensureFile(new URL(`${table}.parquet`, import.meta.url).href);
     if (!file) throw new Error(`Could not load ${table}.parquet`);
     await conn.query(`CREATE VIEW ${table} AS SELECT * FROM read_parquet('${file}')`);
@@ -62,6 +62,27 @@ async function main() {
       [id]: select.selectedIndex === 0 ? null : select.value, page: 0
     }); };
   }
+  const entities = await query(`SELECT m.entity, m.key, m.scope, count(*) AS n,
+      arg_min(r.message, r.address) FILTER (WHERE m.defined) AS definition_message
+    FROM memberships m JOIN records r ON r.address = m.address
+    GROUP BY m.entity, m.key, m.scope ORDER BY m.key, m.scope`);
+  const picker = $("entity");
+  picker.add(new Option("All entities", ""));
+  const captions = new Map(), groups = new Map();
+  for (const r of entities) {
+    const kind = r.key.split(":", 1)[0];
+    if (!groups.has(kind)) {
+      const group = el("optgroup");
+      group.label = kind;
+      picker.append(group);
+      groups.set(kind, group);
+    }
+    const name = r.key + (r.scope ? ` · execution ${r.scope.slice(0, 8)}` : "");
+    captions.set(r.entity, name);
+    const caption = r.definition_message ? r.definition_message.slice(0, 55) + " · " : "";
+    groups.get(kind).append(new Option(`${caption}${name} (${r.n})`, r.entity));
+  }
+  picker.onchange = () => { location.hash = href(state(), {entity: picker.value || null, page: 0, focus: null}); };
   $("controls").disabled = false;
 
   async function detail(s) {
@@ -80,7 +101,10 @@ async function main() {
     panel.append(el("p", `Thread ${row.thread} · statement ${row.statement}`, "meta"),
       link(`Filter by format: ${row.template || "(empty template)"}`,
         href(s, { format: row.template, view: "timeline", page: 0 })));
-    if ((s.peer !== null && row.peer !== s.peer) || (s.format !== null && row.template !== s.format)) {
+    const mentions = await query(`SELECT entity, key, defined, roles FROM memberships WHERE address = ?
+      ORDER BY defined DESC, key`, [s.focus]);
+    if ((s.peer !== null && row.peer !== s.peer) || (s.format !== null && row.template !== s.format)
+        || (s.entity !== null && !mentions.some(m => m.entity === s.entity))) {
       panel.append(el("p", "This record is outside the current list filters.", "meta"));
     }
     for (const outgoing of [true, false]) {
@@ -103,6 +127,16 @@ async function main() {
         panel.append(node);
       }
     }
+    panel.append(el("h3", "Entity logs"), el("span", "Select an entity to see every record that defines or refers to it.", "meta"));
+    const technical = el("details");
+    technical.append(el("summary", "Schema and stack frames"));
+    for (const m of mentions) {
+      const node = el("div", undefined, "entry");
+      node.append(link(captions.get(m.entity), href(s, {entity: m.entity, page: 0, focus: null})),
+        el("span", [m.defined ? "definition" : "", m.roles].filter(Boolean).join(" · "), "meta"));
+      (/^(log\.relation|log\.source):/.test(m.key) ? technical : panel).append(node);
+    }
+    if (technical.childElementCount > 1) panel.append(technical);
     return panel;
   }
 
@@ -110,7 +144,7 @@ async function main() {
   async function draw() {
     const version = ++generation;
     const s = state();
-    for (const id of ["peer", "format"]) {
+    for (const id of ["entity", "peer", "format"]) {
       const select = $(id);
       // Option 0 is "all"; a stored format may itself be the empty string.
       if (s[id] === null) select.selectedIndex = 0;
@@ -128,6 +162,10 @@ async function main() {
     const predicates = [], params = [];
     for (const [col, val] of [["peer", s.peer], ["template", s.format]]) {
       if (val !== null) { predicates.push(`${col} = ?`); params.push(val); }
+    }
+    if (s.entity !== null) {
+      predicates.push("address IN (SELECT address FROM memberships WHERE entity = ?)");
+      params.push(s.entity);
     }
     const from = " FROM records" + (predicates.length ? " WHERE " + predicates.join(" AND ") : "");
     try {

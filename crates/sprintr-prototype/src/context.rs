@@ -129,6 +129,7 @@ pub struct Context {
     bindings: Bindings,
     origin: Option<RecordAddress>,
     span: Option<SpanRef>,
+    pub(crate) trace_entity: Option<crate::Trace>,
 }
 
 scoped_tls_hkt::scoped_thread_local!(static CURRENT: Context);
@@ -140,6 +141,7 @@ impl Context {
             bindings: Bindings::Empty,
             origin: None,
             span: None,
+            trace_entity: None,
         }
     }
 
@@ -163,6 +165,11 @@ impl Context {
     }
 
     pub(crate) fn for_span(mut self, span: Option<SpanRef>) -> Self {
+        if self.trace_entity.as_ref().map(crate::Trace::trace_id)
+            != span.as_ref().map(SpanRef::trace_id)
+        {
+            self.trace_entity = None;
+        }
         self.origin = span.as_ref().map(SpanRef::start);
         self.span = span;
         self

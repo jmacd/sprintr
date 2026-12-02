@@ -14,6 +14,7 @@ mod context;
 mod declare;
 mod entity;
 mod exception;
+mod instrument;
 mod replay;
 mod runtime;
 pub mod schema;
@@ -35,8 +36,9 @@ pub use declare::{Attribute, Entity, Named};
 pub use entity::BorrowedArgument as Value;
 pub use entity::{EntityHandle, EntityIdentity, IdentityScopeRef, IdentityValues, Within};
 pub use exception::{ExceptionRef, StructuredError};
+pub use instrument::{Instrument, Instrumented};
 pub use replay::{ReplayMode, replay};
-pub use span::{Span, SpanOwner, SpanRef};
+pub use span::{Span, SpanOwner, SpanRef, Trace};
 pub use sprintr_message::{
     Argument, ArgumentBinding, ContextRef, Definition, EncodeDefinition, GlobalRecordRef, IdScope,
     IdentityValue, Message, RECORD, RELATION, RELATION_PREFIX, RecordAddress, RelationDefinition,
@@ -648,23 +650,26 @@ pub mod __private {
         arguments: &[BorrowedArgument<'_>],
     ) -> crate::Span {
         let base = Context::current();
-        let start = super::span::Start::new(base.span());
-        let reference = match start {
-            Ok(start) => accepted_address(dispatch(
-                statement,
-                stack,
-                super::EventArgs {
-                    values: arguments,
-                    kind: super::EventKind::SpanStart(&start),
-                },
-            ))
-            .map(|address| start.accepted(address)),
+        let start = super::span::Start::new(&base);
+        let (reference, entities) = match start {
+            Ok(start) => {
+                let reference = accepted_address(dispatch(
+                    statement,
+                    stack,
+                    super::EventArgs {
+                        values: arguments,
+                        kind: super::EventKind::SpanStart(&start),
+                    },
+                ))
+                .map(|address| start.accepted(address));
+                (reference, Some(start.entities))
+            }
             Err(error) => {
                 report(Err(error));
-                None
+                (None, None)
             }
         };
-        crate::Span::new(base, reference)
+        crate::Span::new(base, reference, entities)
     }
 
     pub(super) fn dispatch(

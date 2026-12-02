@@ -50,6 +50,13 @@ crate::entities! {
     #[named(global)]
     pub struct_encode = "struct.encode";
 
+    /// Application trace, globally identified by its trace ID
+    #[named(global, id = trace_id)]
+    pub trace = "trace";
+    /// Application operation, identified by its span ID within the trace
+    #[named(within = trace, id = span_id)]
+    pub span = "span";
+
     /// Start record of this span, named by its 16-digit span ID
     #[named(within = trace_start, id = span_id)]
     pub span_start = "span.start";
@@ -105,7 +112,9 @@ crate::attributes! {
 }
 
 /// Resolution order for sprintr's own declarations; not a reservation.
-pub(crate) static DECLARATIONS: [Declaration; 29] = [
+pub(crate) static DECLARATIONS: [Declaration; 31] = [
+    Declaration::Relation(trace.__meta()),
+    Declaration::Relation(span.__meta()),
     Declaration::Relation(symbol_bundle.__meta()),
     Declaration::Relation(recorded_symbols.__meta()),
     Declaration::Relation(exception.__meta()),
