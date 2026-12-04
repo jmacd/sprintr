@@ -83,7 +83,7 @@ impl RecordAddress {
 }
 
 /// An exact record in one process execution, independent of the receiving stream.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct GlobalRecordRef {
     pub guid: NonZeroU128,
     pub record: RecordAddress,
@@ -98,6 +98,19 @@ impl fmt::Display for GlobalRecordRef {
             self.record.thread(),
             self.record.sequence()
         )
+    }
+}
+
+impl serde::Serialize for GlobalRecordRef {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(self)
+    }
+}
+impl<'de> serde::Deserialize<'de> for GlobalRecordRef {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        String::deserialize(d)?
+            .parse()
+            .map_err(serde::de::Error::custom)
     }
 }
 

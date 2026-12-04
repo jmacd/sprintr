@@ -4,8 +4,8 @@ use clap::Args;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use sprintr_prototype::{
-    Definition, IdScope, IdentityValue, Message, RECORD, RELATION_PREFIX, RecordingScope, Renderer,
-    STATEMENT, symbols::RecordedSymbols,
+    Definition, IdScope, IdentityValue, Message, OtelSpanIds, RECORD, RELATION_PREFIX,
+    RecordingScope, Renderer, STATEMENT, symbols::RecordedSymbols,
 };
 use std::{
     collections::BTreeMap,
@@ -163,11 +163,14 @@ fn rows(path: &Path, execution: Option<NonZeroU128>, out: &mut impl Write) -> io
                     _ => None,
                 })
                 .collect();
+            let properties = recorded_properties(&event, &reader, &body)?;
             Ok(
                 json!({"address":scope.address(address),"guid":namespace,"source":source,
                 "thread":address.thread().to_string(),"seq":event.attrs[RECORD].to_string(),
                 "statement":event.attrs[STATEMENT].to_string(),"ts_ns":event.timestamp,
-                "message":body,"template":stmt.msg,"stack_frames":frames,"schemas":schemas,
+                "message":body,"template":stmt.msg,"stack_frames":frames,"schemas":schemas,"properties":properties,
+                "encoding_trace_id":event.otel.as_ref().map(|e|format!("{:032x}",e.observation.trace_id)),
+                "encoding_span_id":event.otel.as_ref().map(|e|format!("{:016x}",e.observation.span_id)),
                 "memberships":reader.entity_memberships(scope,&event).map_err(invalid)?}),
             )
         };
@@ -180,6 +183,90 @@ fn rows(path: &Path, execution: Option<NonZeroU128>, out: &mut impl Write) -> io
         return Err(invalid("empty recording"));
     }
     Ok(())
+}
+
+/// Facts are attached to the record that supplies them. A mention never
+/// overwrites a property and a missing end never implies that work ended.
+fn recorded_properties(
+    event: &Message,
+    reader: &Renderer,
+    body: &str,
+) -> io::Result<Vec<(String, String, String)>> {
+    let mut facts = Vec::new();
+    for (key, def) in &event.defs {
+        let Definition::Entity(object) = def else {
+            continue;
+        };
+        for component in reader.identity_components(key).map_err(invalid)? {
+            let schema = reader
+                .relation(&component.entity_type)
+                .expect("accepted relation");
+            for (name, value) in schema.id_keys.iter().zip(component.values) {
+                let value = match value {
+                    IdentityValue::String(s) => s,
+                    IdentityValue::Unsigned(n) => n.to_string(),
+                };
+                facts.push((key.clone(), name.clone(), value));
+            }
+        }
+        // Symbol packs are bulk binary artifacts, not inspector text.
+        if key.starts_with("log.symbol_bundle:") {
+            continue;
+        }
+        for (name, value) in object {
+            let value = value
+                .as_str()
+                .map_or_else(|| value.to_string(), str::to_owned);
+            facts.push((key.clone(), name.clone(), value));
+        }
+    }
+    let stmt = reader
+        .statement(event.attrs[STATEMENT])
+        .expect("accepted template");
+    if let Some(links) = event.span_links().map_err(invalid)? {
+        let key = OtelSpanIds {
+            trace_id: links.root.id,
+            span_id: links.current.id,
+        }
+        .span_key();
+        match stmt.attrs.get("log.kind").map(String::as_str) {
+            Some("SPAN_START") => {
+                facts.push((key.clone(), "name".into(), body.into()));
+                facts.push((
+                    key.clone(),
+                    "start.time_unix_nano".into(),
+                    event.timestamp.to_string(),
+                ));
+                if let Some(parent) = links.parent {
+                    facts.push((
+                        key.clone(),
+                        "parent.span_id".into(),
+                        format!("{:016x}", parent.id),
+                    ));
+                }
+                for (role, bound) in &event.context {
+                    facts.push((key.clone(), format!("context.{role}"), bound.entity.clone()));
+                }
+                for (role, binding) in stmt.refs.iter().flatten() {
+                    let value = serde_json::to_value(&event.args[binding.argument])?;
+                    facts.push((
+                        key.clone(),
+                        role.clone(),
+                        value
+                            .as_str()
+                            .map_or_else(|| value.to_string(), str::to_owned),
+                    ));
+                }
+            }
+            Some("SPAN_END") => facts.push((
+                key,
+                "end.time_unix_nano".into(),
+                event.timestamp.to_string(),
+            )),
+            _ => (),
+        }
+    }
+    Ok(facts)
 }
 
 pub(super) fn publish(opts: Options) -> io::Result<()> {
@@ -285,6 +372,61 @@ mod tests {
     attributes! {
         /// Record that scheduled this job
         scheduled_by: entity(sprintr_prototype::schema::log_record) = "build.scheduled_by";
+        /// Selected input for a child operation
+        current_input: entity(input_file) = "build.current_input";
+    }
+
+    /// Scenario: two children are started with different active input bindings.
+    /// Guarantees: each start shows the value captured then, each end supplies
+    /// its own time, and logging about a child does not change its properties.
+    #[test]
+    fn span_properties_come_from_their_source_records() {
+        let mut logger = Logger::new(Vec::new());
+        logger.start().unwrap();
+        logger.with_default(|| {
+            sprintr_prototype::span!("parent").in_scope(|| {
+                for path in ["one", "two"] {
+                    let input = input_file.new(json!({"path":path})).unwrap();
+                    current_input.context(&input).unwrap().in_scope(|| {
+                        let child = sprintr_prototype::span!("child");
+                        child.in_scope(|| info!("inside {child}"));
+                    });
+                }
+            });
+        });
+        let mut reader = Renderer::default();
+        let mut inputs = Vec::new();
+        let mut ends = 0;
+        for event in
+            serde_json::Deserializer::from_slice(&logger.into_inner()).into_iter::<Message>()
+        {
+            let event = event.unwrap();
+            let body = reader.render_body(&event).unwrap();
+            let facts = recorded_properties(&event, &reader, &body).unwrap();
+            if body == "child" {
+                let expected = &event.context["build.current_input"].entity;
+                let (key, _, value) = facts
+                    .iter()
+                    .find(|f| f.1 == "context.build.current_input")
+                    .unwrap();
+                assert!(key.starts_with("span:"));
+                assert_eq!(value, expected);
+                assert!(facts.iter().any(|f| &f.0 == key && f.1 == "parent.span_id"));
+                inputs.push(value.clone());
+            } else if body.starts_with("inside ") {
+                assert!(facts.iter().all(|f| !f.0.starts_with("span:")));
+            } else if body == "span ended" {
+                assert!(
+                    facts
+                        .iter()
+                        .any(|f| f.1 == "end.time_unix_nano" && f.2 == event.timestamp.to_string())
+                );
+                ends += 1;
+            }
+        }
+        assert_eq!(inputs.len(), 2);
+        assert_ne!(inputs[0], inputs[1]);
+        assert_eq!(ends, 3);
     }
 
     /// Scenario: a build log has a nested local entity reference and a remote
@@ -324,6 +466,11 @@ mod tests {
             .find(|m| m["key"].as_str().unwrap().starts_with("build.input:"))
             .unwrap();
         assert_eq!(file["definition_origins"], json!([event["address"]]));
+        assert!(event["properties"].as_array().unwrap().contains(&json!([
+            file["key"],
+            "path",
+            "main.rs"
+        ])));
         assert_eq!(file["roles"], json!(["args/0/0"]));
         let remote = members
             .iter()

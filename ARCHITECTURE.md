@@ -497,7 +497,7 @@ under their full names. Each emitted record has both `seq` and `thread`.
 The required `ts` field is the capture time in unsigned Unix nanoseconds.
 It is not part of the record address. Text playback shows UTC to milliseconds.
 
-### OTLP trace carrier: RPC fixture profile `rpc/1`
+### OTLP trace carrier: RPC fixture profile `rpc/2`
 
 One observation is an instantaneous INTERNAL span. Its resource identifies
 the process execution; its instrumentation scope identifies the library and
@@ -507,8 +507,19 @@ carrier identifies **this observation**, not the surrounding operation.
 The client uses its active trace if available or starts a trace; each
 observation gets a fresh nonzero span ID. The RPC packet transmits the
 accepted address and that actual pair. They are never inferred from a
-timestamp, a hash, or the peer's current span. The JSON fixture keeps own
-and peer IDs as roles bound to compound named entities.
+timestamp, a hash, or the peer's current span. New recordings keep these
+pairs under the optional top-level `otel` encoding metadata, **not** in
+`attrs` or `defs`. `otel.observation` is the pair for this record;
+`otel.links` maps an exact peer record address to its transmitted pair.
+Startup can therefore be encoded as an instantaneous OTel span without
+claiming a logical application span. Plain logging omits `otel` entirely.
+
+A logical span is the ordinary `span` entity identified by `span.id` in
+the scope of `trace.id`; its accepted definition is sufficient to identify
+the operation across processes. Start and end are distinct records in its
+virtual log. The browser presents the name, parent, timestamps, and bound
+properties **with the records that supplied them**. An ordinary mention
+adds no property value. There is no live-state reducer in playback.
 
 Args and definitions become span events with explicit body-relative paths,
 type tags and scalar values. Container markers retain empty arrays/objects;

@@ -38,13 +38,14 @@ pub use entity::{EntityHandle, EntityIdentity, IdentityScopeRef, IdentityValues,
 pub use exception::{ExceptionRef, StructuredError};
 pub use instrument::{Instrument, Instrumented};
 pub use replay::{ReplayMode, replay};
+pub use span::observation_ids;
 pub use span::{Span, SpanOwner, SpanRef, Trace};
 pub use sprintr_message::{
     Argument, ArgumentBinding, ContextRef, Definition, EncodeDefinition, GlobalEntityRef,
-    GlobalRecordRef, IdScope, IdentityValue, Message, RECORD, RELATION, RELATION_PREFIX,
-    RecordAddress, RecordingScope, RelationDefinition, RelationKind, RelationType, Renderer,
-    SOURCE, STACK, STATEMENT, STATEMENT_PREFIX, STRUCT_ENCODE, StatementSource, StatementTemplate,
-    THREAD, format, format::FormatError,
+    GlobalRecordRef, IdScope, IdentityValue, Message, OtelEncoding, OtelSpanIds, RECORD, RELATION,
+    RELATION_PREFIX, RecordAddress, RecordingScope, RelationDefinition, RelationKind, RelationType,
+    Renderer, SOURCE, STACK, STATEMENT, STATEMENT_PREFIX, STRUCT_ENCODE, StatementSource,
+    StatementTemplate, THREAD, format, format::FormatError,
 };
 pub use structured::{StructuredValue, ValueWriter};
 
@@ -283,8 +284,16 @@ macro_rules! error {
 /// Record the creation of a detached context using the current bindings.
 /// The returned [`Context`] has its own [`Context::origin`] if the output
 /// accepted its creation record. Creating it does not enter it.
+/// `context!(otel = &encoding, "...", ...)` tags only this observation for
+/// export using preallocated IDs. The encoding is never a context binding.
 #[macro_export]
 macro_rules! context {
+    (otel = $encoding:expr, $($input:tt)*) => {
+        $crate::__private::created_context(
+            $crate::Context::current(),
+            $crate::__record!([$encoding] $crate; [$crate::schema::log_kind::CONTEXT_START]; $($input)*)
+        )
+    };
     ($($input:tt)*) => {
         $crate::__private::created_context(
             $crate::Context::current(),
@@ -316,6 +325,7 @@ struct EventArgs<'a> {
 #[derive(Clone, Copy)]
 enum EventKind<'a> {
     Ordinary,
+    Encoded(&'a OtelEncoding),
     SpanStart(&'a span::Start),
     Exception(exception::Occurrence),
 }
@@ -334,6 +344,12 @@ impl<W: Write> Logger<W> {
 }
 
 impl<W: Write, B: RecordBuffer> Logger<W, B> {
+    /// Give every emitted record an OTLP carrier identity, including startup.
+    /// Plain loggers do not incur the ID-generation cost.
+    pub fn enable_otel_encoding(&mut self) {
+        self.state.otel_encoding = true;
+    }
+
     /// Select storage, including a fixed [`buffer::StackBuffer`].
     pub fn with_buffer(writer: W, buffer: B) -> Self {
         Self {
@@ -634,13 +650,14 @@ pub mod __private {
         statement: &'static Statement,
         stack: io::Result<&[u64]>,
         arguments: &[BorrowedArgument<'_>],
+        encoding: Option<&crate::OtelEncoding>,
     ) -> io::Result<Option<RecordAddress>> {
         dispatch(
             statement,
             stack,
             super::EventArgs {
                 values: arguments,
-                kind: super::EventKind::Ordinary,
+                kind: encoding.map_or(super::EventKind::Ordinary, super::EventKind::Encoded),
             },
         )
     }

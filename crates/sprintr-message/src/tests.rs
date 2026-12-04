@@ -31,6 +31,26 @@ fn message(value: Value) -> Message {
     serde_json::from_value(value).unwrap()
 }
 
+/// Scenario: transport metadata accompanies an otherwise ordinary record.
+/// Guarantees: optional metadata round-trips independently of entities; malformed
+/// IDs and peer record addresses fail loudly instead of silently changing targets.
+#[test]
+fn transport_ids_are_optional_and_canonical() {
+    let mut wire = snapshot();
+    assert!(message(wire.clone()).otel.is_none());
+    let ids = json!({"trace_id":"00000000000000000000000000000001","span_id":"0000000000000002"});
+    let target = "#/log.guid/00000000000000000000000000000003/log.thread/7/log.record/0";
+    wire["otel"] = json!({"observation":ids,"links":{(target):ids}});
+    assert_eq!(serde_json::to_value(message(wire.clone())).unwrap(), wire);
+    for bad in ["0000000000000000", "ABC", "000000000000000A", "1"] {
+        let mut malformed = wire.clone();
+        malformed["otel"]["observation"]["span_id"] = json!(bad);
+        assert!(serde_json::from_value::<Message>(malformed).is_err());
+    }
+    wire["otel"]["links"] = json!({"not a record address":ids});
+    assert!(serde_json::from_value::<Message>(wire).is_err());
+}
+
 #[test]
 fn stack_pcs_use_a_source_schema_not_individual_definitions() {
     let mut wire = snapshot();

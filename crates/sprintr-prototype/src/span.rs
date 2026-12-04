@@ -6,6 +6,28 @@ use std::io::{self, Write};
 use std::num::{NonZeroU64, NonZeroU128};
 use std::sync::Arc;
 
+/// Allocate an observation identity in the given trace, or an independent
+/// trace when there is no application context. This creates no entity.
+pub fn observation_ids(trace: Option<NonZeroU128>) -> io::Result<crate::OtelSpanIds> {
+    let rng_error = |e| io::Error::other(format!("cannot generate tracing ID: {e}"));
+    let trace_id = match trace {
+        Some(id) => id,
+        None => loop {
+            let mut bytes = [0; 16];
+            getrandom::fill(&mut bytes).map_err(rng_error)?;
+            if let Some(id) = NonZeroU128::new(u128::from_be_bytes(bytes)) {
+                break id;
+            }
+        },
+    };
+    let span_id = loop {
+        if let Some(id) = NonZeroU64::new(getrandom::u64().map_err(rng_error)?) {
+            break id;
+        }
+    };
+    Ok(crate::OtelSpanIds { trace_id, span_id })
+}
+
 /// A transferable reference to an accepted span start. Cloning this reference
 /// never extends the span's lifetime.
 #[derive(Clone, Debug)]
@@ -103,25 +125,20 @@ pub(crate) struct LocalEntities {
 }
 
 impl Start {
+    pub(crate) fn ids(&self) -> crate::OtelSpanIds {
+        crate::OtelSpanIds {
+            trace_id: self.trace,
+            span_id: self.span,
+        }
+    }
+
     pub(crate) fn new(base: &Context) -> io::Result<Self> {
         let parent = base.span();
-        let rng_error = |e| io::Error::other(format!("cannot generate tracing ID: {e}"));
-        let span = loop {
-            if let Some(id) = NonZeroU64::new(getrandom::u64().map_err(rng_error)?)
-                && parent.is_none_or(|p| p.span_id() != id)
-            {
-                break id;
+        let (trace, span) = loop {
+            let ids = observation_ids(parent.map(SpanRef::trace_id))?;
+            if parent.is_none_or(|p| p.span_id() != ids.span_id) {
+                break (ids.trace_id, ids.span_id);
             }
-        };
-        let trace = match parent {
-            Some(p) => p.trace_id(),
-            None => loop {
-                let mut bytes = [0; 16];
-                getrandom::fill(&mut bytes).map_err(rng_error)?;
-                if let Some(id) = NonZeroU128::new(u128::from_be_bytes(bytes)) {
-                    break id;
-                }
-            },
         };
         let trace_entity = match &base.trace_entity {
             Some(existing) if existing.id == trace => existing.clone(),

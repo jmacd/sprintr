@@ -72,7 +72,11 @@ struct Uses<'a> {
 }
 
 fn span_key(trace: std::num::NonZeroU128, span: std::num::NonZeroU64) -> String {
-    format!("span:[[\"{trace:032x}\"],[\"{span:016x}\"]]")
+    crate::OtelSpanIds {
+        trace_id: trace,
+        span_id: span,
+    }
+    .span_key()
 }
 
 impl Uses<'_> {

@@ -7,9 +7,9 @@ use serde::{Deserialize, Serialize};
 #[path = "rpc_links/projection.rs"]
 mod projection;
 use sprintr_prototype::{
-    Argument, Attribute, Context, Definition, EntityContext, EntityHandle, GlobalEntityRef,
-    GlobalRecordRef, IdentityValue, Instrument, Logger, Message, Renderer, STATEMENT, Span,
-    StatementTemplate, attributes, context, entities, span,
+    Argument, Context, Definition, GlobalEntityRef, GlobalRecordRef, IdentityValue, Instrument,
+    Logger, Message, OtelEncoding, OtelSpanIds, Renderer, STATEMENT, StatementTemplate, attributes,
+    context, entities, observation_ids, span,
 };
 use std::{
     fs::File,
@@ -35,23 +35,11 @@ attributes! {
     response_ref: entity(sprintr_prototype::schema::log_record) = "rpc.response";
     /// Application context exported by the client for this call
     rpc_context: entity(sprintr_prototype::schema::span) = "rpc.context";
-    /// Native identity of this observation's OTel span
-    observation_ids: entity(native_span) = "rpc.observation_ids";
-    /// Native identity carried by the peer for the referenced observation
-    peer_ids: entity(native_span) = "rpc.peer_ids";
-    /// Reserved identity for the end observation, distinct from the operation
-    close_marker: entity(end_marker) = "rpc.close_marker";
 }
 entities! {
     /// A process execution
     #[named(global, id = log_guid)]
     process = "log.process";
-    /// A native OTel trace/span pair
-    #[named(global, id = (sprintr_prototype::schema::trace_id, sprintr_prototype::schema::span_id))]
-    native_span = "rpc.native_span";
-    /// End-marker nonce allocated at operation creation (never sent to the peer)
-    #[named(global, id = sprintr_prototype::schema::span_id)]
-    end_marker = "rpc.end_marker";
 }
 
 fn invalid(s: impl std::fmt::Display) -> io::Error {
@@ -65,10 +53,9 @@ fn peer(role: &str, path: &str, run: impl FnOnce(NonZeroU128) -> io::Result<()>)
         .ok_or_else(|| invalid("zero execution GUID"))?;
     let handle = process.named(format!("{guid:032x}"), serde_json::json!({"peer":role}))?;
     let mut logger = Logger::new(File::create_new(path)?);
+    logger.enable_otel_encoding();
     origin_process.context(&handle)?.in_scope(|| {
-        NativeIds::fresh(None)?
-            .bind(&observation_ids)?
-            .in_scope(|| logger.start())?;
+        logger.start()?;
         logger.with_default(|| run(guid))?;
         logger.flush()
     })
@@ -81,103 +68,25 @@ fn accepted(guid: NonZeroU128, event: Context) -> io::Result<GlobalRecordRef> {
     Ok(GlobalRecordRef { guid, record })
 }
 
-fn random_id<const N: usize>() -> io::Result<String> {
-    let mut bytes = [0; N];
-    loop {
-        getrandom::fill(&mut bytes).map_err(|e| io::Error::other(e.to_string()))?;
-        if bytes.iter().any(|b| *b != 0) {
-            return Ok(bytes.iter().map(|b| format!("{b:02x}")).collect());
-        }
-    }
-}
-
-// The start observation represents the operation's own native ID. Its distinct
-// end observation also needs a stable carrier ID for repeated OTLP exports.
-fn operation(start: impl FnOnce() -> Span) -> io::Result<Span> {
-    let marker = end_marker.named(random_id::<8>()?, serde_json::json!({}))?;
-    Ok(close_marker.context(&marker)?.in_scope(start))
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct NativeIds {
-    trace_id: String,
-    span_id: String,
-}
-
-impl NativeIds {
-    fn from_span(reference: &GlobalEntityRef) -> io::Result<Self> {
-        let suffix = reference
-            .key
-            .strip_prefix("span:")
-            .ok_or_else(|| invalid("RPC context must reference a span entity"))?;
-        let [[trace_id], [span_id]]: [[String; 1]; 2] = serde_json::from_str(suffix)?;
-        let ids = Self { trace_id, span_id };
-        ids.bytes()?;
-        Ok(ids)
-    }
-
-    fn fresh(trace: Option<&str>) -> io::Result<Self> {
-        let trace_id = match trace {
-            Some(id) => id.to_owned(),
-            None => match Context::current().span() {
-                Some(active) => format!("{:032x}", active.trace_id()),
-                None => random_id::<16>()?,
-            },
-        };
-        Ok(Self {
-            trace_id,
-            span_id: random_id::<8>()?,
-        })
-    }
-
-    fn bytes(&self) -> io::Result<(Vec<u8>, Vec<u8>)> {
-        fn decode(s: &str, n: usize) -> io::Result<Vec<u8>> {
-            if s.len() != n * 2
-                || !s
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-                || s.bytes().all(|b| b == b'0')
-            {
-                return Err(invalid("invalid native trace/span ID"));
-            }
-            (0..n)
-                .map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).map_err(invalid))
-                .collect()
-        }
-        Ok((decode(&self.trace_id, 16)?, decode(&self.span_id, 8)?))
-    }
-
-    fn bind(&self, attr: &'static Attribute<EntityHandle>) -> io::Result<EntityContext> {
-        let handle = native_span.named(
-            (self.trace_id.as_str(), self.span_id.as_str()),
-            serde_json::json!({}),
-        )?;
-        attr.context(&handle)
-    }
-}
-
 struct Origin {
     address: GlobalRecordRef,
-    ids: NativeIds,
+    ids: OtelSpanIds,
 }
 
 fn capture(
     guid: NonZeroU128,
     context: &GlobalEntityRef,
     remote: Option<&Origin>,
-    emit: impl FnOnce() -> Context,
+    emit: impl FnOnce(&OtelEncoding) -> Context,
 ) -> io::Result<Origin> {
-    let active = NativeIds::from_span(context)?;
-    let ids = NativeIds::fresh(Some(&active.trace_id))?;
-    let remote = remote.map(|r| r.ids.bind(&peer_ids)).transpose()?;
+    let active = OtelSpanIds::from_span(context).map_err(invalid)?;
+    let ids = observation_ids(Some(active.trace_id))?;
+    let mut encoding = OtelEncoding::new(ids);
+    if let Some(remote) = remote {
+        encoding.links.insert(remote.address, remote.ids);
+    }
     let binding = rpc_context.context(context)?;
-    let event = ids.bind(&observation_ids)?.in_scope(|| {
-        binding.in_scope(|| match remote {
-            Some(binding) => binding.in_scope(emit),
-            None => emit(),
-        })
-    });
+    let event = binding.in_scope(|| emit(&encoding));
     Ok(Origin {
         address: accepted(guid, event)?,
         ids,
@@ -189,7 +98,7 @@ fn capture(
 struct Packet {
     body: String,
     origin: String,
-    ids: NativeIds,
+    ids: OtelSpanIds,
     context: String,
 }
 
@@ -208,7 +117,7 @@ impl Rpc {
         let mut bytes = serde_json::to_vec(&Packet {
             body: body.into(),
             origin: origin.address.to_string(),
-            ids: origin.ids.clone(),
+            ids: origin.ids,
             context: context.to_string(),
         })?;
         bytes.push(b'\n');
@@ -226,9 +135,8 @@ impl Rpc {
             return Err(invalid("incomplete or oversized RPC packet"));
         }
         let packet: Packet = serde_json::from_slice(&bytes)?;
-        packet.ids.bytes()?;
         let context = packet.context.parse().map_err(invalid)?;
-        if NativeIds::from_span(&context)?.trace_id != packet.ids.trace_id {
+        if OtelSpanIds::from_span(&context).map_err(invalid)?.trace_id != packet.ids.trace_id {
             return Err(invalid(
                 "RPC context and observation belong to different traces",
             ));
@@ -251,8 +159,12 @@ async fn server(guid: NonZeroU128) -> io::Result<()> {
     let mut rpc = Rpc::new(listener.accept().await?.0);
     for _ in 0..2 {
         let (body, client, context) = rpc.read().await?;
-        let received = capture(guid, &context, Some(&client), || {
-            context!("received {body:s} from {}", request_ref = client.address)
+        let received = capture(guid, &context, Some(&client), |encoding| {
+            context!(
+                otel = encoding,
+                "received {body:s} from {}",
+                request_ref = client.address
+            )
         })?;
         rpc.send(&body, &received, &context).await?;
     }
@@ -265,22 +177,28 @@ async fn client(guid: NonZeroU128, addr: &str) -> io::Result<()> {
         return Err(invalid("fixture requires a loopback RPC server"));
     }
     let mut rpc = Rpc::new(timeout(Duration::from_secs(10), TcpStream::connect(addr)).await??);
-    let session = operation(|| span!("RPC client session"))?;
+    let session = span!("RPC client session");
     async {
         for i in 1u32..=2 {
-            let call = operation(|| span!("echo call {i:x}"))?;
+            let call = span!("echo call {i:x}");
             let context = call
                 .export(guid)
                 .ok_or_else(|| invalid("call context has no accepted definition"))?;
             async {
-                let sent = capture(guid, &context, None, || context!("sending ping"))?;
+                let sent = capture(guid, &context, None, |encoding| {
+                    context!(otel = encoding, "sending ping")
+                })?;
                 rpc.send("ping", &sent, &context).await?;
                 let (body, reply, returned) = rpc.read().await?;
                 if body != "ping" || returned != context {
                     return Err(invalid("unexpected echo response"));
                 }
-                capture(guid, &context, Some(&reply), || {
-                    context!("echo {body:s} returned by {}", response_ref = reply.address)
+                capture(guid, &context, Some(&reply), |encoding| {
+                    context!(
+                        otel = encoding,
+                        "echo {body:s} returned by {}",
+                        response_ref = reply.address
+                    )
                 })?;
                 Ok::<(), io::Error>(())
             }

@@ -14,6 +14,7 @@ use std::io::{self, Write};
 #[derive(Default)]
 pub(crate) struct StreamState {
     pub startup: Option<io::Result<()>>,
+    pub otel_encoding: bool,
     accepted: Accepted,
     scratch: Scratch,
     encoders: EncoderCache,
@@ -173,6 +174,19 @@ impl StreamState {
             let state = &mut self.accepted;
             let first = !state.statements.contains(&statement.id);
             let mut pending = Pending::default();
+            let generated;
+            let encoding = match args.kind {
+                EventKind::Encoded(supplied) => Some(supplied),
+                _ if self.otel_encoding => {
+                    let ids = match args.kind {
+                        EventKind::SpanStart(start) => start.ids(),
+                        _ => crate::observation_ids(cx.span().map(crate::SpanRef::trace_id))?,
+                    };
+                    generated = crate::OtelEncoding::new(ids);
+                    Some(&generated)
+                }
+                _ => None,
+            };
             let occurrence = if let EventKind::Exception(e) = args.kind {
                 let relation = if e.cause.is_some() {
                     schema::exception_cause.__meta()
@@ -224,7 +238,12 @@ impl StreamState {
                     buf.write_all(b",")?;
                     buf.write_all(&binding.member)?;
                 }
-                buf.write_all(b"},\"args\":[")?;
+                buf.write_all(b"}")?;
+                if let Some(encoding) = encoding {
+                    buf.write_all(b",\"otel\":")?;
+                    serde_json::to_writer(&mut *buf,encoding).map_err(json_error)?;
+                }
+                buf.write_all(b",\"args\":[")?;
                 if matches!(args.kind, EventKind::SpanStart(_)) || cx.span().is_some() {
                     for meta in [schema::span_start.__meta(), schema::trace_start.__meta()] {
                         pending.schema(state, runtime().relation(meta).map_err(io::Error::other)?);

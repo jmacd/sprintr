@@ -137,8 +137,10 @@ The two `ping` calls use identical application data. What distinguishes them
 is their accepted `(process GUID, thread, sequence)` addresses. Each RPC
 packet carries that address **and** the actual native trace/span IDs of the
 sending observation. The responding observation inherits the trace and has
-its own span ID. Capture new logs for this example: older RPC recordings
-contain addresses but no native IDs.
+its own span ID. These transport facts live under the optional `otel` field;
+they introduce no `native_span` or end-marker entities. Plain sprintr logs
+require neither this metadata nor an OTel exporter. The fixture projector
+also reads older `rpc/1` recordings that carried native IDs in context roles.
 
 From the repository root, build the DFE and Watertown from their pinned
 submodules and record the two peers. The fixture accepts only a new output
@@ -233,7 +235,12 @@ the entity's recorded identity and opens its known mentions. Back restores
 the previous selection.
 
 Record details show directly included entities. Expand a span's **Properties
-and schema** to see its enclosing trace; a trace explicitly logged as an
+and schema** for its enclosing trace and recorded properties, grouped by the
+record that supplied them. A start records the name, effective parent, IDs
+and time; an end contributes its own timestamp. Ordinary mentions remain on
+the timeline. Selecting one entity from Frequency also displays its property
+history, without computing a mutable entity state. **OTel encoding** separately
+shows the selected record's transport IDs when recorded. A trace explicitly logged as an
 argument is itself direct. **Record schema** holds the supporting relation
 definitions. **Call stack** shows the statement's source first, followed by
 caller frames in capture order. Embedded symbols supply names and lines;

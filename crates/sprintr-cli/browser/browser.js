@@ -78,7 +78,7 @@ async function main() {
   await conn.query(`SET custom_extension_repository = '${extensions}'`);
   await conn.query("LOAD parquet");
   const registry = createFileRegistry(db);
-  for (const table of ["records", "memberships", "schemas"]) {
+  for (const table of ["records", "memberships", "schemas", "properties"]) {
     const file = await registry.ensureFile(new URL(`${table}.parquet`, import.meta.url).href);
     if (!file) throw new Error(`Could not load ${table}.parquet`);
     await conn.query(`CREATE VIEW ${table} AS SELECT * FROM read_parquet('${file}')`);
@@ -188,10 +188,35 @@ async function main() {
     return list;
   }
 
+  async function publishedFacts(entity, s) {
+    const list = el("div", undefined, "entity-properties");
+    const rows = await query(`SELECT p.name, p.value, r.address, r.source, r.seq
+      FROM properties p JOIN records r USING (address) WHERE p.entity = ?
+      ORDER BY r.ts_ns, r.address, p.name`, [entity]);
+    let previous;
+    for (const r of rows) {
+      if (previous !== r.address) {
+        const by = el("p", "Recorded at ", "meta");
+        by.append(link(label(r), href(s, {focus:r.address})));
+        list.append(by);
+        previous = r.address;
+      }
+      const property = el("div");
+      const time = ["start.time_unix_nano", "end.time_unix_nano"].includes(r.name) && /^\d{1,20}$/.test(r.value);
+      property.append(el("code", r.name), ": ", time ? timestamp(r.value) : r.value);
+      if (time) property.title = `${r.value} Unix nanoseconds`;
+      list.append(property);
+    }
+    if (!rows.length) list.append(el("p", "No properties recorded for this entity.", "meta"));
+    return list;
+  }
+
   async function detail(s) {
     const panel = document.createDocumentFragment();
     if (!s.focus) {
-      panel.append("Select a record to see its references.");
+      if (s.entity.length === 1) {
+        panel.append(el("h3", "Recorded properties"), await publishedFacts(s.entity[0], s));
+      } else panel.append("Select a record to see its references.");
       return panel;
     }
     const [row] = await query("SELECT * FROM records WHERE address = ?", [s.focus]);
@@ -236,6 +261,13 @@ async function main() {
             href({}, {entity: [m.enclosing_entity]})));
         }
         properties.append(describeSchema(row.guid, m.key.split(":", 1)[0]));
+        properties.addEventListener("toggle", async () => {
+          if (!properties.open || properties.dataset.loaded) return;
+          properties.dataset.loaded = "true";
+          try { properties.append(await publishedFacts(m.entity, s)); }
+          catch (err) { properties.append(el("p", `Could not read properties: ${err.message || err}`)); }
+        });
+        if (s.entity.length === 1 && s.entity[0] === m.entity) properties.open = true;
         if (m.origin && !m.definition) properties.append(el("p", `Missing definition: ${m.origin}`, "address"));
         node.append(properties);
         panel.append(node);
@@ -264,6 +296,12 @@ async function main() {
     for (const frame of frames) lines.append(el("li", frame));
     stack.append(lines);
     panel.append(stack);
+    if (row.encoding_span_id) {
+      const encoding = el("details");
+      encoding.append(el("summary", "OTel encoding"), el("p", "IDs of this record's transport span.", "meta"),
+        el("div", `trace_id: ${row.encoding_trace_id}`, "address"), el("div", `span_id: ${row.encoding_span_id}`, "address"));
+      panel.append(encoding);
+    }
 
     const relations = mentions.filter(m => m.key.startsWith("log.relation:"));
     if (relations.length) {

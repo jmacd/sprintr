@@ -253,6 +253,51 @@ fn async_scope_and_close_are_separate() {
     assert!([6, 11, 12].iter().all(|&i| events[i].1 == root));
 }
 
+/// Scenario: an opt-in logger writes a child start and an observation with
+/// caller-supplied carrier IDs. Guarantees: each carrier stays in the trace,
+/// only the selected observation gets the supplied IDs, and no transport
+/// entity appears in the application schema.
+#[test]
+fn carrier_metadata_is_record_local() {
+    use sprintr_prototype::{OtelEncoding, context, observation_ids};
+    let mut logger = Logger::new(Vec::new());
+    logger.enable_otel_encoding();
+    logger.start().unwrap();
+    let (parent, child, supplied) = logger.with_default(|| {
+        let parent = span!("parent");
+        let child = parent.in_scope(|| span!("child"));
+        let supplied =
+            OtelEncoding::new(observation_ids(Some(child.trace().unwrap().trace_id())).unwrap());
+        child.in_scope(|| context!(otel = &supplied, "receipt"));
+        let refs = (
+            parent.reference().unwrap(),
+            child.reference().unwrap(),
+            supplied,
+        );
+        child.end();
+        parent.end();
+        refs
+    });
+    let events = common::records(&logger.into_inner());
+    let carriers: Vec<_> = events
+        .iter()
+        .map(|e| e.otel.as_ref().unwrap().observation)
+        .collect();
+    assert_eq!(carriers.len(), 5);
+    assert_eq!(carriers[0].span_id, parent.span_id());
+    assert_eq!(carriers[1].span_id, child.span_id());
+    assert_eq!(carriers[2], supplied.observation);
+    assert!(carriers.iter().all(|ids| ids.trace_id == parent.trace_id()));
+    assert_eq!(
+        carriers
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        5
+    );
+    assert!(events[2].context.is_empty());
+}
+
 /// Scenario: a child scope, a parent link, and an ordinary argument all mention
 /// span entities. Guarantees: each virtual log contains precisely its direct
 /// mentions, including after close, with one membership per record.

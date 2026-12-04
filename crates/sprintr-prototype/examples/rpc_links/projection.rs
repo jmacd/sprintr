@@ -2,9 +2,7 @@
 
 //! Experimental OTLP trace carrier for the two-peer fixture, not a tracing SDK.
 
-use super::{
-    NativeIds, close_marker, invalid, observation_ids, peer_ids, read_log, record_arguments,
-};
+use super::{invalid, read_log, record_arguments};
 use opentelemetry_proto::tonic::{
     collector::trace::v1::ExportTraceServiceRequest,
     common::v1::{AnyValue, InstrumentationScope, KeyValue, any_value::Value as Scalar},
@@ -16,7 +14,9 @@ use opentelemetry_proto::tonic::{
 };
 use prost::Message as _;
 use serde_json::Value;
-use sprintr_prototype::{GlobalRecordRef, IdentityValue, Message, Renderer, STATEMENT};
+use sprintr_prototype::{
+    GlobalRecordRef, IdentityValue, Message, OtelEncoding, OtelSpanIds, Renderer, STATEMENT,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{self, Write},
@@ -39,30 +39,6 @@ fn uint(key: &str, n: u64) -> KeyValue {
         |_| text(key, n.to_string()),
         |i| kv(key, Scalar::IntValue(i)),
     )
-}
-
-fn native(event: &Message, reader: &Renderer, role: &str) -> io::Result<NativeIds> {
-    let key = &event
-        .context
-        .get(role)
-        .ok_or_else(|| {
-            invalid(format!(
-                "missing {role}; capture new RPC recordings with native IDs"
-            ))
-        })?
-        .entity;
-    let ids = reader.identity_components(key).map_err(invalid)?;
-    let [component] = ids.as_slice() else {
-        return Err(invalid("unexpected OTel identity scope"));
-    };
-    let [IdentityValue::String(trace), IdentityValue::String(span)] = component.values.as_slice()
-    else {
-        return Err(invalid("expected a trace/span ID pair"));
-    };
-    Ok(NativeIds {
-        trace_id: trace.clone(),
-        span_id: span.clone(),
-    })
 }
 
 fn child(path: &str, token: &str) -> String {
@@ -116,44 +92,87 @@ fn flatten(span: &mut Span, name: &str, path: &str, node: &Value) -> io::Result<
     Ok(())
 }
 
+// Read-only compatibility with rpc/1. New writers declare none of these roles.
+fn legacy_encoding(event: &Message, reader: &Renderer) -> io::Result<OtelEncoding> {
+    let role_values = |role: &str| -> io::Result<Vec<IdentityValue>> {
+        let binding = event
+            .context
+            .get(role)
+            .ok_or_else(|| invalid(format!("missing OTel encoding and legacy {role}")))?;
+        let mut components = reader
+            .identity_components(&binding.entity)
+            .map_err(invalid)?;
+        if components.len() != 1 {
+            return Err(invalid("unexpected legacy identity scope"));
+        }
+        Ok(components.pop().unwrap().values)
+    };
+    let role_ids = |role: &str| -> io::Result<OtelSpanIds> {
+        let values = role_values(role)?;
+        let [IdentityValue::String(trace), IdentityValue::String(span)] = values.as_slice() else {
+            return Err(invalid("invalid legacy ID pair"));
+        };
+        serde_json::from_value(serde_json::json!({"trace_id":trace,"span_id":span}))
+            .map_err(invalid)
+    };
+    let stmt = reader
+        .statement(event.attrs[STATEMENT])
+        .expect("accepted statement");
+    let observation = match (
+        stmt.attrs.get("log.kind").map(String::as_str),
+        event.span_links().map_err(invalid)?,
+    ) {
+        (Some("SPAN_START"), Some(links)) => OtelSpanIds {
+            trace_id: links.root.id,
+            span_id: links.current.id,
+        },
+        (Some("SPAN_END"), Some(links)) => {
+            let values = role_values("rpc.close_marker")?;
+            let [IdentityValue::String(end)] = values.as_slice() else {
+                return Err(invalid("invalid legacy end marker"));
+            };
+            serde_json::from_value(
+                serde_json::json!({"trace_id":format!("{:032x}",links.root.id),"span_id":end}),
+            )
+            .map_err(invalid)?
+        }
+        _ => role_ids("rpc.observation_ids")?,
+    };
+    let mut encoding = OtelEncoding::new(observation);
+    let links = record_arguments(event, stmt, reader)?;
+    if links.len() != usize::from(event.context.contains_key("rpc.peer_ids")) {
+        return Err(invalid("legacy peer ID count mismatch"));
+    }
+    if let Some((_, _, target)) = links.first() {
+        encoding.links.insert(*target, role_ids("rpc.peer_ids")?);
+    }
+    Ok(encoding)
+}
+
 fn project(address: GlobalRecordRef, event: &Message, reader: &Renderer) -> io::Result<Span> {
     let stmt = reader
         .statement(event.attrs[STATEMENT])
         .expect("accepted statement");
     let active = event.span_links().map_err(invalid)?;
     let phase = stmt.attrs.get("log.kind").map(String::as_str);
-    let ids = match (phase, active) {
-        (Some("SPAN_START"), Some(links)) => NativeIds {
-            trace_id: format!("{:032x}", links.root.id),
-            span_id: format!("{:016x}", links.current.id),
-        },
-        (Some("SPAN_END"), Some(links)) => {
-            let key = &event
-                .context
-                .get(close_marker.name())
-                .ok_or_else(|| invalid("missing end carrier"))?
-                .entity;
-            let identity = reader.identity_components(key).map_err(invalid)?;
-            let [IdentityValue::String(id)] = identity[0].values.as_slice() else {
-                return Err(invalid("invalid end carrier"));
-            };
-            NativeIds {
-                trace_id: format!("{:032x}", links.root.id),
-                span_id: id.clone(),
-            }
+    let legacy;
+    let (encoding, profile) = match &event.otel {
+        Some(encoding) => (encoding, "rpc/2"),
+        None => {
+            legacy = legacy_encoding(event, reader)?;
+            (&legacy, "rpc/1")
         }
-        _ => native(event, reader, observation_ids.name())?,
     };
-    let (trace_id, span_id) = ids.bytes()?;
+    let ids = encoding.observation;
     let mut span = Span {
-        trace_id,
-        span_id,
+        trace_id: ids.trace_id.get().to_be_bytes().to_vec(),
+        span_id: ids.span_id.get().to_be_bytes().to_vec(),
         name: "sprintr.record".into(),
         kind: 1,
         start_time_unix_nano: event.timestamp,
         end_time_unix_nano: event.timestamp,
         attributes: vec![
-            text("sprintr.profile", "rpc/1"),
+            text("sprintr.profile", profile),
             text("log.address", address.to_string()),
             uint("log.record", address.record.sequence()),
             uint("log.statement", event.attrs[STATEMENT]),
@@ -161,8 +180,10 @@ fn project(address: GlobalRecordRef, event: &Message, reader: &Renderer) -> io::
         ..Default::default()
     };
     if let Some(links) = active {
-        if ids.trace_id != format!("{:032x}", links.root.id) {
-            return Err(invalid("observation and active span disagree on trace"));
+        if ids.trace_id != links.root.id
+            || (phase == Some("SPAN_START") && ids.span_id != links.current.id)
+        {
+            return Err(invalid("observation and logical span identities disagree"));
         }
         let addr = |record| {
             GlobalRecordRef {
@@ -207,31 +228,41 @@ fn project(address: GlobalRecordRef, event: &Message, reader: &Renderer) -> io::
             .external()
             .map_err(invalid)?
             .ok_or_else(|| invalid("RPC context must identify its origin"))?;
-        let (trace, parent) = NativeIds::from_span(&shared)?.bytes()?;
-        if span.trace_id != trace
+        let shared_ids = OtelSpanIds::from_span(&shared).map_err(invalid)?;
+        let parent = shared_ids.span_id.get().to_be_bytes();
+        if ids.trace_id != shared_ids.trace_id
             || (!span.parent_span_id.is_empty() && span.parent_span_id != parent)
         {
             return Err(invalid(
                 "shared RPC context conflicts with observation parent",
             ));
         }
-        span.parent_span_id = parent;
+        span.parent_span_id = parent.to_vec();
         span.attributes.extend([
             text("rpc.context.origin", shared.origin.to_string()),
             text("rpc.context.key", shared.key),
         ]);
     }
     let links = record_arguments(event, stmt, reader)?;
-    if links.len() != usize::from(event.context.contains_key(peer_ids.name())) {
+    if links
+        .iter()
+        .map(|(_, _, target)| target)
+        .collect::<BTreeSet<_>>()
+        .len()
+        != encoding.links.len()
+    {
         return Err(invalid(
             "fixture requires one peer ID pair per linked record",
         ));
     }
     for (role, path, target) in links {
-        let (trace_id, span_id) = native(event, reader, peer_ids.name())?.bytes()?;
+        let peer = encoding
+            .links
+            .get(&target)
+            .ok_or_else(|| invalid(format!("missing encoding for record link {target}")))?;
         span.links.push(Link {
-            trace_id,
-            span_id,
+            trace_id: peer.trace_id.get().to_be_bytes().to_vec(),
+            span_id: peer.span_id.get().to_be_bytes().to_vec(),
             attributes: vec![
                 text("role", role),
                 text("path", path),

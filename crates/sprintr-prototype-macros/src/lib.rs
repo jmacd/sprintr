@@ -696,23 +696,45 @@ fn compile(input: &Input, capture: Capture) -> syn::Result<Compiled> {
 /// Write a statement whose template carries the given static named values.
 #[proc_macro]
 pub fn record(input: TokenStream) -> TokenStream {
-    event(input, format_ident!("write_event"))
+    struct Record(Option<Expr>, Input);
+    impl Parse for Record {
+        fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
+            let encoding = if input.peek(syn::token::Bracket) {
+                let value;
+                syn::bracketed!(value in input);
+                let e = value.parse()?;
+                if !value.is_empty() {
+                    return Err(value.error("expected a single encoding"));
+                }
+                Some(e)
+            } else {
+                None
+            };
+            Ok(Self(encoding, input.parse()?))
+        }
+    }
+    let Record(encoding, input) = parse_macro_input!(input as Record);
+    let encoding = encoding.map_or_else(|| quote!(None), |e| quote!(Some(#e)));
+    event(input, format_ident!("write_event"), quote!(, #encoding))
 }
 
 /// Record a start and return the single lifecycle owner.
 #[proc_macro]
 pub fn span(input: TokenStream) -> TokenStream {
-    event(input, format_ident!("start_span"))
+    event(
+        parse_macro_input!(input as Input),
+        format_ident!("start_span"),
+        Tokens::new(),
+    )
 }
 
-fn event(input: TokenStream, method: Ident) -> TokenStream {
-    let input = parse_macro_input!(input as Input);
+fn event(input: Input, method: Ident, extra: Tokens) -> TokenStream {
     let result = compile(&input, Capture::Statement).map(|compiled| {
         let declaration = compiled.declaration;
         let stack = compiled.stack;
         let arguments = compiled.arguments;
         let root = input.root;
-        quote! {{ #declaration #root::__private::#method(&__STATEMENT, #stack, &[#(#arguments),*]) }}
+        quote! {{ #declaration #root::__private::#method(&__STATEMENT, #stack, &[#(#arguments),*] #extra) }}
     });
     result.unwrap_or_else(syn::Error::into_compile_error).into()
 }

@@ -11,7 +11,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 site = Path(sys.argv[1])
-records, memberships, schemas = {}, [], {}
+records, memberships, schemas, properties = {}, [], {}, []
 for line in sys.stdin:
     row = json.loads(line)
     addr = row["address"]
@@ -24,11 +24,17 @@ for line in sys.stdin:
                   "identity_keys": ", ".join(schema.get("id_keys", []))}
         if schemas.setdefault((row["guid"], name), record) != record:
             raise ValueError(f"conflicting schema in {row['guid']}: {name}")
+    keys = {}
     for m in row.pop("memberships"):
         def entity_id(key):
             return json.dumps([m["scope"], key], separators=(",", ":"), ensure_ascii=False)
-        memberships.append(dict(m, address=addr, entity=entity_id(m["key"]), roles=", ".join(m["roles"]),
+        entity = entity_id(m["key"])
+        if m["defined"] or "span.start" in m["roles"]:
+            keys[m["key"]] = entity
+        memberships.append(dict(m, address=addr, entity=entity, roles=", ".join(m["roles"]),
                                 enclosing_entity=entity_id(m["enclosing_key"]) if m["enclosing_key"] else None))
+    for key, name, value in row.pop("properties"):
+        properties.append({"address": addr, "entity": keys[key], "name": name, "value": value})
     records[addr] = row
 
 if not records:
@@ -59,8 +65,9 @@ def write(name, data, fields):
     pq.write_table(pa.Table.from_pylist(data, schema=pa.schema(fields)), site / f"{name}.parquet")
 
 write("records", sorted(records.values(), key=lambda r: (r["ts_ns"],r["address"])),
-      strings("address guid thread seq source statement template message") +
+      strings("address guid thread seq source statement template message encoding_trace_id encoding_span_id") +
       [("ts_ns",pa.uint64()),("stack_frames",pa.list_(pa.string()))])
 write("memberships", memberships, strings("address entity key scope roles enclosing_key enclosing_entity") +
       [("defined",pa.bool_()), ("direct",pa.bool_()), ("definition_origins",pa.list_(pa.string()))])
 write("schemas", list(schemas.values()), strings("guid name kind value_type description identity_keys"))
+write("properties", properties, strings("address entity name value"))

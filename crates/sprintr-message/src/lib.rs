@@ -7,6 +7,7 @@ mod exception;
 pub mod format;
 mod identity;
 mod membership;
+mod otel;
 mod reference;
 mod span;
 mod structured;
@@ -17,6 +18,7 @@ pub use argument::Argument;
 pub use exception::{EXCEPTION, EXCEPTION_CAUSE, EXCEPTION_CLASS, ExceptionTarget};
 pub use identity::{IdScope, IdentityComponent, IdentityValue};
 pub use membership::{EntityMembership, RecordingScope};
+pub use otel::{OtelEncoding, OtelSpanIds};
 pub use reference::{GlobalEntityRef, GlobalRecordRef, definition_fragment, push_pointer_token};
 pub use span::{SPAN_PARENT, SPAN_START, SpanLink, SpanLinks, TRACE_START, TraceLink};
 
@@ -333,6 +335,8 @@ fn deserialize_definitions<'de, D: Deserializer<'de>>(
 #[serde(try_from = "WireEvent")]
 #[must_use]
 pub struct Message {
+    /// Optional transport encoding, separate from application attributes and definitions.
+    pub otel: Option<OtelEncoding>,
     /// Wall-clock capture time in nanoseconds since the Unix epoch (`ts` on the wire).
     pub timestamp: u64,
     /// Caller PCs starting at frame one; empty when disabled or there are no callers.
@@ -350,6 +354,8 @@ pub struct Message {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WireEvent {
+    #[serde(default, deserialize_with = "present")]
+    otel: Option<OtelEncoding>,
     #[serde(default, deserialize_with = "present")]
     seq: Option<u64>,
     #[serde(default, deserialize_with = "present")]
@@ -474,6 +480,7 @@ impl TryFrom<WireEvent> for Message {
             }
         }
         Ok(Self {
+            otel: wire.otel,
             timestamp: wire.ts,
             stack: wire.attrs.stack,
             attrs: wire.attrs.scalars,
@@ -506,6 +513,9 @@ impl Serialize for Message {
             wire.serialize_entry("thread", thread)?;
         }
         wire.serialize_entry("ts", &self.timestamp)?;
+        if let Some(otel) = &self.otel {
+            wire.serialize_entry("otel", otel)?;
+        }
         struct EventAttrs<'a>(&'a Message);
         impl Serialize for EventAttrs<'_> {
             fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {

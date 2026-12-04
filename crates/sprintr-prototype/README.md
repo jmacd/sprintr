@@ -423,6 +423,16 @@ thread-bound. For migratable work use `future.instrument(span.into_owner())`;
 the wrapper is `Send` when the future is `Send`, and each worker supplies its
 own baggage and logger. The SDK adapter is executor-independent.
 
+An application span and an observation encoded using OTLP's span format
+are distinct. `Logger::enable_otel_encoding()` before `start()` opts that
+writer into a top-level `otel.observation` ID pair per record. At a span
+start the pair is the declared entity's identity; subsequent observations
+have their own span IDs in the effective trace. RPC instrumentation can pass
+`context!(otel = &encoding, "...")` when it needs to transmit that particular
+pair and associate peer pairs with record links. This creates no new entities
+or context bindings. Ordinary writers and ordinary `span!` usage need none
+of these encoding options.
+
 ### Capturing and referring to errors
 
 Give an ordinary Rust error variant a `StructuredError` payload. `exception!`
