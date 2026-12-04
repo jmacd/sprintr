@@ -36,6 +36,38 @@ For recordings with a separate module map, use `--module-map modules.json`
 to display linked addresses instead. Start at the beginning of the recording
 so the reader sees any definitions that later events reuse.
 
+### Browse a recording
+
+```sh
+# Prepare the offline browser runtime once from the pinned Watertown submodule.
+git submodule update --init -- tools/watertown
+sh crates/sprintr-cli/browser/assets.sh
+sprintr browse -o site app.jsonl worker.jsonl
+python3 -m http.server 8000 --bind 127.0.0.1 --directory site
+```
+
+`sprintr browse` reads the same self-describing JSON Lines as replay. Supply
+one complete, addressed stream per file. The publisher requires Python 3 and
+`pyarrow` and writes a new directory; use `--assets DIR` if the prepared
+DuckDB-WASM runtime isn't under `target/browser-vendor/dist`. Neither a pond
+nor the binaries that produced the logs are required. The static files
+contain the whole recording, including data hidden by the current filters.
+
+Entity references are links according to their **target**, regardless of the
+role chosen by the author. Following a link opens the entity's virtual log,
+focused on its definition when available. A record is itself a `log.record`
+entity: its address opens its own virtual log. **Referenced by** lists actual
+mentions of that record; references to a *different entity defined there*
+belong to that entity's log. Unresolved external targets remain visible.
+**Frequency** counts distinct records in these same virtual logs.
+
+The browser namespaces local IDs by execution. It recognizes the global
+`log.guid` identity property of a bound `log.process`; if the owner is
+ambiguous, specify `--execution GUID=FILE` instead of that positional file.
+Streams with no execution GUID get a separate content-based file namespace
+for local navigation, never an invented cross-process address. Source names
+in the UI default to the input filenames without their extensions.
+
 ## Compare the compiled telemetry schema
 
 Applications can serialize `sprintr_prototype::schema::catalog()?` before
@@ -159,40 +191,53 @@ or thread attribution as reliable until the exporter remaps both sides.
 
 ### Open the static record browser
 
-Publish the verified combined-batch pond and its matching JSON Lines logs.
-Watertown/DataFusion supplies the records and RPC edges; sprintr supplies the
-formatted messages and typed entity memberships. The publisher checks the
-addresses and context before writing `records.parquet`, `edges.parquet`
-and `memberships.parquet`. This example
-is for a small recording: publishing and browser loading fit it in memory.
+Use the ordinary browser on the two recordings. Optionally compare its
+record directory against the combined-batch Watertown `/graph/records` view.
+Graph navigation uses the general reader's typed references, not the
+fixture's `/graph/edges` query. The current static publisher and browser
+are sized for recordings that fit in memory.
 
 ```sh
 # One-time build of local browser assets (requires npm and curl).
-sh examples/rpc_graph/browser/assets.sh
+sh crates/sprintr-cli/browser/assets.sh
 # Requires Python with pyarrow, and the binaries built above.
-python3 examples/rpc_graph/browser/publish.py "$work/query/pond" "$work/site" \
-    "$work/server.jsonl" "$work/client.jsonl"
+sprintr browse --pond "$work/query/pond" --pond-bin "$PWD/target/watertown/debug/pond" \
+    -o "$work/site" "$work/server.jsonl" "$work/client.jsonl"
 python3 -m http.server 8000 --bind 127.0.0.1 --directory "$work/site"
 ```
 
-Visit `http://127.0.0.1:8000/`. Use **Entity log**, or click an entity in a
-record's details, to select all records defining or referring to it. Under
-`span` choose **echo call 1**: the timeline shows its start, send, reply, and
-end. Choose the root span instead and the child starts appear because they
-name it as their parent. A process, thread, exception, or application entity
-has the same kind of virtual log. A record counts once even if it mentions
-the selected entity several times. **Frequency** groups that same selection.
+Visit `http://127.0.0.1:8000/` and open **Frequency**. Expand `span` to see
+each span value and the number of matching records that define or refer to it.
+Click the row for **echo call 1** to open its timeline: client start, send,
+server receive, client reply, and end. The root span's timeline includes child starts because
+they name it as their parent. Processes, threads, and ordinary application
+entities work the same way. Counts are distinct records, not mentions;
+class totals count the union of their values' logs. Selecting a value
+narrows the current filters. Remove an entity filter to broaden the selection.
 Select **sending ping** to follow the RPC backlink to the server.
 The new fixture uses Tokio for real async socket I/O, with one client
 session and two instrumented child futures. Server records share the
 propagated RPC trace but do not claim a local application span.
 
-Select server record 1: **Outgoing** leads
-to the client send, and **Incoming** leads to the client reply. The selected
+Select server record 1: its `log.record` argument, bound to `rpc.request`,
+leads to the client send; **Referenced by** lists the client reply. The selected
 address, filters, and view live in the URL, so Back and deep links work.
-**Frequency** ranks message formats by matching record count; click a format
-to return to its timeline. Following a reference can show a record outside
-the current filters without discarding them.
+**Frequency → Message formats** also ranks formats by matching record count.
+Clicking a record link inspects it while keeping the current list filters.
+Entity references appear as links on the record. Click **span: echo call 1**
+on the server receive: it opens the span's virtual log, focused on the
+client record that defined it. The attribute `rpc.context` describes the
+span's role in this record; it is not a new kind of entity. The same navigation
+applies to other entity types. If the definition is missing, the link uses
+the entity's recorded identity and opens its known mentions. Back restores
+the previous selection.
+
+Record details show directly included entities. Expand a span's **Properties
+and schema** to see its enclosing trace; a trace explicitly logged as an
+argument is itself direct. **Record schema** holds the supporting relation
+definitions. **Call stack** shows the statement's source first, followed by
+caller frames in capture order. Embedded symbols supply names and lines;
+unresolved callers retain their recorded hex addresses.
 
 Only the published directory is needed at serving time. It includes the
 DuckDB-WASM worker and its matching signed Parquet extension; browser

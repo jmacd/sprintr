@@ -68,6 +68,18 @@ fn defines_and_reuses_application_values() {
     };
     assert!(renderer.render(&bad).is_err());
     assert!(renderer.render(reuse).is_ok());
+    // Both argument slots link to the same exact session definition.
+    let guid = std::num::NonZeroU128::new(1).unwrap();
+    let mentions = renderer.entity_memberships(guid, reuse).unwrap();
+    let session_use = mentions.iter().find(|m| m.key == *key).unwrap();
+    let origin = sprintr_prototype::GlobalRecordRef {
+        guid,
+        record: a.address().unwrap().unwrap(),
+    };
+    assert_eq!(
+        session_use.definition_origins.iter().collect::<Vec<_>>(),
+        [&origin.to_string()]
+    );
 }
 
 /// A logger can move across threads; each handle stays on its owning thread.

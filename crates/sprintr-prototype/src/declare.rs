@@ -223,12 +223,18 @@ impl Attribute<EntityHandle> {
         Ok(handle)
     }
 
-    pub(crate) fn check_relation(&self, actual: usize) -> io::Result<()> {
+    pub(crate) fn target_relation(&self) -> io::Result<usize> {
         let DeclaredType::Entity(target) = self.meta.value_type else {
             return Err(io::Error::other("expected an entity-valued attribute"));
         };
+        crate::runtime::runtime()
+            .relation(target)
+            .map_err(io::Error::other)
+    }
+
+    pub(crate) fn check_relation(&self, actual: usize) -> io::Result<()> {
         let runtime = crate::runtime::runtime();
-        let expected = runtime.relation(target).map_err(io::Error::other)?;
+        let expected = self.target_relation()?;
         if expected != actual {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,

@@ -194,6 +194,18 @@ pub struct Span {
 }
 
 impl Span {
+    /// Export the already accepted definition without transferring lifecycle
+    /// ownership. `guid` identifies this process execution, not the peer.
+    pub fn export(&self, guid: NonZeroU128) -> Option<crate::GlobalEntityRef> {
+        Some(crate::GlobalEntityRef {
+            origin: crate::GlobalRecordRef {
+                guid,
+                record: self.context.span()?.start(),
+            },
+            key: self.entity()?.payload.key.clone(),
+        })
+    }
+
     pub(crate) fn new(
         base: Context,
         reference: Option<SpanRef>,

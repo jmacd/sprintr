@@ -16,8 +16,8 @@ mod tests;
 pub use argument::Argument;
 pub use exception::{EXCEPTION, EXCEPTION_CAUSE, EXCEPTION_CLASS, ExceptionTarget};
 pub use identity::{IdScope, IdentityComponent, IdentityValue};
-pub use membership::EntityMembership;
-pub use reference::{GlobalRecordRef, definition_fragment, push_pointer_token};
+pub use membership::{EntityMembership, RecordingScope};
+pub use reference::{GlobalEntityRef, GlobalRecordRef, definition_fragment, push_pointer_token};
 pub use span::{SPAN_PARENT, SPAN_START, SpanLink, SpanLinks, TRACE_START, TraceLink};
 
 use format::{FormatError, Part, Spec};
@@ -365,12 +365,22 @@ struct WireEvent {
     defs: BTreeMap<String, Definition>,
 }
 
-/// An entity key in event context, not a record-relative JSON Pointer.
+/// A local entity key or a qualified reference to an external entity definition.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ContextRef {
     #[serde(rename = "$ref")]
     pub entity: String,
+}
+
+impl ContextRef {
+    /// External definitions need not have arrived on the receiver's stream.
+    pub fn external(&self) -> Result<Option<GlobalEntityRef>, FormatError> {
+        self.entity
+            .starts_with("#/log.guid/")
+            .then(|| self.entity.parse())
+            .transpose()
+    }
 }
 
 struct WireAttrs {
@@ -971,16 +981,34 @@ impl Renderer {
                     "expected an entity-valued context attribute {role:?}"
                 )));
             };
-            if value
-                .entity
+            let external = value.external()?;
+            let key = external
+                .as_ref()
+                .map_or(value.entity.as_str(), |v| v.key.as_str());
+            if key
                 .split_once(':')
                 .is_none_or(|(target, _)| target != expected)
-                || !has_entity(&value.entity)
+                || (external.is_none() && !has_entity(key))
             {
                 return Err(FormatError(format!(
                     "invalid or unknown context entity {:?} for {role:?} (expected {expected:?})",
                     value.entity
                 )));
+            }
+            if external.is_some() {
+                let schema = relation(expected).ok_or_else(|| {
+                    FormatError(format!("unknown context entity relation {expected:?}"))
+                })?;
+                let (_, suffix) = key.split_once(':').expect("checked context key");
+                if !schema.id_keys.is_empty() {
+                    identity::read_runtime_identity(expected, schema, suffix, relation, |_, _| {})?;
+                } else if schema.anonymous {
+                    if reference::positive_id(suffix).is_none() {
+                        return Err(FormatError("invalid external anonymous UID".into()));
+                    }
+                } else {
+                    validate_entity_name(suffix)?;
+                }
             }
         }
         if let Some(address) = address {

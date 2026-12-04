@@ -1,14 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::runtime::runtime;
-use crate::{Attribute, EntityHandle, Named, RecordAddress, SpanRef, json_error};
+use crate::{Attribute, EntityHandle, GlobalEntityRef, Named, RecordAddress, SpanRef, json_error};
 use std::io;
 use std::rc::Rc;
 
 /// A context association can refer to an application handle or a declared named entity.
 pub enum ContextEntity<'a> {
     Handle(&'a EntityHandle),
+    External(&'a GlobalEntityRef),
     Named(&'static Named),
+}
+
+impl<'a> From<&'a GlobalEntityRef> for ContextEntity<'a> {
+    fn from(reference: &'a GlobalEntityRef) -> Self {
+        Self::External(reference)
+    }
 }
 
 impl<'a> From<&'a EntityHandle> for ContextEntity<'a> {
@@ -36,6 +43,7 @@ pub(crate) struct Binding {
 
 pub(crate) enum ContextDefinition {
     Handle(EntityHandle),
+    External(GlobalEntityRef),
     Named { index: usize, value: &'static Named },
 }
 
@@ -49,6 +57,25 @@ impl Attribute<EntityHandle> {
         let attribute = rt.relation(self.__meta()).map_err(io::Error::other)?;
         let named_key;
         let (relation, key, definition) = match value.into() {
+            ContextEntity::External(reference) => {
+                let target = self.target_relation()?;
+                if reference
+                    .key
+                    .split_once(':')
+                    .is_none_or(|(r, _)| r != rt.definitions[target].name)
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "external context entity has the wrong relation",
+                    ));
+                }
+                named_key = reference.to_string();
+                (
+                    target,
+                    named_key.as_str(),
+                    ContextDefinition::External(reference.clone()),
+                )
+            }
             ContextEntity::Handle(handle) => (
                 handle.relation,
                 handle.payload.key.as_str(),
@@ -95,6 +122,7 @@ impl EntityContext {
     fn value(&self) -> ContextEntity<'_> {
         match &self.0.definition {
             ContextDefinition::Handle(handle) => ContextEntity::Handle(handle),
+            ContextDefinition::External(reference) => ContextEntity::External(reference),
             ContextDefinition::Named { value, .. } => ContextEntity::Named(value),
         }
     }

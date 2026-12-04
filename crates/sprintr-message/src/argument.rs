@@ -42,6 +42,9 @@ impl Argument {
                     }
                     reference::Target::Exception(_) => relation == crate::EXCEPTION,
                     reference::Target::GlobalRecord(_) => relation == crate::RECORD,
+                    reference::Target::GlobalEntity(e) => {
+                        e.key.split_once(':').is_some_and(|(r, _)| r == relation)
+                    }
                     _ => false,
                 } =>
             {

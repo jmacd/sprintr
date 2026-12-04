@@ -2,7 +2,9 @@
 
 //! Experimental OTLP trace carrier for the two-peer fixture, not a tracing SDK.
 
-use super::{NativeIds, close_marker, invalid, observation_ids, peer_ids, read_log, rpc_links};
+use super::{
+    NativeIds, close_marker, invalid, observation_ids, peer_ids, read_log, record_arguments,
+};
 use opentelemetry_proto::tonic::{
     collector::trace::v1::ExportTraceServiceRequest,
     common::v1::{AnyValue, InstrumentationScope, KeyValue, any_value::Value as Scalar},
@@ -200,7 +202,26 @@ fn project(address: GlobalRecordRef, event: &Message, reader: &Renderer) -> io::
         .extend(stmt.attrs.iter().map(|(k, v)| text(k, v)));
     span.attributes
         .extend(event.context.iter().map(|(k, v)| text(k, &v.entity)));
-    let links = rpc_links(event, stmt)?;
+    if let Some(binding) = event.context.get(super::rpc_context.name()) {
+        let shared = binding
+            .external()
+            .map_err(invalid)?
+            .ok_or_else(|| invalid("RPC context must identify its origin"))?;
+        let (trace, parent) = NativeIds::from_span(&shared)?.bytes()?;
+        if span.trace_id != trace
+            || (!span.parent_span_id.is_empty() && span.parent_span_id != parent)
+        {
+            return Err(invalid(
+                "shared RPC context conflicts with observation parent",
+            ));
+        }
+        span.parent_span_id = parent;
+        span.attributes.extend([
+            text("rpc.context.origin", shared.origin.to_string()),
+            text("rpc.context.key", shared.key),
+        ]);
+    }
+    let links = record_arguments(event, stmt, reader)?;
     if links.len() != usize::from(event.context.contains_key(peer_ids.name())) {
         return Err(invalid(
             "fixture requires one peer ID pair per linked record",
@@ -258,7 +279,7 @@ fn resource_spans(path: &str) -> io::Result<ResourceSpans> {
     let mut resource = None;
     let mut threads = BTreeMap::new();
     let mut seen = BTreeSet::new();
-    read_log(path, |address, peer, event, reader, _, _| {
+    read_log(path, |address, peer, event, reader, _| {
         resource.get_or_insert_with(|| Resource {
             attributes: vec![
                 text("log.guid", format!("{:032x}", address.guid)),

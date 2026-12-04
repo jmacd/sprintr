@@ -7,6 +7,7 @@ use std::io::{self, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+mod browser;
 mod schema;
 
 #[derive(Parser)]
@@ -18,6 +19,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Publish a static, navigable browser for sprintr JSON Lines recordings.
+    Browse(browser::Options),
     /// Compare catalogs exported by instrumented applications.
     #[command(subcommand)]
     Schema(schema::Command),
@@ -42,6 +45,7 @@ fn open(path: &Path) -> io::Result<BufReader<File>> {
 
 fn run(command: Command) -> io::Result<()> {
     let (input, symbols, module_map) = match command {
+        Command::Browse(options) => return browser::publish(options),
         Command::Schema(command) => return schema::run(command),
         Command::Replay {
             input,

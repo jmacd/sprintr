@@ -568,6 +568,17 @@ ingesting both streams, retaining incoming links even before a target arrives.
 The fixture's process entity supplies `log.guid`; ordinary outputs still need
 no process-wide record counter or GUID propagation.
 
+The client also exports the active **call entity**, not just the send record.
+`Span::export(execution_guid)` qualifies its accepted start record and appends
+`/defs/<escaped-entity-key>`. This reference travels separately in the RPC
+packet. The receiver can use it in a typed `rpc.context` binding without
+claiming a local definition, a local span start, or a close right. The OTLP
+receive observation uses the exported span as parent and the send observation
+as its RPC link. The entity's virtual log therefore includes the client
+start/send/reply/end and the server receive; the next ping shares the trace
+but belongs to a different call entity. Where both streams are available,
+the definition must exist at the exact claimed origin.
+
 Log records collectively describe a directed graph. Loading resolves
 reference targets into graph edges, preserving shared nodes and cycles
 rather than recursively expanding referenced values. JSON Pointers
@@ -820,6 +831,14 @@ attachment, durable record retrieval, and OTLP encoding remain later work.
 ## Application
 
 ### Graph navigation
+
+The static browser consumes validated sprintr records, not an application's
+list of link roles. `log.record` is an entity whose definition is the
+addressed record. A `$ref` to that record and a `$ref` to a different
+entity in its `defs` select different virtual logs. Roles label mentions;
+whether the role describes an RPC, a build input, or a cause does not
+change how the browser indexes or follows it. The RPC Parquet pipeline is
+an integration fixture for this contract.
 
 The in-log reference is a fundamental part of the design, not merely
 a way to avoid repeating values. Once records are loaded into the

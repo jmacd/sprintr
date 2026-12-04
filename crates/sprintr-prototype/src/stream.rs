@@ -219,6 +219,7 @@ impl StreamState {
                         ContextDefinition::Handle(handle) => {
                             pending.entity(state, record, handle)?;
                         }
+                        ContextDefinition::External(_) => pending.schema(state,binding.relation),
                     }
                     buf.write_all(b",")?;
                     buf.write_all(&binding.member)?;

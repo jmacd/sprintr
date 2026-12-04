@@ -242,6 +242,7 @@ impl<'a> RecordArgs<'a> {
                     // This stream alone cannot resolve a peer's observation.
                     write!(out, "{address}").expect("write to string");
                 }
+                Target::GlobalEntity(entity) => out.push_str(&entity.to_string()),
                 Target::Exception(link) => {
                     self.inline_exceptions.push(link);
                     write!(out, "{}", link.diagnostic()).expect("write to string");

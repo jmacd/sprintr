@@ -297,6 +297,19 @@ fn entity_logs_include_definitions_context_and_ordinary_arguments() {
     let mention = seen[6].iter().find(|m| m.key == child).unwrap();
     assert!(mention.scope.is_none() && !mention.defined);
     assert!(mention.roles.contains("args/0") && mention.roles.contains("args/1"));
+    let active = seen[3].iter().find(|m| m.key == child).unwrap();
+    let inherited = seen[3]
+        .iter()
+        .find(|m| m.key.starts_with("trace:"))
+        .unwrap();
+    assert!(active.direct && !inherited.direct);
+    assert_eq!(active.enclosing_key.as_ref(), Some(&inherited.key));
+    assert!(
+        seen[3]
+            .iter()
+            .filter(|m| m.key.starts_with("log.relation:") || m.key.starts_with("log.source:"))
+            .all(|m| !m.direct)
+    );
     let thread = seen[6]
         .iter()
         .find(|m| m.key.starts_with("log.thread:"))
@@ -305,6 +318,65 @@ fn entity_logs_include_definitions_context_and_ordinary_arguments() {
         thread.scope.as_deref(),
         Some("00000000000000000000000000000001")
     );
+}
+
+/// Scenario: the peer receives just a global reference to the client's call
+/// context. Guarantees: the server can render and index it without loading
+/// the client stream, publishing a second span definition, or owning a span.
+#[test]
+fn peer_context_is_the_same_entity_at_its_client_origin() {
+    use std::num::NonZeroU128;
+    attributes! {
+        /// Shared call
+        call_context: entity(sprintr_prototype::schema::span) = "rpc.context";
+    }
+    let client = NonZeroU128::new(1).unwrap();
+    let server = NonZeroU128::new(2).unwrap();
+    let mut sender = common::started_logger();
+    let reference = sender.with_default(|| span!("client call").export(client).unwrap());
+    let wire = reference.to_string();
+    let received: sprintr_prototype::GlobalEntityRef = wire.parse().unwrap();
+    assert_eq!(received, reference);
+    assert!(
+        wire.replace("%5B", "%5b")
+            .parse::<sprintr_prototype::GlobalEntityRef>()
+            .is_err()
+    );
+    let mut receiver = common::started_logger();
+    receiver.with_default(|| {
+        call_context
+            .context(&received)
+            .unwrap()
+            .in_scope(|| info!("server work"))
+    });
+    let dest = common::lines(&receiver.into_inner());
+    let mut reader = Renderer::default();
+    for r in &dest {
+        reader.render(r).unwrap();
+    }
+    let observed = dest.last().unwrap();
+    assert_eq!(
+        observed.context["rpc.context"].external().unwrap(),
+        Some(reference.clone())
+    );
+    assert!(!observed.defs.contains_key(&reference.key));
+    let uses = reader.entity_memberships(server, observed).unwrap();
+    let mention = uses.iter().find(|m| m.key == reference.key).unwrap();
+    assert!(!mention.defined && mention.scope.is_none() && mention.roles.contains("rpc.context"));
+    assert!(
+        mention.direct
+            && mention
+                .enclosing_key
+                .as_ref()
+                .is_some_and(|k| k.starts_with("trace:"))
+    );
+    assert_eq!(
+        mention.definition_origins.iter().collect::<Vec<_>>(),
+        [&reference.origin.to_string()]
+    );
+    let origin = common::records(&sender.into_inner()).remove(0);
+    assert_eq!(origin.address().unwrap(), Some(reference.origin.record));
+    assert!(origin.defs.contains_key(&reference.key));
 }
 
 /// Scenario: application code logs the typed trace and span and exports a

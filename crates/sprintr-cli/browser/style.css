@@ -24,15 +24,36 @@ legend, label, #status, .meta { color: var(--muted); font-size: .88rem; }
 select { max-width: 100%; padding: .3rem; font: inherit; }
 .panes { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 1rem; align-items: start; }
 section, aside { padding: 1rem; }
-.tabs, #paging { display: flex; gap: 1rem; align-items: center; }
+.tabs, #paging, .pages { display: flex; gap: 1rem; align-items: center; }
 .tabs a { padding: .2rem .55rem; }
 .tabs [aria-current] { border-radius: .25rem; background: var(--tint); font-weight: 650; }
 .entry { border-top: 1px solid var(--line); padding: .55rem .35rem; }
 .entry[data-selected] { border-left: .25rem solid var(--accent); background: var(--tint); }
 .entry a, .message, .address { overflow-wrap: anywhere; }
 .entry a { display: block; }
+.entity-refs { display: flex; flex-wrap: wrap; gap: .25rem .75rem; margin: .25rem 0; }
+.entity-refs:empty { display: none; }
+.entity-refs a { font-size: .88rem; overflow-wrap: anywhere; }
 .message { white-space: pre-wrap; }
 .address, .count { font: .85em ui-monospace, monospace; }
+#details > a { overflow-wrap: anywhere; }
 .meta { display: block; }
 #status[data-error] { color: var(--ink); background: var(--tint); padding: .6rem; }
+.facet { display: flex; align-items: baseline; flex-wrap: wrap; gap: .3rem 1rem; padding: .5rem 0; border-top: 1px solid var(--line); }
+.facet a { font-weight: 650; }
+.facet a::before { content: "+"; display: inline-block; width: 1.15em; }
+.facet a[aria-expanded=true]::before { content: "−"; }
+.facet-values { margin: 0 0 .75rem .45rem; padding-left: .85rem; border-left: 2px solid var(--line); }
+.value-row a { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: baseline; gap: 0 .75rem; padding: .35rem; overflow-wrap: anywhere; text-decoration: none; }
+.value-row a:hover { background: var(--tint); }
+.value-row a > :first-child { text-decoration: underline; }
+.value-row a .meta { grid-column: 1 / -1; }
+#entity-filters { display: contents; }
+#entity-filters a { padding: .2rem .5rem; border-radius: .25rem; background: var(--tint); font-size: .88rem; overflow-wrap: anywhere; }
+aside details { margin-top: 1rem; }
+.entity-entry { padding: .5rem 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+.entity-entry details { margin: .25rem 0 0 .75rem; }
+summary { cursor: pointer; }
+.call-stack ol { padding-left: 2rem; }
+.call-stack li { white-space: pre-wrap; overflow-wrap: anywhere; font: .85rem/1.6 ui-monospace, monospace; }
 @media (max-width: 55rem) { .panes { grid-template-columns: 1fr; } }

@@ -785,6 +785,7 @@ dependencies = [
  "clap",
  "serde",
  "serde_json",
+ "sha2",
  "sprintr-prototype",
  "tempfile",
 ]

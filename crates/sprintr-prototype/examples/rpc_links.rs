@@ -7,9 +7,9 @@ use serde::{Deserialize, Serialize};
 #[path = "rpc_links/projection.rs"]
 mod projection;
 use sprintr_prototype::{
-    Argument, Attribute, Context, Definition, EntityContext, EntityHandle, GlobalRecordRef,
-    IdentityValue, Instrument, Logger, Message, Renderer, STATEMENT, Span, StatementTemplate,
-    attributes, context, entities, span,
+    Argument, Attribute, Context, Definition, EntityContext, EntityHandle, GlobalEntityRef,
+    GlobalRecordRef, IdentityValue, Instrument, Logger, Message, Renderer, STATEMENT, Span,
+    StatementTemplate, attributes, context, entities, span,
 };
 use std::{
     fs::File,
@@ -33,6 +33,8 @@ attributes! {
     request_ref: entity(sprintr_prototype::schema::log_record) = "rpc.request";
     /// Server record carried by the response
     response_ref: entity(sprintr_prototype::schema::log_record) = "rpc.response";
+    /// Application context exported by the client for this call
+    rpc_context: entity(sprintr_prototype::schema::span) = "rpc.context";
     /// Native identity of this observation's OTel span
     observation_ids: entity(native_span) = "rpc.observation_ids";
     /// Native identity carried by the peer for the referenced observation
@@ -104,6 +106,17 @@ struct NativeIds {
 }
 
 impl NativeIds {
+    fn from_span(reference: &GlobalEntityRef) -> io::Result<Self> {
+        let suffix = reference
+            .key
+            .strip_prefix("span:")
+            .ok_or_else(|| invalid("RPC context must reference a span entity"))?;
+        let [[trace_id], [span_id]]: [[String; 1]; 2] = serde_json::from_str(suffix)?;
+        let ids = Self { trace_id, span_id };
+        ids.bytes()?;
+        Ok(ids)
+    }
+
     fn fresh(trace: Option<&str>) -> io::Result<Self> {
         let trace_id = match trace {
             Some(id) => id.to_owned(),
@@ -151,15 +164,19 @@ struct Origin {
 
 fn capture(
     guid: NonZeroU128,
-    trace: Option<&str>,
+    context: &GlobalEntityRef,
     remote: Option<&Origin>,
     emit: impl FnOnce() -> Context,
 ) -> io::Result<Origin> {
-    let ids = NativeIds::fresh(trace)?;
+    let active = NativeIds::from_span(context)?;
+    let ids = NativeIds::fresh(Some(&active.trace_id))?;
     let remote = remote.map(|r| r.ids.bind(&peer_ids)).transpose()?;
-    let event = ids.bind(&observation_ids)?.in_scope(|| match remote {
-        Some(binding) => binding.in_scope(emit),
-        None => emit(),
+    let binding = rpc_context.context(context)?;
+    let event = ids.bind(&observation_ids)?.in_scope(|| {
+        binding.in_scope(|| match remote {
+            Some(binding) => binding.in_scope(emit),
+            None => emit(),
+        })
     });
     Ok(Origin {
         address: accepted(guid, event)?,
@@ -173,6 +190,7 @@ struct Packet {
     body: String,
     origin: String,
     ids: NativeIds,
+    context: String,
 }
 
 struct Rpc(tokio::io::BufReader<TcpStream>);
@@ -181,17 +199,23 @@ impl Rpc {
         Self(tokio::io::BufReader::new(stream))
     }
 
-    async fn send(&mut self, body: &str, origin: &Origin) -> io::Result<()> {
+    async fn send(
+        &mut self,
+        body: &str,
+        origin: &Origin,
+        context: &GlobalEntityRef,
+    ) -> io::Result<()> {
         let mut bytes = serde_json::to_vec(&Packet {
             body: body.into(),
             origin: origin.address.to_string(),
             ids: origin.ids.clone(),
+            context: context.to_string(),
         })?;
         bytes.push(b'\n');
         timeout(Duration::from_secs(10), self.0.get_mut().write_all(&bytes)).await?
     }
 
-    async fn read(&mut self) -> io::Result<(String, Origin)> {
+    async fn read(&mut self) -> io::Result<(String, Origin, GlobalEntityRef)> {
         let mut bytes = Vec::new();
         timeout(
             Duration::from_secs(10),
@@ -203,12 +227,19 @@ impl Rpc {
         }
         let packet: Packet = serde_json::from_slice(&bytes)?;
         packet.ids.bytes()?;
+        let context = packet.context.parse().map_err(invalid)?;
+        if NativeIds::from_span(&context)?.trace_id != packet.ids.trace_id {
+            return Err(invalid(
+                "RPC context and observation belong to different traces",
+            ));
+        }
         Ok((
             packet.body,
             Origin {
                 address: packet.origin.parse().map_err(invalid)?,
                 ids: packet.ids,
             },
+            context,
         ))
     }
 }
@@ -219,11 +250,11 @@ async fn server(guid: NonZeroU128) -> io::Result<()> {
     io::stdout().flush()?;
     let mut rpc = Rpc::new(listener.accept().await?.0);
     for _ in 0..2 {
-        let (body, client) = rpc.read().await?;
-        let received = capture(guid, Some(&client.ids.trace_id), Some(&client), || {
+        let (body, client, context) = rpc.read().await?;
+        let received = capture(guid, &context, Some(&client), || {
             context!("received {body:s} from {}", request_ref = client.address)
         })?;
-        rpc.send(&body, &received).await?;
+        rpc.send(&body, &received, &context).await?;
     }
     Ok(())
 }
@@ -238,14 +269,17 @@ async fn client(guid: NonZeroU128, addr: &str) -> io::Result<()> {
     async {
         for i in 1u32..=2 {
             let call = operation(|| span!("echo call {i:x}"))?;
+            let context = call
+                .export(guid)
+                .ok_or_else(|| invalid("call context has no accepted definition"))?;
             async {
-                let sent = capture(guid, None, None, || context!("sending ping"))?;
-                rpc.send("ping", &sent).await?;
-                let (body, reply) = rpc.read().await?;
-                if body != "ping" || reply.ids.trace_id != sent.ids.trace_id {
+                let sent = capture(guid, &context, None, || context!("sending ping"))?;
+                rpc.send("ping", &sent, &context).await?;
+                let (body, reply, returned) = rpc.read().await?;
+                if body != "ping" || returned != context {
                     return Err(invalid("unexpected echo response"));
                 }
-                capture(guid, Some(&sent.ids.trace_id), Some(&reply), || {
+                capture(guid, &context, Some(&reply), || {
                     context!("echo {body:s} returned by {}", response_ref = reply.address)
                 })?;
                 Ok::<(), io::Error>(())
@@ -263,7 +297,7 @@ async fn client(guid: NonZeroU128, addr: &str) -> io::Result<()> {
 /// not a general graph loader. Each file has an independent definition stream.
 fn read_log(
     path: &str,
-    mut visit: impl FnMut(GlobalRecordRef, &str, &Message, &Renderer, &str, &str) -> io::Result<()>,
+    mut visit: impl FnMut(GlobalRecordRef, &str, &Message, &Renderer, &str) -> io::Result<()>,
 ) -> io::Result<()> {
     let mut reader = Renderer::default();
     let mut peer = None;
@@ -271,7 +305,7 @@ fn read_log(
         let result = (|| -> io::Result<()> {
             let raw = line?;
             let event: Message = serde_json::from_str(&raw)?;
-            let body = reader.render_body(&event).map_err(invalid)?;
+            reader.render(&event).map_err(invalid)?;
             let key = &event
                 .context
                 .get(origin_process.name())
@@ -313,7 +347,7 @@ fn read_log(
                 guid: *guid,
                 record,
             };
-            visit(address, name, &event, &reader, &raw, &body)
+            visit(address, name, &event, &reader, &raw)
         })();
         result.map_err(|e| io::Error::new(e.kind(), format!("{path}:{}: {e}", i + 1)))?;
     }
@@ -323,17 +357,17 @@ fn read_log(
     Ok(())
 }
 
-fn rpc_links<'a>(
+fn record_arguments<'a>(
     event: &Message,
     stmt: &'a StatementTemplate,
+    reader: &Renderer,
 ) -> io::Result<Vec<(&'a str, String, GlobalRecordRef)>> {
     let mut links = Vec::new();
-    for (role, binding) in stmt
-        .refs
-        .iter()
-        .flatten()
-        .filter(|(k, _)| matches!(k.as_str(), "rpc.request" | "rpc.response"))
-    {
+    for (role, binding) in stmt.refs.iter().flatten() {
+        if !matches!(reader.relation(role).map(|d|&d.value_type),Some(sprintr_prototype::RelationType::Entity(r)) if r==sprintr_prototype::RECORD)
+        {
+            continue;
+        }
         let n = binding.argument;
         let Some(Argument::Reference { target }) = event.args.get(n) else {
             return Err(invalid("missing RPC argument reference"));
@@ -346,11 +380,11 @@ fn rpc_links<'a>(
 
 fn rows(path: &str) -> io::Result<()> {
     let mut out = io::stdout().lock();
-    read_log(path, |address, name, event, reader, raw, _| {
+    read_log(path, |address, name, event, reader, raw| {
         let stmt = reader
             .statement(event.attrs[STATEMENT])
             .expect("accepted statement");
-        let links: Vec<_> = rpc_links(event, stmt)?
+        let links: Vec<_> = record_arguments(event, stmt, reader)?
             .into_iter()
             .map(|(r, p, t)| (r, p, t.to_string()))
             .collect();
@@ -360,39 +394,6 @@ fn rows(path: &str) -> io::Result<()> {
             &serde_json::json!({
                 "address":address.to_string(),"guid":format!("{guid:032x}"),"thread":record.thread(),"seq":record.sequence(),
                 "peer":name,"template":stmt.msg,"record_json":raw,"links":links,
-            }),
-        )?;
-        writeln!(out)
-    })?;
-    out.flush()
-}
-
-fn display_rows(path: &str) -> io::Result<()> {
-    let mut out = io::stdout().lock();
-    read_log(path, |address, peer, event, reader, _, body| {
-        let id = event.attrs[STATEMENT];
-        let stmt = reader.statement(id).expect("accepted statement");
-        let links = event.span_links().map_err(invalid)?;
-        let addr = |record| {
-            GlobalRecordRef {
-                guid: address.guid,
-                record,
-            }
-            .to_string()
-        };
-        serde_json::to_writer(
-            &mut out,
-            &serde_json::json!({
-                "address": address.to_string(), "peer":peer, "guid": format!("{:032x}", address.guid),
-                "thread":address.record.thread().to_string(), "seq":address.record.sequence().to_string(),
-                "statement":id.to_string(), "ts_ns":event.timestamp, "template":stmt.msg, "message":body,
-                "memberships":reader.entity_memberships(address.guid,event).map_err(invalid)?,
-                "span_start":links.map(|l|addr(l.current.address)), "trace_root":links.map(|l|addr(l.root.address)),
-                "parent_start":links.and_then(|l|l.parent.map(|p|addr(p.address))),
-                "app_trace_id":links.map(|l|format!("{:032x}",l.root.id)), "app_span_id":links.map(|l|format!("{:016x}",l.current.id)),
-                "span_phase":links.map(|_|match stmt.attrs.get("log.kind").map(String::as_str) {
-                    Some("SPAN_START")=>"start",Some("SPAN_END")=>"end",_=>"member"
-                }),
             }),
         )?;
         writeln!(out)
@@ -414,11 +415,10 @@ fn main() -> io::Result<()> {
             runtime()?.block_on(client(guid, target))
         }),
         [cmd, log] if cmd == "rows" => rows(log),
-        [cmd, log] if cmd == "display" => display_rows(log),
         [cmd, logs @ ..] if cmd == "spans" && !logs.is_empty() => projection::export(logs),
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "usage: rpc_links server NEW_LOG | client NEW_LOG HOST:PORT | rows LOG | display LOG | spans LOG...",
+            "usage: rpc_links server NEW_LOG | client NEW_LOG HOST:PORT | rows LOG | spans LOG...",
         )),
     }
 }

@@ -131,6 +131,49 @@ impl FromStr for GlobalRecordRef {
     }
 }
 
+/// A process-qualified reference to the exact record that published an entity.
+/// The entity key distinguishes definitions and preserves logical identity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GlobalEntityRef {
+    pub origin: GlobalRecordRef,
+    pub key: String,
+}
+
+impl fmt::Display for GlobalEntityRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}{}", self.origin, &definition_fragment(&self.key)[1..])
+    }
+}
+
+impl FromStr for GlobalEntityRef {
+    type Err = FormatError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let invalid =
+            || FormatError("invalid process-qualified entity definition reference".into());
+        let (origin, token) = s.split_once("/defs/").ok_or_else(invalid)?;
+        let Target::Definition {
+            sequence: None,
+            key,
+        } = parse(&format!("#/defs/{token}"))?
+        else {
+            return Err(invalid());
+        };
+        let result = Self {
+            origin: origin.parse()?,
+            key,
+        };
+        if result
+            .key
+            .split_once(':')
+            .is_none_or(|(r, k)| r.is_empty() || k.is_empty())
+            || result.to_string() != s
+        {
+            return Err(invalid());
+        }
+        Ok(result)
+    }
+}
+
 pub(super) enum Target {
     Definition {
         sequence: Option<u64>,
@@ -140,6 +183,7 @@ pub(super) enum Target {
     Argument(Vec<String>),
     SpanStart(RecordAddress),
     GlobalRecord(GlobalRecordRef),
+    GlobalEntity(GlobalEntityRef),
     Exception(crate::ExceptionTarget),
 }
 
@@ -147,6 +191,9 @@ pub(super) enum Target {
 /// URI fragment before splitting it or unescaping tokens.
 pub(super) fn parse(target: &str) -> Result<Target, FormatError> {
     if target.starts_with("#/log.guid/") {
+        if target.contains("/defs/") {
+            return target.parse().map(Target::GlobalEntity);
+        }
         return target.parse().map(Target::GlobalRecord);
     }
     if target.starts_with("exception:")

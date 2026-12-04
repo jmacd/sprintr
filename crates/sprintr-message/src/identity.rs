@@ -232,6 +232,31 @@ pub(super) fn read_runtime_identity<'a>(
 }
 
 impl Renderer {
+    pub(super) fn enclosing_key(&self, key: &str) -> Result<Option<String>, FormatError> {
+        let Some((name, _)) = key.split_once(':') else {
+            return Ok(None);
+        };
+        let Some(parent) = self
+            .relation(name)
+            .and_then(|d| d.scope_entity_type.as_deref())
+        else {
+            return Ok(None);
+        };
+        let mut parts = self.identity_components(key)?;
+        parts.pop();
+        let parent_def = self.relation(parent).expect("validated enclosing relation");
+        let suffix = if parent_def.id_keys.is_empty() {
+            match &parts.last().expect("enclosing identity").values[0] {
+                IdentityValue::String(s) => s.clone(),
+                IdentityValue::Unsigned(id) => id.to_string(),
+            }
+        } else {
+            serde_json::to_string(&parts.iter().map(|c| &c.values).collect::<Vec<_>>())
+                .expect("identity scalars serialize")
+        };
+        Ok(Some(format!("{parent}:{suffix}")))
+    }
+
     /// Decode an entity definition key into typed components, outermost first.
     /// Only accepted relation schemas are needed, not any instance definitions.
     /// Consult [`Self::relation`] for each component's scope and key attributes;
