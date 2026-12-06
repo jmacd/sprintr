@@ -18,7 +18,7 @@ pub use argument::Argument;
 pub use exception::{EXCEPTION, EXCEPTION_CAUSE, EXCEPTION_CLASS, ExceptionTarget};
 pub use identity::{IdScope, IdentityComponent, IdentityValue};
 pub use membership::{EntityMembership, RecordingScope};
-pub use otel::{OtelEncoding, OtelSpanIds};
+pub use otel::{OtelEncoding, OtelSpanIds, TracePropagation, TraceState};
 pub use reference::{GlobalEntityRef, GlobalRecordRef, definition_fragment, push_pointer_token};
 pub use span::{SPAN_PARENT, SPAN_START, SpanLink, SpanLinks, TRACE_START, TraceLink};
 

@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::{Context, EntityHandle, RecordAddress, StructuredValue, Value, ValueWriter, schema};
+use crate::{
+    Context, EntityHandle, RecordAddress, StructuredValue, TracePropagation, Value, ValueWriter,
+    schema,
+};
 use sprintr_message::{SPAN_PARENT, SPAN_START, TRACE_START};
 use std::io::{self, Write};
 use std::num::{NonZeroU64, NonZeroU128};
@@ -33,10 +36,11 @@ pub fn observation_ids(trace: Option<NonZeroU128>) -> io::Result<crate::OtelSpan
 #[derive(Clone, Debug)]
 pub struct SpanRef(Arc<RecordedSpan>);
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct RecordedSpan {
     anchors: Anchors,
     parent: Option<NonZeroU64>,
+    propagation: TracePropagation,
     membership: Box<[u8]>,
 }
 
@@ -62,6 +66,14 @@ impl Anchors {
 }
 
 impl SpanRef {
+    pub fn propagation(&self) -> &TracePropagation {
+        &self.0.propagation
+    }
+
+    pub(crate) fn set_propagation(&mut self, state: TracePropagation) {
+        Arc::make_mut(&mut self.0).propagation = state;
+    }
+
     /// Logical parent at declaration time, independent of the current thread.
     pub fn parent_span_id(&self) -> Option<NonZeroU64> {
         self.0.parent
@@ -89,6 +101,7 @@ pub(crate) struct Start {
     span: NonZeroU64,
     trace: NonZeroU128,
     parent: Option<Anchors>,
+    propagation: TracePropagation,
     pub(crate) entities: LocalEntities,
 }
 
@@ -147,13 +160,22 @@ impl Start {
                 entity: schema::trace.named(format!("{trace:032x}"), serde_json::json!({}))?,
             },
         };
+        let propagation = base.propagation().clone();
+        let mut fields = serde_json::json!({"trace.flags": format!("{:02x}", propagation.flags)});
+        if let Some(state) = &propagation.tracestate {
+            fields["tracestate"] = state.as_str().into();
+        }
+        if let Some(p) = parent {
+            fields["parent.span_id"] = format!("{:016x}", p.span_id()).into();
+        }
         let span_entity = schema::span
             .within(trace_entity.entity())
-            .named(format!("{span:016x}"), serde_json::json!({}))?;
+            .named(format!("{span:016x}"), fields)?;
         Ok(Self {
             span,
             trace,
             parent: parent.map(|p| p.0.anchors),
+            propagation,
             entities: LocalEntities {
                 trace: trace_entity,
                 span: span_entity,
@@ -198,6 +220,7 @@ impl Start {
         SpanRef(Arc::new(RecordedSpan {
             anchors,
             parent: self.entities.parent,
+            propagation: self.propagation.clone(),
             membership: membership.into_boxed_slice(),
         }))
     }
@@ -250,6 +273,22 @@ impl Span {
 
     pub fn context(&self) -> &Context {
         &self.context
+    }
+
+    /// Change the owner's effective values for subsequent children and transfers.
+    /// Previously detached contexts and the span's creation record remain unchanged.
+    #[allow(unsafe_code)] // linkme callsite registration
+    pub fn set_propagation(&mut self, state: TracePropagation) {
+        self.context.set_propagation(state);
+        if self.context.span().is_some() {
+            self.in_scope(|| {
+                let state = self.context.propagation();
+                let flags = format!("{:02x}", state.flags);
+                let header = state.tracestate.as_ref().map_or("", crate::TraceState::as_str);
+                crate::__private::report(crate::__record!(crate; [crate::schema::log_kind::SPAN_AMEND];
+                    "set trace flags to {} and tracestate to '{}'", crate::schema::trace_flags = flags.as_str(), crate::schema::trace_state = header));
+            });
+        }
     }
 
     /// Keep a reference for an event on this or another thread.

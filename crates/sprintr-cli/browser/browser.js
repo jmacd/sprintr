@@ -38,28 +38,59 @@ function timestamp(value) {
     + "." + (ns % 1000000000n).toString().padStart(9, "0") + " UTC";
 }
 function label(row) { return `${row.source} · record ${row.seq}`; }
-function entityLabel(key, scope, withClass = true) {
+function entityIdentity(key) {
   const colon = key.indexOf(":");
-  let value = key.slice(colon + 1);
+  const kind = key.slice(0, colon), value = key.slice(colon + 1);
   if (value.startsWith("[[")) {
     try {
-      const path = JSON.parse(value);
-      if (Array.isArray(path) && path.every(Array.isArray)) {
-        value = path.map(parts => parts.join(", ")).join(" / ");
+      const path = JSON.parse(value, (_, v, token) => {
+        if (typeof v !== "number" || Number.isSafeInteger(v)) return v;
+        if (!token?.source) throw new RangeError("Keep the exact encoded ID");
+        return token.source;
+      });
+      if (Array.isArray(path) && path.length && path.every(Array.isArray)) {
+        return {kind, parts: path.map(parts => parts.join(", "))};
       }
-    } catch { /* A literal named value can also start with brackets. */ }
+    } catch { /* Keep the original text for a literal name or an undecodable path. */ }
   }
-  return (withClass ? `${key.slice(0, colon)}: ` : "") + value
+  return {kind, parts: [value]};
+}
+function entityLabel(key, scope, withClass = true) {
+  const {kind, parts} = entityIdentity(key);
+  return (withClass ? `${kind}: ` : "") + parts.join(" / ")
     + (scope ? ` · execution ${scope.slice(0, 8)}` : "");
+}
+function identityDetails(m, initial) {
+  const fields = el("dl", undefined, "identity-fields");
+  const field = (name, value) => {
+    const dd = el("dd");
+    dd.append(value);
+    fields.append(el("dt", name), dd);
+  };
+  const idLabel = kind => `${kind[0].toUpperCase()}${kind.slice(1)} ID`;
+  const own = entityIdentity(m.key);
+  if (!m.enclosing_entity && own.parts.length > 1) field("Full identity", own.parts.join(" / "));
+  else field(idLabel(own.kind), own.parts.at(-1));
+  if (m.enclosing_entity) {
+    const parent = entityIdentity(m.enclosing_key);
+    field(idLabel(parent.kind), link(parent.parts.join(" / "), href({}, {entity: [m.enclosing_entity]})));
+  }
+  if (m.scope) field("Execution", m.scope);
+  for (const p of initial) {
+    const names = {"parent.span_id": "Parent span ID", "trace.flags": "Trace flags", "tracestate": "Tracestate"};
+    const name = Object.hasOwn(names, p.name) ? names[p.name] : p.name;
+    field(m.definition && m.definition !== m.address ? `${name} (at creation)` : name, p.value);
+  }
+  return fields;
 }
 function entityTimeline(s, entity) {
   return href(s, {entity: [...new Set([...s.entity, entity])], view: "timeline", group: null, page: 0, focus: null});
 }
 function tally(n, unit) { return `${n} ${unit}${Number(n) === 1 ? "" : "s"}`; }
-function entityReference(m) {
+function entityReference(m, text) {
   const identity = entityLabel(m.key, m.scope);
   const kind = m.key.split(":", 1)[0];
-  const name = m.caption ? `${kind}: ${m.caption}` : identity;
+  const name = text ?? (m.caption ? `${kind}: ${m.caption}` : identity);
   // Follow the entity, across processes if necessary. Frequency drill-downs
   // instead intersect with the current selection.
   const a = link(name, href({}, {entity: [m.entity], focus: m.definition || m.address, page: Number(m.log_page)}));
@@ -78,7 +109,7 @@ async function main() {
   await conn.query(`SET custom_extension_repository = '${extensions}'`);
   await conn.query("LOAD parquet");
   const registry = createFileRegistry(db);
-  for (const table of ["records", "memberships", "schemas", "properties"]) {
+  for (const table of ["records", "memberships", "properties"]) {
     const file = await registry.ensureFile(new URL(`${table}.parquet`, import.meta.url).href);
     if (!file) throw new Error(`Could not load ${table}.parquet`);
     await conn.query(`CREATE VIEW ${table} AS SELECT * FROM read_parquet('${file}')`);
@@ -99,13 +130,7 @@ async function main() {
     try { return (await stmt.query(...params)).toArray().map(row => row.toJSON()); }
     finally { await stmt.close(); }
   }
-  const schemaInfo = new Map((await query("SELECT * FROM schemas")).map(r => [JSON.stringify([r.guid, r.name]), r]));
-  function describeSchema(guid, name) {
-    const schema = schemaInfo.get(JSON.stringify([guid, name]));
-    if (!schema) return el("span", `Schema: ${name} (definition not present)`, "meta");
-    const keys = schema.identity_keys ? ` · identifying properties: ${schema.identity_keys}` : "";
-    return el("p", `${name} (${schema.kind}, ${schema.value_type}) · ${schema.description}${keys}`, "meta");
-  }
+  const [total] = await query("SELECT count(*) AS n FROM records");
   for (const [id, column, all] of [["source", "source", "All sources"], ["format", "template", "All formats"]]) {
     const select = $(id);
     select.add(new Option(all));
@@ -188,35 +213,29 @@ async function main() {
     return list;
   }
 
-  async function publishedFacts(entity, s) {
-    const list = el("div", undefined, "entity-properties");
-    const rows = await query(`SELECT p.name, p.value, r.address, r.source, r.seq
-      FROM properties p JOIN records r USING (address) WHERE p.entity = ?
-      ORDER BY r.ts_ns, r.address, p.name`, [entity]);
-    let previous;
+  function propertyEvent(rows, showOwners) {
+    const details = el("details", undefined, "property-event");
+    details.open = true;
+    details.append(el("summary", `Recorded ${rows.length === 1 ? rows[0].name : `${rows.length} properties`}`));
+    let owner;
     for (const r of rows) {
-      if (previous !== r.address) {
-        const by = el("p", "Recorded at ", "meta");
-        by.append(link(label(r), href(s, {focus:r.address})));
-        list.append(by);
-        previous = r.address;
+      if (showOwners && owner !== r.entity) {
+        details.append(el("strong", entityLabel(r.key, r.scope)));
+        owner = r.entity;
       }
       const property = el("div");
       const time = ["start.time_unix_nano", "end.time_unix_nano"].includes(r.name) && /^\d{1,20}$/.test(r.value);
       property.append(el("code", r.name), ": ", time ? timestamp(r.value) : r.value);
       if (time) property.title = `${r.value} Unix nanoseconds`;
-      list.append(property);
+      details.append(property);
     }
-    if (!rows.length) list.append(el("p", "No properties recorded for this entity.", "meta"));
-    return list;
+    return details;
   }
 
   async function detail(s) {
     const panel = document.createDocumentFragment();
     if (!s.focus) {
-      if (s.entity.length === 1) {
-        panel.append(el("h3", "Recorded properties"), await publishedFacts(s.entity[0], s));
-      } else panel.append("Select a record to see its references.");
+      panel.append("Select a record to inspect it.");
       return panel;
     }
     const [row] = await query("SELECT * FROM records WHERE address = ?", [s.focus]);
@@ -249,27 +268,16 @@ async function main() {
     }
     const direct = mentions.filter(m => m.direct && !/^(log\.source|log\.relation):/.test(m.key));
     if (direct.length) {
+      const initial = await query(`SELECT p.entity, p.address, p.name, p.value FROM properties p
+        WHERE p.initial AND (p.address = ? OR p.address IN
+          (SELECT definition FROM entity_refs WHERE address = ? AND direct)) ORDER BY p.name`, [s.focus, s.focus]);
       panel.append(el("h3", "Entities"));
       for (const m of direct) {
         const node = el("div", undefined, "entity-entry");
-        node.append(entityReference(m), el("span", m.roles || "definition", "meta"));
-        const properties = el("details");
-        properties.append(el("summary", "Properties and schema"),
-          el("p", entityLabel(m.key, m.scope), "address"));
-        if (m.enclosing_entity) {
-          properties.append("Identity scope: ", link(entityLabel(m.enclosing_key, m.scope),
-            href({}, {entity: [m.enclosing_entity]})));
-        }
-        properties.append(describeSchema(row.guid, m.key.split(":", 1)[0]));
-        properties.addEventListener("toggle", async () => {
-          if (!properties.open || properties.dataset.loaded) return;
-          properties.dataset.loaded = "true";
-          try { properties.append(await publishedFacts(m.entity, s)); }
-          catch (err) { properties.append(el("p", `Could not read properties: ${err.message || err}`)); }
-        });
-        if (s.entity.length === 1 && s.entity[0] === m.entity) properties.open = true;
-        if (m.origin && !m.definition) properties.append(el("p", `Missing definition: ${m.origin}`, "address"));
-        node.append(properties);
+        node.append(entityReference(m), " ", el("span", m.roles ? `Role: ${m.roles}` : "Definition", "meta"));
+        const fields = initial.filter(p => p.entity === m.entity && p.address === (m.definition || m.address));
+        if (m.caption || m.enclosing_entity || fields.length) node.append(identityDetails(m, fields));
+        if (m.origin && !m.definition) node.append(el("p", `Missing definition: ${m.origin}`, "address"));
         panel.append(node);
       }
     }
@@ -296,20 +304,13 @@ async function main() {
     for (const frame of frames) lines.append(el("li", frame));
     stack.append(lines);
     panel.append(stack);
-    if (row.encoding_span_id) {
-      const encoding = el("details");
-      encoding.append(el("summary", "OTel encoding"), el("p", "IDs of this record's transport span.", "meta"),
-        el("div", `trace_id: ${row.encoding_trace_id}`, "address"), el("div", `span_id: ${row.encoding_span_id}`, "address"));
-      panel.append(encoding);
-    }
-
     const relations = mentions.filter(m => m.key.startsWith("log.relation:"));
     if (relations.length) {
       const schema = el("details");
       schema.append(el("summary", `Record schema (${relations.length} relations)`));
       for (const m of relations) {
         const node = el("div", undefined, "entry");
-        node.append(entityReference(m), describeSchema(row.guid, m.key.slice("log.relation:".length)));
+        node.append(entityReference(m, m.key.slice("log.relation:".length)));
         schema.append(node);
       }
       panel.append(schema);
@@ -331,10 +332,11 @@ async function main() {
         select.selectedIndex = i < 0 ? select.length - 1 : i;
       }
     }
-    for (const view of ["timeline", "frequency"]) {
-      $(view).href = href(s, { view, group: null, page: 0 });
-      if (s.view === view) $(view).setAttribute("aria-current", "page");
-      else $(view).removeAttribute("aria-current");
+    const freq = s.view === "frequency";
+    for (const id of ["timeline", "frequency"]) {
+      $(id).href = href(s, {view: id, group: null, page: 0});
+      if (id === s.view) $(id).setAttribute("aria-current", "page");
+      else $(id).removeAttribute("aria-current");
     }
     const predicates = [], params = [];
     for (const [col, val] of [["source", s.source], ["template", s.format]]) {
@@ -347,7 +349,6 @@ async function main() {
     const from = " FROM records" + (predicates.length ? " WHERE " + predicates.join(" AND ") : "");
     try {
       const [counts] = await query("SELECT count(*) AS n, count(DISTINCT template) AS formats" + from, params);
-      const freq = s.view === "frequency";
       const pages = Math.max(1, Math.ceil(Number(counts.n) / pageSize));
       const page = Math.min(s.page, pages - 1);
       const list = document.createDocumentFragment();
@@ -355,37 +356,59 @@ async function main() {
       else {
         const entries = await query(`SELECT address, ts_ns, source, seq, message${from} ORDER BY ts_ns, address LIMIT ${pageSize} OFFSET ${page * pageSize}`, params);
         if (!entries.length) list.append(el("p", "No records match these filters."));
-        const refs = new Map(entries.map(r => [r.address, []]));
+        const events = new Map(entries.map(r => [r.address, {refs: [], properties: []}]));
         if (entries.length) {
-          for (const m of await query(`SELECT * FROM entity_refs WHERE direct AND address IN (${entries.map(() => "?").join(",")})
-              ORDER BY address, key, origin`, [...refs.keys()])) refs.get(m.address).push(m);
+          const addresses = [...events.keys()], slots = addresses.map(() => "?").join(",");
+          for (const m of await query(`SELECT * FROM entity_refs WHERE direct AND address IN (${slots})
+              ORDER BY address, key, origin`, addresses)) events.get(m.address).refs.push(m);
+          if (s.entity.length) {
+            for (const p of await query(`SELECT p.address, p.entity, m.key, m.scope, p.name, p.value
+                FROM properties p JOIN memberships m USING (address, entity)
+                WHERE p.address IN (${slots}) AND p.entity IN (${s.entity.map(() => "?").join(",")})
+                ORDER BY p.address, p.entity, p.name`, [...addresses, ...s.entity])) {
+              events.get(p.address).properties.push(p);
+            }
+          }
         }
         for (const r of entries) {
           const node = el("div", undefined, "entry");
           if (s.focus === r.address) node.dataset.selected = "";
           node.append(el("span", `${label(r)} · ${timestamp(r.ts_ns)}`, "meta"),
             link(r.message || "(empty message)", href(s, {focus: r.address})));
-          node.append(inlineReferences(refs.get(r.address)));
+          const {refs, properties} = events.get(r.address);
+          if (properties.length) node.append(propertyEvent(properties, s.entity.length > 1));
+          node.append(inlineReferences(refs));
           list.append(node);
         }
       }
       const filters = document.createDocumentFragment();
+      const chip = (name, updates) => {
+        const remove = link(`${name} ×`, href(s, {...updates, page: 0}));
+        remove.className = "filter-chip";
+        remove.setAttribute("aria-label", `Remove filter: ${name}`);
+        filters.append(remove);
+      };
+      if (s.source !== null) chip(`Source: ${s.source}`, {source: null});
+      if (s.format !== null) chip(`Format: ${s.format || "(empty template)"}`, {format: null});
       for (const id of s.entity) {
         const [m] = await query("SELECT key, scope FROM memberships WHERE entity = ? LIMIT 1", [id]);
         const name = m ? entityLabel(m.key, m.scope) : id;
-        const remove = link(`${name} ×`, href(s, {entity: s.entity.filter(e => e !== id), page: 0}));
-        remove.setAttribute("aria-label", `Remove entity filter ${name}`);
-        filters.append(remove);
+        chip(name, {entity: s.entity.filter(e => e !== id)});
+      }
+      if (predicates.length) {
+        filters.prepend(el("strong", "Active filters:"));
+        filters.append(link("Clear all", href(s, {source: null, format: null, entity: [], page: 0})));
       }
       const details = await detail(s);
       if (version !== generation) return;
       $("results").replaceChildren(list);
       $("details").replaceChildren(details);
-      $("entity-filters").replaceChildren(filters);
+      $("active-filters").replaceChildren(filters);
       $("paging").replaceChildren();
       if (!freq) $("paging").append(paging(s, page, pages));
       delete $("status").dataset.error;
-      $("status").textContent = `${counts.n} matching records · ${counts.formats} message formats`;
+      const records = predicates.length ? `${counts.n} of ${tally(total.n, "record")}` : tally(counts.n, "record");
+      $("status").textContent = `${records} · ${tally(counts.formats, "message format")}`;
     } catch (e) {
       if (version === generation) fail(e);
     }
@@ -399,6 +422,7 @@ function fail(error) {
   $("status").textContent = `Could not display the recording: ${error.message || error}`;
   $("results").replaceChildren();
   $("details").replaceChildren();
+  $("active-filters").replaceChildren();
   $("paging").replaceChildren();
 }
 

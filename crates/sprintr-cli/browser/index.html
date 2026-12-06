@@ -10,14 +10,13 @@
   <header><strong>sprintr</strong><span>Recordings</span></header>
   <main>
     <h1>Record browser</h1>
-    <p id="status" role="status">Loading the recording…</p>
     <noscript>Enable JavaScript to query this recording.</noscript>
     <fieldset id="controls" disabled>
-      <legend>Selection</legend>
+      <legend>Filters</legend>
       <label>Source <select id="source" aria-label="Source"></select></label>
       <label>Message format <select id="format" aria-label="Message format"></select></label>
-      <div id="entity-filters" aria-label="Selected entities"></div>
-      <a href="#">Reset</a>
+      <div id="active-filters"></div>
+      <p id="status" role="status">Loading the recording…</p>
     </fieldset>
     <div class="panes">
       <section aria-label="Results">
@@ -25,7 +24,7 @@
         <div id="results"></div>
         <nav id="paging" aria-label="Pages"></nav>
       </section>
-      <aside aria-label="Selected record"><h2>Record details</h2><div id="details">Select a record to see its references.</div></aside>
+      <aside aria-labelledby="record-heading"><h2 id="record-heading">Record details</h2><div id="details"></div></aside>
     </div>
   </main>
   <script type="module" src="browser.js"></script>

@@ -14,17 +14,18 @@ def require(condition, reason):
         raise RuntimeError(reason)
 
 
-def exchange(binary, directory):
+def exchange(binary, directory, symbols):
     directory.mkdir(parents=True, exist_ok=False)
     server, client = (directory / f"{peer}.jsonl" for peer in ("server", "client"))
-    with subprocess.Popen([binary, "server", server], stdout=subprocess.PIPE, text=True) as proc:
+    options = [arg for pack in symbols for arg in ("--symbols", pack)]
+    with subprocess.Popen([binary, "server", server, *options], stdout=subprocess.PIPE, text=True) as proc:
         try:
             with selectors.DefaultSelector() as ready:
                 ready.register(proc.stdout, selectors.EVENT_READ)
                 require(ready.select(15), "RPC server did not announce readiness")
                 addr = proc.stdout.readline().strip()
             require(addr.startswith("127.0.0.1:"), f"unexpected server endpoint: {addr!r}")
-            subprocess.run([binary, "client", client, addr], timeout=20, check=True)
+            subprocess.run([binary, "client", client, addr, *options], timeout=20, check=True)
             require(proc.wait(timeout=15) == 0, "RPC server failed")
         finally:
             if proc.poll() is None:
@@ -39,10 +40,12 @@ def main():
     mode.add_argument("--host", help="SSH hostname of the ClickHouse server")
     mode.add_argument("--record-only", action="store_true", help="save the two logs without using a database")
     parser.add_argument("--binary", type=Path, default=Path("target/debug/examples/rpc_links"))
+    parser.add_argument("--symbols", type=Path, action="append", default=[], metavar="PACK",
+                        help="embed a matching GSYM pack in each peer's recording (repeatable)")
     args = parser.parse_args()
     run_id = str(uuid.uuid4())
     binary = args.binary.resolve(strict=True)
-    server, client = exchange(binary, args.directory)
+    server, client = exchange(binary, args.directory, args.symbols)
     if args.record_only:
         print(f"Recordings: {server}, {client}")
         return

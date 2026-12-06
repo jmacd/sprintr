@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::runtime::runtime;
-use crate::{Attribute, EntityHandle, GlobalEntityRef, Named, RecordAddress, SpanRef, json_error};
+use crate::{
+    Attribute, EntityHandle, GlobalEntityRef, Named, RecordAddress, SpanRef, TracePropagation,
+    json_error,
+};
 use std::io;
 use std::rc::Rc;
 
@@ -157,6 +160,7 @@ pub struct Context {
     bindings: Bindings,
     origin: Option<RecordAddress>,
     span: Option<SpanRef>,
+    unparented_propagation: Option<Rc<TracePropagation>>,
     pub(crate) trace_entity: Option<crate::Trace>,
 }
 
@@ -169,6 +173,7 @@ impl Context {
             bindings: Bindings::Empty,
             origin: None,
             span: None,
+            unparented_propagation: None,
             trace_entity: None,
         }
     }
@@ -188,6 +193,28 @@ impl Context {
         self.span.as_ref()
     }
 
+    /// Effective values used by the next child, without looking up a record.
+    pub fn propagation(&self) -> &TracePropagation {
+        const EMPTY: TracePropagation = TracePropagation {
+            flags: 0,
+            tracestate: None,
+        };
+        self.span()
+            .map(SpanRef::propagation)
+            .or(self.unparented_propagation.as_deref())
+            .unwrap_or(&EMPTY)
+    }
+
+    /// Change this detached snapshot only. Use `Span::set_propagation` to record
+    /// a change to an owning span.
+    pub fn set_propagation(&mut self, state: TracePropagation) {
+        if let Some(span) = &mut self.span {
+            span.set_propagation(state);
+        } else {
+            self.unparented_propagation = Some(Rc::new(state));
+        }
+    }
+
     pub(crate) fn take_span(&mut self) -> Option<SpanRef> {
         self.span.take()
     }
@@ -199,6 +226,7 @@ impl Context {
             self.trace_entity = None;
         }
         self.origin = span.as_ref().map(SpanRef::start);
+        self.unparented_propagation = None;
         self.span = span;
         self
     }

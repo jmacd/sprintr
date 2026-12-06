@@ -33,8 +33,9 @@ for line in sys.stdin:
             keys[m["key"]] = entity
         memberships.append(dict(m, address=addr, entity=entity, roles=", ".join(m["roles"]),
                                 enclosing_entity=entity_id(m["enclosing_key"]) if m["enclosing_key"] else None))
-    for key, name, value in row.pop("properties"):
-        properties.append({"address": addr, "entity": keys[key], "name": name, "value": value})
+    for key, name, value, initial in row.pop("properties"):
+        properties.append({"address": addr, "entity": keys[key], "name": name, "value": value,
+                           "initial": initial})
     records[addr] = row
 
 if not records:
@@ -70,4 +71,4 @@ write("records", sorted(records.values(), key=lambda r: (r["ts_ns"],r["address"]
 write("memberships", memberships, strings("address entity key scope roles enclosing_key enclosing_entity") +
       [("defined",pa.bool_()), ("direct",pa.bool_()), ("definition_origins",pa.list_(pa.string()))])
 write("schemas", list(schemas.values()), strings("guid name kind value_type description identity_keys"))
-write("properties", properties, strings("address entity name value"))
+write("properties", properties, strings("address entity name value") + [("initial", pa.bool_())])

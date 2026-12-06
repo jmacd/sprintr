@@ -406,6 +406,15 @@ owner with `info!("working on {job}")` to reference that entity. `job.trace()`,
 `job.reference()` specifically addresses the accepted start record. Neither
 keeping the trace nor cloning a reference prolongs the operation.
 
+The span definition stores its creation-time `trace.flags`, `parent.span_id`
+(for children), and `tracestate` (when present). `Context::propagation()`
+reads the effective values directly. Use `context.set_propagation(state)`
+on a detached context before starting a root, or `span.set_propagation(state)`
+on an owner to record an amendment. Later children inherit those values;
+existing children and previously cloned references keep their snapshots.
+All eight flag bits and the ordered tracestate string are preserved, including
+OTel probability-sampling subkeys. Recording is independent of sampling.
+
 For asynchronous work use the `Instrument` extension trait:
 
 ```rust

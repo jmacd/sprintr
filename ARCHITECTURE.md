@@ -821,10 +821,12 @@ by its reader.
    address. A valid target from another, not-yet-loaded stream is unresolved;
    a malformed address is an error.
 
-5. **Carry propagation state; leave transport policy separate.** Keep current
+5. **Carry propagation state; leave transport policy separate.** The SDK keeps current
    trace flags and `tracestate` directly available alongside the span and
    trace anchors. An amendment records the change and updates the owner's
-   state for subsequent children and exports. All other scoped entity roles
+   state for subsequent children and context snapshots. `Span::export` continues
+   to export just a definition address and identity. The RPC fixture sends the
+   propagation values beside that reference and echoes them unchanged. All other scoped entity roles
    are local baggage. **Done when:** a child created before an amendment and
    one created after it observe the corresponding states without reading the
    log; an already exported snapshot stays unchanged. In a later transport

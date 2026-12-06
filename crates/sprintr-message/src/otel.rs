@@ -34,6 +34,82 @@ macro_rules! hex_id {
 hex_id!(trace, NonZeroU128, u128, 32);
 hex_id!(span, NonZeroU64, u64, 16);
 
+/// W3C propagation values, independent of both entity identity and recording policy.
+#[derive(Clone, Default, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TracePropagation {
+    pub flags: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tracestate: Option<TraceState>,
+}
+
+/// One tracestate header. Preserve member ordering and vendor values verbatim.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "String")]
+pub struct TraceState(std::sync::Arc<str>);
+
+impl Serialize for TraceState {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl TraceState {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for TraceState {
+    type Error = FormatError;
+
+    fn try_from(raw: String) -> Result<Self, Self::Error> {
+        let invalid = || FormatError("invalid W3C tracestate".into());
+        let mut keys = std::collections::BTreeSet::new();
+        let key_part = |s: &str, max, tenant| {
+            !s.is_empty()
+                && s.len() <= max
+                && (s.as_bytes()[0].is_ascii_lowercase()
+                    || (tenant && s.as_bytes()[0].is_ascii_digit()))
+                && s.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-*/".contains(&b))
+        };
+        for member in raw.split(',') {
+            let member = member.trim_matches([' ', '\t']);
+            if member.is_empty() {
+                continue;
+            }
+            let (k, v) = member.split_once('=').ok_or_else(invalid)?;
+            let valid_key = match k.split_once('@') {
+                Some((tenant, system)) => {
+                    key_part(tenant, 241, true) && key_part(system, 14, false)
+                }
+                None => key_part(k, 256, false),
+            };
+            if !valid_key
+                || !keys.insert(k)
+                || keys.len() > 32
+                || v.is_empty()
+                || v.len() > 256
+                || !v.bytes().all(|b| (0x20..=0x7e).contains(&b) && b != b'=')
+            {
+                return Err(invalid());
+            }
+        }
+        if keys.is_empty() {
+            return Err(invalid());
+        }
+        Ok(Self(raw.into()))
+    }
+}
+
+impl std::str::FromStr for TraceState {
+    type Err = FormatError;
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Self::try_from(raw.to_owned())
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OtelSpanIds {
@@ -79,6 +155,8 @@ impl OtelSpanIds {
 #[serde(deny_unknown_fields)]
 pub struct OtelEncoding {
     pub observation: OtelSpanIds,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub propagation: Option<TracePropagation>,
     /// Actual carrier IDs exchanged for qualified record arguments. Never
     /// derive a peer's native IDs from its address or this record's context.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -89,6 +167,7 @@ impl OtelEncoding {
     pub fn new(observation: OtelSpanIds) -> Self {
         Self {
             observation,
+            propagation: None,
             links: BTreeMap::new(),
         }
     }

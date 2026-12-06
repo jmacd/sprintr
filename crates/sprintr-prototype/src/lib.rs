@@ -45,7 +45,7 @@ pub use sprintr_message::{
     GlobalRecordRef, IdScope, IdentityValue, Message, OtelEncoding, OtelSpanIds, RECORD, RELATION,
     RELATION_PREFIX, RecordAddress, RecordingScope, RelationDefinition, RelationKind, RelationType,
     Renderer, SOURCE, STACK, STATEMENT, STATEMENT_PREFIX, STRUCT_ENCODE, StatementSource,
-    StatementTemplate, THREAD, format, format::FormatError,
+    StatementTemplate, THREAD, TracePropagation, TraceState, format, format::FormatError,
 };
 pub use structured::{StructuredValue, ValueWriter};
 

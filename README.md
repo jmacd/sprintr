@@ -53,6 +53,26 @@ DuckDB-WASM runtime isn't under `target/browser-vendor/dist`. Neither a pond
 nor the binaries that produced the logs are required. The static files
 contain the whole recording, including data hidden by the current filters.
 
+Select a record and expand **Call stack**. Frame 0 is the logging callsite;
+when the recording includes a matching symbol pack, the browser also shows
+the callers' function names and source lines. To capture the RPC example
+with symbols on macOS (with `llvm-gsymutil` from LLVM on `PATH`):
+
+```sh
+CARGO_PROFILE_DEV_DEBUG=2 cargo build --locked -p sprintr-prototype --example rpc_links
+exe=target/debug/examples/rpc_links
+work=target/rpc-symbols-0001
+mkdir "$work"
+dsymutil --flat "$exe" -o "$work/rpc.dwarf"
+llvm-gsymutil --convert="$work/rpc.dwarf" -o "$work/rpc.gsym"
+python3 examples/rpc_graph/run.py --record-only --symbols "$work/rpc.gsym" "$work/logs"
+sprintr browse -o "$work/site" "$work/logs/server.jsonl" "$work/logs/client.jsonl"
+```
+
+On Linux, convert the executable directly: `llvm-gsymutil --convert="$exe"
+-o "$work/rpc.gsym"`. Both peers use the same executable pack and record
+their own load addresses. Serve `"$work/site"` as above.
+
 Entity references are links according to their **target**, regardless of the
 role chosen by the author. Following a link opens the entity's virtual log,
 focused on its definition when available. A record is itself a `log.record`
@@ -214,8 +234,10 @@ Click the row for **echo call 1** to open its timeline: client start, send,
 server receive, client reply, and end. The root span's timeline includes child starts because
 they name it as their parent. Processes, threads, and ordinary application
 entities work the same way. Counts are distinct records, not mentions;
-class totals count the union of their values' logs. Selecting a value
-narrows the current filters. Remove an entity filter to broaden the selection.
+class totals count the union of their values' logs. **Timeline** and
+**Frequency** share the same selection. The **Filters** section shows the
+record count and any active source, format, or entity constraints. Remove one filter or
+choose **Clear all** to see the whole recording without leaving the view.
 Select **sending ping** to follow the RPC backlink to the server.
 The new fixture uses Tokio for real async socket I/O, with one client
 session and two instrumented child futures. Server records share the
@@ -234,15 +256,23 @@ applies to other entity types. If the definition is missing, the link uses
 the entity's recorded identity and opens its known mentions. Back restores
 the previous selection.
 
-Record details show directly included entities. Expand a span's **Properties
-and schema** for its enclosing trace and recorded properties, grouped by the
-record that supplied them. A start records the name, effective parent, IDs
-and time; an end contributes its own timestamp. Ordinary mentions remain on
-the timeline. Selecting one entity from Frequency also displays its property
-history, without computing a mutable entity state. **OTel encoding** separately
-shows the selected record's transport IDs when recorded. A trace explicitly logged as an
-argument is itself direct. **Record schema** holds the supporting relation
-definitions. **Call stack** shows the statement's source first, followed by
+On an entity timeline, records that supply properties for a selected entity
+are marked **Recorded**, with that event's values shown inline by default.
+For example, the span start supplies its name, IDs, parent, context
+and start time; the end supplies its end time. The send, receive and reply
+appear between them as ordinary mentions. The browser does not compare
+against earlier values or compute a current state.
+
+Select an event to see **Record details** on the right, including its direct
+entity references. A span shows its **Span ID**, linked **Trace ID**, and
+creation properties inline. In the demo, `echo call 1` inherits flags `00`
+and no tracestate. After the session's amendment, `echo call 2` inherits
+flags `01` and `ot=th:0` under the same parent. The server echoes those
+values; the demo propagates a sampling threshold without making a sampling decision.
+These identify the application span. A record's optional OTel transport IDs
+remain in the recording. A trace explicitly logged as an
+argument is itself direct. **Record schema** lists the supporting relations
+by name; each name links to its virtual log. **Call stack** shows the statement's source first, followed by
 caller frames in capture order. Embedded symbols supply names and lines;
 unresolved callers retain their recorded hex addresses.
 

@@ -11,6 +11,51 @@ attributes! {
     partition: u64 = "work.partition";
 }
 
+#[test]
+fn children_and_transferred_owners_use_snapshots_not_a_live_registry() {
+    use sprintr_prototype::{Definition, TracePropagation};
+    let updated = TracePropagation {
+        flags: 0x81,
+        tracestate: Some("vendor=abc,ot=th:0".parse().unwrap()),
+    };
+    let mut logger = common::started_logger();
+    logger.with_default(|| {
+        let mut parent = span!("parent");
+        let previous = parent.context().clone();
+        let first = parent.in_scope(|| span!("first"));
+        parent.set_propagation(updated.clone());
+        let second = parent.in_scope(|| span!("second"));
+        assert_eq!(previous.propagation(), &TracePropagation::default());
+        assert_eq!(first.context().propagation(), previous.propagation());
+        assert_eq!(second.context().propagation(), &updated);
+        assert_eq!(first.parent_span_id(), parent.span_id());
+        assert_eq!(second.parent_span_id(), parent.span_id());
+        let transfer = second.into_owner();
+        transfer.in_scope(|| assert_eq!(Context::current().propagation(), &updated));
+        parent.set_propagation(TracePropagation::default());
+        transfer.in_scope(|| assert_eq!(Context::current().propagation(), &updated));
+    });
+    let lines = common::lines(&logger.into_inner());
+    let mut reader = Renderer::default();
+    let mut created = Vec::new();
+    for event in &lines {
+        reader.render(event).unwrap();
+        for (k, def) in &event.defs {
+            if k.starts_with("span:")
+                && let Definition::Entity(v) = def
+            {
+                created.push(v);
+            }
+        }
+    }
+    assert_eq!(created.len(), 3);
+    assert!(!created[0].contains_key("parent.span_id"));
+    assert!(!created[1].contains_key("tracestate"));
+    assert_eq!(created[1]["parent.span_id"], created[2]["parent.span_id"]);
+    assert_eq!(created[2]["trace.flags"], "81");
+    assert_eq!(created[2]["tracestate"], "vendor=abc,ot=th:0");
+}
+
 /// Scenario: a root is re-entered, a child ends explicitly, and its reference
 /// is logged after both owners have gone. Guarantees: one end per start;
 /// entering, exiting and retaining a reference do not change parentage.

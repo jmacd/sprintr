@@ -174,7 +174,7 @@ impl StreamState {
             let state = &mut self.accepted;
             let first = !state.statements.contains(&statement.id);
             let mut pending = Pending::default();
-            let generated;
+            let mut generated;
             let encoding = match args.kind {
                 EventKind::Encoded(supplied) => Some(supplied),
                 _ if self.otel_encoding => {
@@ -183,6 +183,9 @@ impl StreamState {
                         _ => crate::observation_ids(cx.span().map(crate::SpanRef::trace_id))?,
                     };
                     generated = crate::OtelEncoding::new(ids);
+                    if cx.span().is_some() || matches!(args.kind, EventKind::SpanStart(_)) {
+                        generated.propagation = Some(cx.propagation().clone());
+                    }
                     Some(&generated)
                 }
                 _ => None,

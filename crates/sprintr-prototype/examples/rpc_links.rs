@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 mod projection;
 use sprintr_prototype::{
     Argument, Context, Definition, GlobalEntityRef, GlobalRecordRef, IdentityValue, Instrument,
-    Logger, Message, OtelEncoding, OtelSpanIds, Renderer, STATEMENT, StatementTemplate, attributes,
-    context, entities, observation_ids, span,
+    Logger, Message, OtelEncoding, OtelSpanIds, Renderer, STATEMENT, StatementTemplate,
+    TracePropagation, attributes, context, entities, observation_ids, span,
 };
 use std::{
     fs::File,
@@ -46,7 +46,27 @@ fn invalid(s: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, s.to_string())
 }
 
-fn peer(role: &str, path: &str, run: impl FnOnce(NonZeroU128) -> io::Result<()>) -> io::Result<()> {
+fn usage() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "usage: rpc_links server NEW_LOG [--symbols PACK]... | client NEW_LOG HOST:PORT [--symbols PACK]... | rows LOG | spans LOG...",
+    )
+}
+
+fn peer(
+    role: &str,
+    path: &str,
+    options: &[String],
+    run: impl FnOnce(NonZeroU128) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut packs = Vec::new();
+    let mut options = options.iter();
+    while let Some(flag) = options.next() {
+        if flag != "--symbols" {
+            return Err(usage());
+        }
+        packs.push(options.next().ok_or_else(usage)?);
+    }
     let mut bytes = [0; 16];
     getrandom::fill(&mut bytes).map_err(|e| io::Error::other(e.to_string()))?;
     let guid = NonZeroU128::new(u128::from_be_bytes(bytes))
@@ -56,7 +76,12 @@ fn peer(role: &str, path: &str, run: impl FnOnce(NonZeroU128) -> io::Result<()>)
     logger.enable_otel_encoding();
     origin_process.context(&handle)?.in_scope(|| {
         logger.start()?;
-        logger.with_default(|| run(guid))?;
+        logger.with_default(|| {
+            if !packs.is_empty() {
+                sprintr_prototype::symbols::record_symbols(packs)?;
+            }
+            run(guid)
+        })?;
         logger.flush()
     })
 }
@@ -76,12 +101,14 @@ struct Origin {
 fn capture(
     guid: NonZeroU128,
     context: &GlobalEntityRef,
+    propagation: &TracePropagation,
     remote: Option<&Origin>,
     emit: impl FnOnce(&OtelEncoding) -> Context,
 ) -> io::Result<Origin> {
     let active = OtelSpanIds::from_span(context).map_err(invalid)?;
     let ids = observation_ids(Some(active.trace_id))?;
     let mut encoding = OtelEncoding::new(ids);
+    encoding.propagation = Some(propagation.clone());
     if let Some(remote) = remote {
         encoding.links.insert(remote.address, remote.ids);
     }
@@ -100,6 +127,7 @@ struct Packet {
     origin: String,
     ids: OtelSpanIds,
     context: String,
+    propagation: TracePropagation,
 }
 
 struct Rpc(tokio::io::BufReader<TcpStream>);
@@ -113,18 +141,20 @@ impl Rpc {
         body: &str,
         origin: &Origin,
         context: &GlobalEntityRef,
+        propagation: &TracePropagation,
     ) -> io::Result<()> {
         let mut bytes = serde_json::to_vec(&Packet {
             body: body.into(),
             origin: origin.address.to_string(),
             ids: origin.ids,
             context: context.to_string(),
+            propagation: propagation.clone(),
         })?;
         bytes.push(b'\n');
         timeout(Duration::from_secs(10), self.0.get_mut().write_all(&bytes)).await?
     }
 
-    async fn read(&mut self) -> io::Result<(String, Origin, GlobalEntityRef)> {
+    async fn read(&mut self) -> io::Result<(String, Origin, GlobalEntityRef, TracePropagation)> {
         let mut bytes = Vec::new();
         timeout(
             Duration::from_secs(10),
@@ -148,6 +178,7 @@ impl Rpc {
                 ids: packet.ids,
             },
             context,
+            packet.propagation,
         ))
     }
 }
@@ -158,15 +189,15 @@ async fn server(guid: NonZeroU128) -> io::Result<()> {
     io::stdout().flush()?;
     let mut rpc = Rpc::new(listener.accept().await?.0);
     for _ in 0..2 {
-        let (body, client, context) = rpc.read().await?;
-        let received = capture(guid, &context, Some(&client), |encoding| {
+        let (body, client, context, propagation) = rpc.read().await?;
+        let received = capture(guid, &context, &propagation, Some(&client), |encoding| {
             context!(
                 otel = encoding,
                 "received {body:s} from {}",
                 request_ref = client.address
             )
         })?;
-        rpc.send(&body, &received, &context).await?;
+        rpc.send(&body, &received, &context, &propagation).await?;
     }
     Ok(())
 }
@@ -177,38 +208,43 @@ async fn client(guid: NonZeroU128, addr: &str) -> io::Result<()> {
         return Err(invalid("fixture requires a loopback RPC server"));
     }
     let mut rpc = Rpc::new(timeout(Duration::from_secs(10), TcpStream::connect(addr)).await??);
-    let session = span!("RPC client session");
-    async {
-        for i in 1u32..=2 {
-            let call = span!("echo call {i:x}");
-            let context = call
-                .export(guid)
-                .ok_or_else(|| invalid("call context has no accepted definition"))?;
-            async {
-                let sent = capture(guid, &context, None, |encoding| {
-                    context!(otel = encoding, "sending ping")
-                })?;
-                rpc.send("ping", &sent, &context).await?;
-                let (body, reply, returned) = rpc.read().await?;
-                if body != "ping" || returned != context {
-                    return Err(invalid("unexpected echo response"));
-                }
-                capture(guid, &context, Some(&reply), |encoding| {
-                    context!(
-                        otel = encoding,
-                        "echo {body:s} returned by {}",
-                        response_ref = reply.address
-                    )
-                })?;
-                Ok::<(), io::Error>(())
-            }
-            .instrument(call)
-            .await?;
+    let mut session = span!("RPC client session");
+    for i in 1u32..=2 {
+        if i == 2 {
+            // Propagate an externally supplied sampling threshold, not a local sampler.
+            session.set_propagation(TracePropagation {
+                flags: 1,
+                tracestate: Some("ot=th:0".parse().map_err(invalid)?),
+            });
         }
-        Ok(())
+        let call = session.in_scope(|| span!("echo call {i:x}"));
+        let context = call
+            .export(guid)
+            .ok_or_else(|| invalid("call context has no accepted definition"))?;
+        async {
+            let active = Context::current();
+            let propagation = active.propagation();
+            let sent = capture(guid, &context, propagation, None, |encoding| {
+                context!(otel = encoding, "sending ping")
+            })?;
+            rpc.send("ping", &sent, &context, propagation).await?;
+            let (body, reply, returned, echoed) = rpc.read().await?;
+            if body != "ping" || returned != context || echoed != *propagation {
+                return Err(invalid("unexpected echo response"));
+            }
+            capture(guid, &context, propagation, Some(&reply), |encoding| {
+                context!(
+                    otel = encoding,
+                    "echo {body:s} returned by {}",
+                    response_ref = reply.address
+                )
+            })?;
+            Ok::<(), io::Error>(())
+        }
+        .instrument(call)
+        .await?;
     }
-    .instrument(session)
-    .await
+    Ok(())
 }
 
 /// Project this fixture's typed top-level RPC roles. This is intentionally
@@ -326,17 +362,16 @@ fn main() -> io::Result<()> {
             .build()
     };
     match std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
-        [cmd, log] if cmd == "server" => {
-            peer("server", log, |guid| runtime()?.block_on(server(guid)))
-        }
-        [cmd, log, target] if cmd == "client" => peer("client", log, |guid| {
-            runtime()?.block_on(client(guid, target))
+        [cmd, log, options @ ..] if cmd == "server" => peer("server", log, options, |guid| {
+            runtime()?.block_on(server(guid))
         }),
+        [cmd, log, target, options @ ..] if cmd == "client" => {
+            peer("client", log, options, |guid| {
+                runtime()?.block_on(client(guid, target))
+            })
+        }
         [cmd, log] if cmd == "rows" => rows(log),
         [cmd, logs @ ..] if cmd == "spans" && !logs.is_empty() => projection::export(logs),
-        _ => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "usage: rpc_links server NEW_LOG | client NEW_LOG HOST:PORT | rows LOG | spans LOG...",
-        )),
+        _ => Err(usage()),
     }
 }

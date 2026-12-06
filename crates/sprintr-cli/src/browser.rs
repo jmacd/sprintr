@@ -185,13 +185,15 @@ fn rows(path: &Path, execution: Option<NonZeroU128>, out: &mut impl Write) -> io
     Ok(())
 }
 
+type Property = (String, String, String, bool); // entity, name, value, immutable definition field
+
 /// Facts are attached to the record that supplies them. A mention never
 /// overwrites a property and a missing end never implies that work ended.
 fn recorded_properties(
     event: &Message,
     reader: &Renderer,
     body: &str,
-) -> io::Result<Vec<(String, String, String)>> {
+) -> io::Result<Vec<Property>> {
     let mut facts = Vec::new();
     for (key, def) in &event.defs {
         let Definition::Entity(object) = def else {
@@ -206,7 +208,7 @@ fn recorded_properties(
                     IdentityValue::String(s) => s,
                     IdentityValue::Unsigned(n) => n.to_string(),
                 };
-                facts.push((key.clone(), name.clone(), value));
+                facts.push((key.clone(), name.clone(), value, false));
             }
         }
         // Symbol packs are bulk binary artifacts, not inspector text.
@@ -217,7 +219,7 @@ fn recorded_properties(
             let value = value
                 .as_str()
                 .map_or_else(|| value.to_string(), str::to_owned);
-            facts.push((key.clone(), name.clone(), value));
+            facts.push((key.clone(), name.clone(), value, true));
         }
     }
     let stmt = reader
@@ -229,24 +231,38 @@ fn recorded_properties(
             span_id: links.current.id,
         }
         .span_key();
-        match stmt.attrs.get("log.kind").map(String::as_str) {
-            Some("SPAN_START") => {
-                facts.push((key.clone(), "name".into(), body.into()));
+        let kind = stmt.attrs.get("log.kind").map(String::as_str);
+        if kind == Some("SPAN_START") {
+            facts.push((key.clone(), "name".into(), body.into(), false));
+            facts.push((
+                key.clone(),
+                "start.time_unix_nano".into(),
+                event.timestamp.to_string(),
+                false,
+            ));
+            if let Some(parent) = links.parent
+                && !facts
+                    .iter()
+                    .any(|(k, name, _, _)| k == &key && name == "parent.span_id")
+            {
                 facts.push((
                     key.clone(),
-                    "start.time_unix_nano".into(),
-                    event.timestamp.to_string(),
+                    "parent.span_id".into(),
+                    format!("{:016x}", parent.id),
+                    true,
                 ));
-                if let Some(parent) = links.parent {
-                    facts.push((
-                        key.clone(),
-                        "parent.span_id".into(),
-                        format!("{:016x}", parent.id),
-                    ));
-                }
-                for (role, bound) in &event.context {
-                    facts.push((key.clone(), format!("context.{role}"), bound.entity.clone()));
-                }
+            }
+            for (role, bound) in &event.context {
+                facts.push((
+                    key.clone(),
+                    format!("context.{role}"),
+                    bound.entity.clone(),
+                    false,
+                ));
+            }
+        }
+        match kind {
+            Some("SPAN_START" | "SPAN_AMEND") => {
                 for (role, binding) in stmt.refs.iter().flatten() {
                     let value = serde_json::to_value(&event.args[binding.argument])?;
                     facts.push((
@@ -255,6 +271,7 @@ fn recorded_properties(
                         value
                             .as_str()
                             .map_or_else(|| value.to_string(), str::to_owned),
+                        false,
                     ));
                 }
             }
@@ -262,6 +279,7 @@ fn recorded_properties(
                 key,
                 "end.time_unix_nano".into(),
                 event.timestamp.to_string(),
+                false,
             )),
             _ => (),
         }
@@ -405,7 +423,7 @@ mod tests {
             let facts = recorded_properties(&event, &reader, &body).unwrap();
             if body == "child" {
                 let expected = &event.context["build.current_input"].entity;
-                let (key, _, value) = facts
+                let (key, _, value, _) = facts
                     .iter()
                     .find(|f| f.1 == "context.build.current_input")
                     .unwrap();

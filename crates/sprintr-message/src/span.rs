@@ -214,9 +214,9 @@ impl SpanEvent {
     ) -> Result<Self, FormatError> {
         let Some(links) = links else {
             return match kind {
-                Some(marker @ ("SPAN_START" | "SPAN_END")) => Err(FormatError(format!(
-                    "{marker} requires span and trace links"
-                ))),
+                Some(marker @ ("SPAN_START" | "SPAN_END" | "SPAN_AMEND")) => Err(FormatError(
+                    format!("{marker} requires span and trace links"),
+                )),
                 _ => Ok(Self::Unlinked),
             };
         };

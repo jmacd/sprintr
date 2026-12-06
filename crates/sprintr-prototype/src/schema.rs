@@ -76,6 +76,8 @@ crate::entities! {
         SPAN_START,
         /// End of a span
         SPAN_END,
+        /// Replaced the owning span's effective propagation settings
+        SPAN_AMEND,
         /// Capture of a structured exception occurrence
         EXCEPTION,
     }
@@ -101,6 +103,10 @@ crate::attributes! {
     pub trace_id: str = "trace.id";
     /// OTel span ID in canonical lowercase hexadecimal, local to its trace
     pub span_id: str = "span.id";
+    /// Effective W3C trace flags in two lowercase hexadecimal digits
+    pub trace_flags: str = "trace.flags";
+    /// Ordered W3C tracestate header; an empty amendment clears it
+    pub trace_state: str = "tracestate";
     /// Caller PCs after the statement's static frame zero, innermost first; each u64 identifies a log.source
     pub log_stack: [u64] = "log.stack";
     /// Process identifier (PID)
@@ -112,7 +118,7 @@ crate::attributes! {
 }
 
 /// Resolution order for sprintr's own declarations; not a reservation.
-pub(crate) static DECLARATIONS: [Declaration; 31] = [
+pub(crate) static DECLARATIONS: [Declaration; 34] = [
     Declaration::Relation(trace.__meta()),
     Declaration::Relation(span.__meta()),
     Declaration::Relation(symbol_bundle.__meta()),
@@ -123,11 +129,14 @@ pub(crate) static DECLARATIONS: [Declaration; 31] = [
     Declaration::Named(&log_kind::EXCEPTION),
     Declaration::Relation(trace_id.__meta()),
     Declaration::Relation(span_id.__meta()),
+    Declaration::Relation(trace_flags.__meta()),
+    Declaration::Relation(trace_state.__meta()),
     Declaration::Relation(span_start.__meta()),
     Declaration::Relation(trace_start.__meta()),
     Declaration::Relation(span_parent.__meta()),
     Declaration::Named(&log_kind::SPAN_START),
     Declaration::Named(&log_kind::SPAN_END),
+    Declaration::Named(&log_kind::SPAN_AMEND),
     Declaration::Relation(log_kind.__meta()),
     Declaration::Named(&log_kind::CONTEXT_START),
     Declaration::Relation(struct_name.__meta()),

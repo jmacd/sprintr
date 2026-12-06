@@ -179,6 +179,12 @@ fn project(address: GlobalRecordRef, event: &Message, reader: &Renderer) -> io::
         ],
         ..Default::default()
     };
+    if let Some(state) = &encoding.propagation {
+        span.flags = u32::from(state.flags);
+        if let Some(header) = &state.tracestate {
+            span.trace_state = header.as_str().to_owned();
+        }
+    }
     if let Some(links) = active {
         if ids.trace_id != links.root.id
             || (phase == Some("SPAN_START") && ids.span_id != links.current.id)
