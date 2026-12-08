@@ -1,0 +1,427 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use datafusion::{
+    arrow::{
+        array::{Array, BinaryArray, StringBuilder},
+        datatypes::DataType,
+    },
+    common::{DataFusionError, ScalarValue},
+    execution::{memory_pool::FairSpillPool, runtime_env::RuntimeEnvBuilder},
+    logical_expr::{ColumnarValue, Volatility, create_udf},
+    prelude::{ParquetReadOptions, SessionConfig, SessionContext},
+};
+use otel_arrow_dfe_pdata::otlp::attributes::cbor::{
+    SerializedAttributeScalarValue, SerializedValuePathElement, read_cbor_scalar,
+};
+use serde_json::Value;
+use std::{io, path::Path, sync::Arc};
+
+pub struct Recording {
+    ctx: SessionContext,
+    _scratch: tempfile::TempDir,
+    pub total: i64,
+}
+
+fn err(e: impl std::fmt::Display) -> io::Error {
+    io::Error::other(e.to_string())
+}
+
+impl Recording {
+    pub async fn open(root: &Path, scratch: Option<&Path>, budget: usize) -> io::Result<Self> {
+        let tmp = match scratch {
+            Some(path) => tempfile::tempdir_in(path)?,
+            None => tempfile::tempdir()?,
+        };
+        let env = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::new(FairSpillPool::new(budget)))
+            .with_temp_file_path(tmp.path())
+            .build_arc()
+            .map_err(err)?;
+        let mut config = SessionConfig::new()
+            .with_target_partitions(if budget <= 32 << 20 { 1 } else { 2 })
+            .with_batch_size(1024);
+        // The default 10 MiB reservation *per sorter* crowds out the input
+        // buffers of a small query pool before the first run can spill.
+        config.options_mut().execution.sort_spill_reservation_bytes =
+            (budget / 32).clamp(128 << 10, 8 << 20);
+        config.options_mut().execution.parquet.max_row_group_size = 8192;
+        config
+            .options_mut()
+            .execution
+            .parquet
+            .allow_single_file_parallelism = false;
+        let ctx = SessionContext::new_with_config_rt(config, env);
+        super::span_query::register(&ctx);
+        super::pivots::register(&ctx);
+        for (name, fields) in [
+            ("sprintr_ref", &["$ref"][..]),
+            ("sprintr_format", &["msg"]),
+            ("sprintr_kind", &["attrs", "log.kind"]),
+            ("sprintr_parent", &["parent.span_id"]),
+            ("sprintr_tracestate", &["tracestate"]),
+        ] {
+            let path: Vec<_> = fields
+                .iter()
+                .map(|&field| SerializedValuePathElement::Key(field.into()))
+                .collect();
+            ctx.register_udf(create_udf(
+                name,
+                vec![DataType::Binary],
+                DataType::Utf8,
+                Volatility::Immutable,
+                Arc::new(move |args| {
+                    let arrays = ColumnarValue::values_to_arrays(args)?;
+                    let input = arrays[0]
+                        .as_any()
+                        .downcast_ref::<BinaryArray>()
+                        .ok_or_else(|| DataFusionError::Execution("expected binary CBOR".into()))?;
+                    let mut out = StringBuilder::with_capacity(input.len(), 0);
+                    for bytes in input {
+                        match bytes
+                            .map(|b| read_cbor_scalar(b, &path))
+                            .transpose()
+                            .map_err(|e| DataFusionError::Execution(e.to_string()))?
+                            .flatten()
+                        {
+                            Some(SerializedAttributeScalarValue::Text(s)) => out.append_value(s),
+                            None => out.append_null(),
+                            _ => {
+                                return Err(DataFusionError::Execution(
+                                    "expected text in sprintr CBOR field".into(),
+                                ));
+                            }
+                        }
+                    }
+                    Ok(ColumnarValue::Array(Arc::new(out.finish())))
+                }),
+            ));
+        }
+        ctx.register_udf(create_udf(
+            "sprintr_json",
+            vec![DataType::Binary],
+            DataType::Utf8,
+            Volatility::Immutable,
+            Arc::new(|args| {
+                let arrays = ColumnarValue::values_to_arrays(args)?;
+                let input = arrays[0]
+                    .as_any()
+                    .downcast_ref::<BinaryArray>()
+                    .ok_or_else(|| DataFusionError::Execution("expected binary CBOR".into()))?;
+                let mut out = StringBuilder::with_capacity(input.len(), 0);
+                for bytes in input {
+                    if let Some(bytes) = bytes {
+                        if bytes.len() > 65536 {
+                            out.append_value(format!(
+                                "[{} CBOR bytes; preview omitted]",
+                                bytes.len()
+                            ));
+                        } else {
+                            let v: Value = serde_cbor::from_slice(bytes)
+                                .map_err(|e| DataFusionError::Execution(e.to_string()))?;
+                            out.append_value(v.to_string());
+                        }
+                    } else {
+                        out.append_null();
+                    }
+                }
+                Ok(ColumnarValue::Array(Arc::new(out.finish())))
+            }),
+        ));
+        let root = root.canonicalize()?;
+        for table in ["logs", "log_attrs", "resource_attrs", "scope_attrs"] {
+            let path = root.join(table);
+            let opts = ParquetReadOptions::default()
+                .table_partition_cols(vec![("_part_id".into(), DataType::Utf8)]);
+            ctx.register_parquet(
+                table,
+                path.to_str()
+                    .ok_or_else(|| err("non-UTF8 recording path"))?,
+                opts,
+            )
+            .await
+            .map_err(|e| err(format!("{}: {e}", path.display())))?;
+        }
+        let mut db = Self {
+            ctx,
+            _scratch: tmp,
+            total: 0,
+        };
+        db.index().await?;
+        db.total = db
+            .rows("SELECT count(*) AS n FROM records", vec![])
+            .await?
+            .first()
+            .and_then(|r| r["n"].as_i64())
+            .ok_or_else(|| err("missing recording count"))?;
+        Ok(db)
+    }
+
+    async fn ddl(&self, sql: &str) -> io::Result<()> {
+        self.ctx
+            .sql(sql)
+            .await
+            .map_err(err)?
+            .collect()
+            .await
+            .map_err(err)?;
+        Ok(())
+    }
+
+    async fn materialize(&self, name: &str, select: &str) -> io::Result<()> {
+        let path = self._scratch.path().join(format!("{name}.parquet"));
+        let path = path.to_str().ok_or_else(|| err("non-UTF8 scratch path"))?;
+        self.ddl(&format!(
+            "COPY ({select}) TO '{}' STORED AS PARQUET",
+            path.replace('\'', "''")
+        ))
+        .await
+        .map_err(|e| err(format!("indexing {name}: {e}")))?;
+        self.ctx
+            .register_parquet(name, path, ParquetReadOptions::default())
+            .await
+            .map_err(err)
+    }
+
+    async fn index(&self) -> io::Result<()> {
+        // The exporter identifies physical records by (_part_id,id). Record,
+        // resource and scope IDs inhabit different spaces; none is a graph address.
+        let attrs = self.ctx.table("log_attrs").await.map_err(err)?;
+        let optional = |name, ty| {
+            if attrs.schema().has_column_with_unqualified_name(name) {
+                format!("arrow_cast(\"{name}\",'{ty}')")
+            } else {
+                format!("arrow_cast(NULL,'{ty}')")
+            }
+        };
+        self.ddl(&format!(
+            "CREATE VIEW attrs AS SELECT _part_id AS part, cast(parent_id AS BIGINT) AS rid,
+            cast(key AS VARCHAR) AS key, type, {} AS textval, {} AS intval, {} AS raw
+            FROM log_attrs",
+            optional("str", "Utf8"),
+            optional("int", "Int64"),
+            optional("ser", "Binary")
+        ))
+        .await?;
+        for (table, key, dim) in [
+            ("resource_attrs", "log.guid", "resource"),
+            ("scope_attrs", "log.thread", "scope"),
+        ] {
+            let bad = self
+                .rows(
+                    &format!(
+                        "SELECT _part_id FROM (
+                SELECT _part_id, parent_id AS id FROM {table} WHERE key='{key}'
+                EXCEPT SELECT _part_id, get_field({dim},'id') AS id FROM logs) orphan LIMIT 1"
+                    ),
+                    vec![],
+                )
+                .await?;
+            if !bad.is_empty() {
+                return Err(err(format!(
+                    "unreferenced {key} in partition {}; cannot trust {dim} attribution (check DFE nested ID remapping)",
+                    bad[0]["_part_id"]
+                )));
+            }
+        }
+        // DFE writes a stable Parquet schema. Plain Arrow recordings may omit
+        // all-null correlation columns.
+        let logs = self.ctx.table("logs").await.map_err(err)?;
+        let correlation = |field| {
+            if logs.schema().has_column_with_unqualified_name(field) {
+                format!("encode(arrow_cast(l.{field},'Binary'),'hex')")
+            } else {
+                "cast(NULL AS VARCHAR)".into()
+            }
+        };
+        let flags = if logs.schema().has_column_with_unqualified_name("flags") {
+            "cast(l.flags AS BIGINT)"
+        } else {
+            "cast(NULL AS BIGINT)"
+        };
+        self.materialize("records", &format!("WITH meta AS (
+              SELECT part,rid,MAX(CASE WHEN key='log.record' THEN intval END) AS seq,
+                MAX(CASE WHEN key='log.statement' THEN intval END) AS stmt,count(*) AS n
+              FROM attrs WHERE key IN ('log.record','log.statement') GROUP BY part,rid
+            ), joined AS (
+              SELECT l._part_id AS part,cast(l.id AS BIGINT) AS rid, cast(l.time_unix_nano AS BIGINT) AS ts,
+                cast(r.str AS VARCHAR) AS guid,cast(t.\"int\" AS BIGINT) AS tid,
+                cast(get_field(l.scope,'name') AS VARCHAR) AS logger,a.seq,a.stmt,a.n,
+                {} AS trace_id, {} AS span_id, {flags} AS flags
+              FROM logs l LEFT JOIN meta a ON (l._part_id,l.id)=(a.part,a.rid)
+              LEFT JOIN resource_attrs r ON r._part_id=l._part_id AND r.parent_id=get_field(l.resource,'id') AND r.key='log.guid'
+              LEFT JOIN scope_attrs t ON t._part_id=l._part_id AND t.parent_id=get_field(l.scope,'id') AND t.key='log.thread')
+            SELECT *,concat('#/log.guid/',guid,'/log.thread/',cast(tid AS VARCHAR),'/log.record/',cast(seq AS VARCHAR)) AS address FROM joined ORDER BY ts,address",correlation("trace_id"),correlation("span_id"))).await?;
+        if !self.rows("SELECT part,rid FROM records WHERE part IS NULL OR rid IS NULL OR ts IS NULL OR guid IS NULL
+            OR length(guid)<>32 OR translate(guid,'0123456789abcdef','')<>'' OR guid='00000000000000000000000000000000'
+            OR ts<0 OR tid IS NULL OR tid<=0 OR seq IS NULL OR seq<0 OR stmt IS NULL OR stmt<=0 OR n<>2 LIMIT 1",vec![]).await?.is_empty() {
+            return Err(err("incomplete or ambiguous sprintr record metadata in Parquet"));
+        }
+        if !self
+            .rows(
+                "SELECT address FROM records GROUP BY address HAVING count(*)>1 LIMIT 1",
+                vec![],
+            )
+            .await?
+            .is_empty()
+        {
+            return Err(err(
+                "duplicate logical record address in Parquet; refusing ambiguous links",
+            ));
+        }
+        self.materialize("definitions", "SELECT r.guid,a.key AS field,r.address AS origin,
+            CASE WHEN starts_with(a.key,'defs.log.statement:') THEN sprintr_format(a.raw) END AS template,
+            CASE WHEN starts_with(a.key,'defs.log.statement:') THEN sprintr_kind(a.raw) END AS kind
+            FROM attrs a JOIN records r ON a.part=r.part AND a.rid=r.rid WHERE starts_with(a.key,'defs.')").await?;
+        self.materialize("statements", "SELECT guid,field,min(origin) AS origin,min(template) AS template,min(kind) AS kind
+            FROM definitions WHERE starts_with(field,'defs.log.statement:') GROUP BY guid,field ORDER BY guid,field").await?;
+        if !self.rows("SELECT guid,field FROM definitions WHERE starts_with(field,'defs.log.statement:') GROUP BY guid,field
+            HAVING count(template)<>count(*) OR min(template)<>max(template) OR count(DISTINCT coalesce(kind,''))>1 LIMIT 1",vec![]).await?.is_empty() {
+            return Err(err("invalid or conflicting format for a statement definition"));
+        }
+        self.materialize(
+            "refs",
+            "SELECT * FROM (
+              SELECT r.address AS source,a.key AS field,sprintr_ref(a.raw) AS target
+              FROM attrs a JOIN records r ON a.part=r.part AND a.rid=r.rid
+              WHERE starts_with(a.key,'args.') AND a.type=5
+            ) links WHERE target IS NOT NULL ORDER BY target,source",
+        )
+        .await?;
+        self.materialize("span_events", "SELECT r.part,r.rid,r.ts,r.address,r.trace_id,r.span_id,r.flags,s.kind,s.template FROM records r JOIN statements s
+            ON r.guid=s.guid AND s.field=concat('defs.log.statement:',cast(r.stmt AS VARCHAR))
+            WHERE s.kind IN ('SPAN_START','SPAN_END')").await?;
+        if !self.rows("SELECT address FROM span_events WHERE trace_id IS NULL OR length(trace_id)<>32 OR trace_id=repeat('0',32)
+               OR span_id IS NULL OR length(span_id)<>16 OR span_id=repeat('0',16) LIMIT 1", vec![]).await?.is_empty() {
+            return Err(err("span lifecycle record has missing or invalid native IDs"));
+        }
+        if !self.rows(r#"SELECT s.address FROM span_events s LEFT JOIN definitions d
+              ON d.origin=s.address AND d.field=concat('defs.span:[["',s.trace_id,'"],["',s.span_id,'"]]')
+              WHERE s.kind='SPAN_START' AND d.origin IS NULL LIMIT 1"#,vec![]).await?.is_empty() {
+            return Err(err("native span start IDs do not match its recorded entity definition"));
+        }
+        self.materialize("span_intervals", include_str!("span_intervals.sql"))
+            .await?;
+        self.ddl(include_str!("otel_spans.sql")).await?;
+        self.materialize(
+            "bindings",
+            r#"SELECT DISTINCT guid,field,get_field(b,'name') AS name,
+            get_field(b,'slot') AS slot,get_field(b,'literal') AS literal,get_field(b,'arg_label') AS arg_label FROM (
+                SELECT r.guid,a.key AS field,unnest(sprintr_bindings(a.raw)) AS b
+                FROM attrs a JOIN records r ON a.part=r.part AND a.rid=r.rid
+                WHERE starts_with(a.key,'defs.log.statement:')) t"#,
+        )
+        .await?;
+        self.materialize("attr_occurrences", include_str!("attribute_values.sql"))
+            .await?;
+        // Assign equal long values a single exact token in a spillable sort.
+        // Interactive aggregates need only the short token, never the bulk text.
+        self.materialize("attribute_values", "SELECT address,name,slot_owner,arg_label,ty,
+            concat(CASE ty WHEN 1 THEN 's:' WHEN 2 THEN 'i:' ELSE 'r:' END,val) AS value,
+            substr(val,1,128) AS label,length(val)>128 AS shortened
+            FROM attr_occurrences WHERE length(val)<=256
+            UNION ALL
+            SELECT address,name,slot_owner,arg_label,ty,concat('at:',min(occurrence) OVER (PARTITION BY slot_owner,name,ty,val)) AS value,
+            substr(val,1,128) AS label,true AS shortened FROM attr_occurrences WHERE length(val)>256").await?;
+        self.ctx.deregister_table("attr_occurrences").map_err(err)?;
+        std::fs::remove_file(self._scratch.path().join("attr_occurrences.parquet"))?;
+        // Keep only small display columns. Field values and CBOR payloads stay
+        // in the source files; waterfall queries never transfer a whole recording.
+        self.materialize("chart_endpoints", "SELECT encode(arrow_cast(s.trace_id,'Binary'),'hex') AS trace_id,
+                encode(arrow_cast(s.span_id,'Binary'),'hex') AS span_id,
+                encode(arrow_cast(s.parent_span_id,'Binary'),'hex') AS parent,
+                substr(s.name,1,512) AS name,s.start_time_unix_nano AS t0,s.end_time_unix_nano AS t1,
+                s.duration_ns,s.start_record,s.end_record,s.starts,s.ends FROM otel_spans s").await?;
+        self.ddl("CREATE VIEW chart_spans AS SELECT * FROM chart_endpoints UNION ALL
+            SELECT DISTINCT r.trace_id,r.span_id,NULL,NULL,NULL,NULL,NULL,NULL,NULL,0 AS starts,0 AS ends
+            FROM records r LEFT ANTI JOIN span_intervals i ON i.trace_id=r.trace_id AND i.span_id=r.span_id
+            WHERE r.trace_id IS NOT NULL AND r.span_id IS NOT NULL").await?;
+        Ok(())
+    }
+
+    pub async fn export_spans(&self, out: &Path) -> io::Result<()> {
+        if out.try_exists()? {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                out.display().to_string(),
+            ));
+        }
+        let parent = out
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let stage = tempfile::tempdir_in(parent)?;
+        let path = stage.path().join("spans.parquet");
+        let dest = path
+            .to_str()
+            .ok_or_else(|| err("non-UTF8 output path"))?
+            .replace('\'', "''");
+        self.ddl(&format!(
+            "COPY (SELECT * FROM otel_spans) TO '{dest}' STORED AS PARQUET"
+        ))
+        .await
+        .map_err(|e| err(format!("exporting derived spans: {e}")))?;
+        // Publish the closed file without clobbering a concurrent export.
+        std::fs::hard_link(path, out)
+    }
+
+    /// Callers supply fixed SQL with bound values and an explicit page limit.
+    pub async fn rows(&self, sql: &str, params: Vec<ScalarValue>) -> io::Result<Vec<Value>> {
+        let df = self
+            .ctx
+            .sql(sql)
+            .await
+            .map_err(err)?
+            .with_param_values(params)
+            .map_err(err)?;
+        let batches = df.collect().await.map_err(err)?;
+        let mut writer = arrow_json::ArrayWriter::new(Vec::new());
+        for b in &batches {
+            writer.write(b).map_err(err)?;
+        }
+        writer.finish().map_err(err)?;
+        serde_json::from_slice(&writer.into_inner()).map_err(err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn positional_frequency_requires_the_owning_statement() {
+        let db = Recording {
+            ctx: SessionContext::new(),
+            _scratch: tempfile::tempdir().unwrap(),
+            total: 3,
+        };
+        db.ddl(
+            "CREATE VIEW records AS SELECT * FROM (VALUES
+            ('a','exec1',1),('b','exec1',2),('c','exec2',1)) t(address,guid,stmt)",
+        )
+        .await
+        .unwrap();
+        db.ddl(
+            "CREATE VIEW attribute_values AS SELECT * FROM (VALUES
+            ('a','args.0','exec1:1','shard',2,'i:7','7',false),
+            ('b','args.0','exec1:2','attempt',2,'i:7','7',false),
+            ('c','args.0','exec2:1','count',2,'i:7','7',false),
+            ('a','peer.name',NULL,NULL,1,'s:srv','srv',false),
+            ('b','peer.name',NULL,NULL,1,'s:srv','srv',false)
+            ) t(address,name,slot_owner,arg_label,ty,value,label,shortened)",
+        )
+        .await
+        .unwrap();
+        let freq = |q| db.frequency(serde_json::from_value(q).unwrap());
+        let global = freq(json!({"facet":"attribute"})).await.unwrap();
+        assert_eq!(global["rows"].as_array().unwrap().len(), 1);
+        assert_eq!(global["rows"][0]["value"], "peer.name");
+        assert_eq!(global["rows"][0]["records"], "2");
+        assert!(freq(json!({"facet":"value","slot":0})).await.is_err());
+        let scoped = freq(json!({"facet":"value","statement":"exec1:1","slot":0}))
+            .await
+            .unwrap();
+        assert_eq!(scoped["rows"][0]["records"], "1");
+        assert_eq!(scoped["rows"][0]["arg_label"], "shard");
+    }
+}

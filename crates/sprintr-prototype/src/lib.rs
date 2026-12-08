@@ -15,6 +15,8 @@ mod declare;
 mod entity;
 mod exception;
 mod instrument;
+#[cfg(feature = "otap")]
+pub mod otap;
 mod replay;
 mod runtime;
 pub mod schema;

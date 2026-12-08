@@ -1,0 +1,57 @@
+[package]
+name = "sprintr-otap"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96.1"
+license = "Apache-2.0"
+publish = false
+
+# The JSON SDK and CLI can be built without checking out the DFE submodule.
+[workspace]
+
+[features]
+browser = ["dep:axum", "dep:datafusion", "dep:tokio", "dep:serde", "dep:serde_json", "dep:serde_cbor", "dep:tempfile", "dep:clap", "dep:arrow-json"]
+recording = ["dep:otel-arrow-dfe-core-nodes", "dep:parquet"]
+send = ["dep:tokio", "dep:tokio-stream"]
+
+[[example]]
+name = "recording"
+required-features = ["recording"]
+
+[[example]]
+name = "send"
+required-features = ["send"]
+
+[[bin]]
+name = "sprintr-serve"
+path = "src/browser/main.rs"
+required-features = ["browser"]
+
+[dependencies]
+otel-arrow-dfe-pdata = { path = "../../tools/otel-arrow/rust/otap-dataflow/crates/pdata" }
+sprintr-prototype = { path = "../sprintr-prototype", features = ["otap"] }
+otel-arrow-dfe-core-nodes = { path = "../../tools/otel-arrow/rust/otap-dataflow/crates/core-nodes", default-features = false, features = ["parquet"], optional = true }
+parquet = { version = "59.3", default-features = false, features = ["arrow"], optional = true }
+datafusion = { version = "55.1", default-features = false, features = ["parquet", "sql", "string_expressions", "nested_expressions", "unicode_expressions", "encoding_expressions"], optional = true }
+arrow-json = { version = "59.3", optional = true }
+axum = { version = "0.8", optional = true }
+clap = { version = "4.5", features = ["derive"], optional = true }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync"], optional = true }
+tokio-stream = { version = "0.1", optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
+serde_cbor = { version = "0.11", optional = true }
+tempfile = { version = "3", optional = true }
+
+[patch.crates-io]
+otel-arrow-dfe-pdata-views = { path = "../../tools/otel-arrow/rust/otap-dataflow/crates/pdata-views" }
+
+[dev-dependencies]
+arrow = "59.3"
+arrow-ipc = "59.3"
+getrandom = "0.3"
+prost = "0.14"
+serde_json = "1"
+
+[lints.rust]
+unsafe_code = "forbid"

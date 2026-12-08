@@ -102,6 +102,8 @@ pub(crate) struct Start {
     trace: NonZeroU128,
     parent: Option<Anchors>,
     propagation: TracePropagation,
+    #[cfg(feature = "otap")]
+    pub(crate) creation_fields: serde_json::Value,
     pub(crate) entities: LocalEntities,
 }
 
@@ -145,6 +147,11 @@ impl Start {
         }
     }
 
+    #[cfg(feature = "otap")]
+    pub(crate) fn flags(&self) -> u8 {
+        self.propagation.flags
+    }
+
     pub(crate) fn new(base: &Context) -> io::Result<Self> {
         let parent = base.span();
         let (trace, span) = loop {
@@ -170,12 +177,14 @@ impl Start {
         }
         let span_entity = schema::span
             .within(trace_entity.entity())
-            .named(format!("{span:016x}"), fields)?;
+            .named(format!("{span:016x}"), &fields)?;
         Ok(Self {
             span,
             trace,
             parent: parent.map(|p| p.0.anchors),
             propagation,
+            #[cfg(feature = "otap")]
+            creation_fields: fields,
             entities: LocalEntities {
                 trace: trace_entity,
                 span: span_entity,

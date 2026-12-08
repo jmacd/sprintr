@@ -16,6 +16,8 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 #[doc(hidden)]
 pub struct Statement {
     encoded: &'static [u8],
+    #[cfg(feature = "otap")]
+    pub(crate) arg_keys: &'static [&'static str],
     attributes: &'static [&'static RelationMeta],
     values: &'static [&'static Named],
     resolved: OnceLock<Result<Resolved, String>>,
@@ -160,6 +162,8 @@ fn intern_encoder(
 /// A statement's identity, its template under recorded names, and the
 /// definitions a stream needs before the template.
 pub(crate) struct Resolved {
+    #[cfg(feature = "otap")]
+    pub(crate) otap: OnceLock<Result<crate::otap::Layout, String>>,
     pub(crate) id: u64,
     pub(crate) template: Cow<'static, [u8]>,
     pub(crate) definitions: Box<[usize]>,
@@ -175,9 +179,12 @@ impl Statement {
         encoded: &'static [u8],
         attributes: &'static [&'static RelationMeta],
         values: &'static [&'static Named],
+        _arg_keys: &'static [&'static str],
     ) -> Self {
         Self {
             encoded,
+            #[cfg(feature = "otap")]
+            arg_keys: _arg_keys,
             attributes,
             values,
             resolved: OnceLock::new(),
@@ -200,6 +207,8 @@ impl Statement {
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .map_err(|_| "statement identity space exhausted".to_string())?;
         Ok(Resolved {
+            #[cfg(feature = "otap")]
+            otap: OnceLock::new(),
             id,
             template,
             definitions,

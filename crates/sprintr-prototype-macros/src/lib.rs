@@ -643,6 +643,7 @@ fn compile(input: &Input, capture: Capture) -> syn::Result<Compiled> {
             );
         }
     } else {
+        let arg_keys = (0..arguments.len()).map(sprintr_message::otap_arg_key);
         quote! {
             const __MODULE: &str = ::core::module_path!();
             const __FILE: &str = ::core::file!();
@@ -660,6 +661,7 @@ fn compile(input: &Input, capture: Capture) -> syn::Result<Compiled> {
                 &__ENCODED,
                 &[#(#attributes),*],
                 &[#(&#values),*],
+                &[#(#arg_keys),*],
             );
         }
     };

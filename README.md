@@ -151,7 +151,158 @@ shows two batches traced through an engine, group, pipeline, and node.
 enum wrapping a structured cause, a warning that refers to it, and
 `Caused by:` playback in a separate process.
 
+## Direct OTAP logs (scalar prototype)
+
+The existing logging macros can write directly into the four OTAP **logs**
+tables. The first implementation accepts unscoped strings, unsigned
+integers (through `i64::MAX`), and qualified references to accepted records.
+It captures the native call stack and publishes statement and schema
+definitions on first accepted use. `span!` starts and ends are log records;
+ordinary records inside a span carry its native trace/span IDs and flags.
+General structured arguments, additional entity context bindings and exceptions are not yet
+supported on this output; they report errors rather than emitting partial
+records. The JSON Lines output is unchanged.
+
+```sh
+git submodule update --init -- tools/otel-arrow
+work=target/otap-scalar-demo-0001   # must be new
+cargo run --locked --manifest-path crates/sprintr-otap/Cargo.toml --example scalar -- "$work"
+weaver registry live-check --v2 -r "$work/registry" --project-config "$work/matchers.toml" \
+    --input-source "$work/samples.json" --input-format json --format json -o "$work/report"
+```
+
+The example writes a length-delimited OTAP `BatchArrowRecords` stream and
+decodes the two batches back to OTLP and sprintr messages. Each scalar
+argument is a separate `LOG_ATTRS` row: the macro supplies `args.0`, `args.1`,
+etc., and the value goes directly into `str` or `int`. For example, in DataFusion:
+
+```sql
+CREATE EXTERNAL TABLE log_attrs STORED AS ARROW
+LOCATION 'target/otap-scalar-demo-0001/log_attrs-0000.arrow';
+SELECT key, "str", "int" FROM log_attrs
+WHERE parent_id = 1 AND key IN ('args.0', 'args.1') ORDER BY key;
+```
+
+For the first application record this returns `checkout` and `1`; `parent_id`
+is local to that batch. The second occurrence reuses the same statement in
+the next batch. Weaver samples come from decoded data; the linked catalog
+supplies the slot keys for the registry. Each
+`defs.<definition-key>` attribute holds just that definition's object. A
+reader can select `defs.log.statement:2` before decoding its CBOR value.
+
+`sprintr-otap` is a separate Cargo workspace so the default SDK build does not
+need Arrow, DataFusion or a submodule checkout. `BatchSink` takes an execution
+GUID, scope name, record-count and payload-byte budgets, and a callback that
+accepts or rejects a sealed batch as a unit. Call `flush()` to observe delivery
+errors; after a callback rejection the same batch is available for retry.
+
+### Browse a recording larger than the query memory budget
+
+`sprintr-serve` opens **closed, partitioned Parquet** on the local machine.
+It builds temporary on-disk indexes for records, definitions, statements
+and incoming references once on open. The browser requests pages; it never
+downloads Parquet or needs DFE to stay running. The original static
+JSON Lines browser remains available.
+
+```sh
+manifest=crates/sprintr-otap/Cargo.toml
+cargo build --locked --manifest-path "$manifest" --features browser,recording,send \
+    --bin sprintr-serve --example recording --example send
+bin=crates/sprintr-otap/target/debug   # or $CARGO_TARGET_DIR/debug
+"$bin/examples/recording" target/large-logs-0001 9000 6144 512
+"$bin/sprintr-serve" target/large-logs-0001 --memory-mib 32
+```
+
+Open the printed loopback URL. Select a sample and follow the
+`args.1 · recording.requested_by` link to the original request, then
+**Referenced by** back to a sample. **Statement definition** opens the
+record that supplied the format, even when it is on another page or in
+another partition. **Frequency** groups by process, thread, statement,
+definition or referenced record; selecting a value opens its timeline.
+Counts are distinct matching records. URLs and Back preserve the selection.
+
+The generator takes a **new directory**, sample count, payload bytes per
+sample and maximum rows per batch. Each sample's `text` argument contains
+varying printable filler so repeated values don't compress the demo down to
+a few KiB. Long strings show a character count in the timeline; use **Show
+text** in record details to inspect the value (a preview for very large fields).
+The generator writes and releases each sealed batch.
+`--target '#/log.guid/…/log.thread/…/log.record/…'` makes the samples
+refer to an existing record, including one from another execution.
+`--memory-mib` bounds DataFusion's query pool, **not total process RSS**.
+`--scratch DIR` selects the disk for temporary indexes and query spill.
+Allow space for both; indexes are recreated on open and removed on graceful
+shutdown. Messages and field previews are bounded; the Parquet files
+retain complete values. This native view currently handles the direct
+writer's scalar arguments and qualified record references, not all the
+entity/span/stack presentation features of the static browser.
+
+**DFE wire path.** The generator uses the pinned DFE exporter's ID and
+schema transforms, starting a fresh `_part_id` per batch. To exercise a
+real native OTAP receiver, generate a small single-batch stream with
+`"$bin/examples/recording" --otap target/wire-demo-0001 2 64 16`.
+Build `df_engine` with `--no-default-features --features otap,parquet,crypto-ring`.
+Run it in a new directory containing `parquet/`, using
+[`examples/native_browser/dfe.yaml`](examples/native_browser/dfe.yaml).
+Send `wire/batch-0000000000000000.otap` from the generated directory with
+`"$bin/examples/send" FILE`. Stop DFE gracefully, then point `sprintr-serve`
+at its `parquet/`. A receiver acknowledgement is not proof of persistence.
+
+The pinned exporter offsets top-level record and attribute IDs but not
+nested resource/scope IDs when it combines successive batches in one
+partition. The reader rejects orphaned resource/scope IDs rather than
+displaying incorrect process or thread attribution. For large recordings
+use the bounded generator's independent partitions; the single-batch wire
+example is not a fix for the upstream issue.
+
+### Measure span duration from logs
+
+```sh
+# Use the `bin` directory from the build above. Both output paths must be new.
+"$bin/examples/recording" --spans target/span-demo-0001 10001 509
+"$bin/sprintr-serve" target/span-demo-0001 --memory-mib 64 \
+    --export-spans target/derived-spans-0001.parquet
+datafusion-cli -c "SELECT count(*) AS observed, count(duration_ns) AS complete,
+    approx_percentile_cont(duration_ns, 0.95)/1e6 AS p95_ms
+    FROM 'target/derived-spans-0001.parquet'"
+```
+
+The count includes roots and children. The generator keeps at most 32 spans
+open, starts overlapping siblings, and emits one start and one end per span
+plus the logger's startup record. The example uses real wall-clock timestamps,
+including any time spent writing batches; it is a simulation, not an SDK benchmark.
+
+DataFusion reads `SPAN_START` and `SPAN_END` from the **statement definition**.
+The [pairing query](crates/sprintr-otap/src/browser/span_intervals.sql)
+groups by the two native `LOGS` correlation fields across all partitions and
+threads. `duration_ns` is end minus start for exactly one of each; it is NULL
+for an absent endpoint, duplicate endpoint or end earlier than start. Zero is
+a valid duration. The [derived view](crates/sprintr-otap/src/browser/otel_spans.sql)
+adds the formatted operation name, parent span ID, flags and tracestate at
+creation, both record addresses, and endpoint counts. This is queryable
+Parquet, not an OTLP Trace Service request. To browse the original logs
+instead, omit `--export-spans`: use **Frequency → span** or click a span ID in
+record details to see its timeline. Each endpoint links to the other.
+
+To find spans by a recorded value, choose **Frequency → attribute**, then
+choose a name and a value. **Matching spans** lists each correlated span once,
+even when several of its records match. Declared attributes are shared across
+statements, independent of slot. For an unbound argument, choose **Frequency
+→ statement**, then its placeholder, e.g. **shard (args.0)** in `read shard
+{shard:x}`. Following an unbound value from record details also selects that
+statement. Removing the statement filter clears its argument filter.
+String `"1"` and integer `1` are separate values.
+
+Choose **Trace waterfall** on a result to see its parent and siblings on the
+same time scale, with matching spans highlighted. Click a bar to see that
+span's full record timeline; Back restores the attribute selection. Large
+traces page on a shared time axis; an incomplete or ambiguous span has no
+duration bar.
+
 ## An RPC exchange as OTAP Parquet
+
+This section documents the existing RPC fixture's trace export. The
+[direct writer design](ARCHITECTURE.md#direct-otap-log-output) uses OTAP logs.
 
 The two `ping` calls use identical application data. What distinguishes them
 is their accepted `(process GUID, thread, sequence)` addresses. Each RPC

@@ -1,0 +1,391 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Direct SDK output using the pinned OTAP logs record builders.
+
+pub mod schema;
+
+pub use otel_arrow_dfe_pdata::otap::Logs;
+use otel_arrow_dfe_pdata::{
+    encode::record::{
+        attributes::{KnownKey, KnownKeyArrayBuilder, StrKeysAttributesRecordBatchBuilder},
+        logs::LogsRecordBatchBuilder,
+    },
+    otap::OtapBatchStore,
+    proto::opentelemetry::arrow::v1::ArrowPayloadType as Payload,
+};
+pub use sprintr_prototype::otap::Logger;
+use sprintr_prototype::otap::{LogRow, Scalar, Severity, Sink};
+use std::{
+    io,
+    num::{NonZeroU16, NonZeroU128, NonZeroUsize},
+};
+
+use schema::KEYS;
+type Attributes = StrKeysAttributesRecordBatchBuilder<u16, KnownKeyArrayBuilder<{ KEYS.len() }>>;
+struct Columns {
+    logs: LogsRecordBatchBuilder,
+    attrs: Attributes,
+    rows: u16,
+    payload_bytes: usize,
+    thread: i64,
+}
+
+impl Columns {
+    fn new() -> Self {
+        Self {
+            logs: LogsRecordBatchBuilder::new(),
+            attrs: Attributes::new_with_known_keys(&KEYS),
+            rows: 0,
+            payload_bytes: 0,
+            thread: 0,
+        }
+    }
+
+    fn append(&mut self, row: LogRow<'_>, seq: i64, scope: &str) {
+        let [record, statement, stack] = KnownKey::slots();
+        let id = self.rows;
+        self.logs.append_id(Some(id));
+        self.logs.append_time_unix_nano(row.timestamp_ns);
+        self.logs.append_observed_time_unix_nano(row.timestamp_ns);
+        // The builder's only error is a length mismatch. These fixed arrays
+        // come from the SDK's nonzero u128/u64 identifiers.
+        self.logs
+            .append_trace_id(
+                row.span
+                    .map(|(ids, _)| ids.trace_id.get().to_be_bytes())
+                    .as_ref(),
+            )
+            .expect("16-byte trace ID");
+        self.logs
+            .append_span_id(
+                row.span
+                    .map(|(ids, _)| ids.span_id.get().to_be_bytes())
+                    .as_ref(),
+            )
+            .expect("8-byte span ID");
+        self.logs
+            .append_flags(row.span.map(|(_, flags)| u32::from(flags)));
+        self.logs.append_dropped_attributes_count(0);
+        self.logs.body.append_null();
+        self.logs.resource.append_id(Some(0));
+        self.logs.resource.append_dropped_attributes_count(0);
+        self.logs.scope.append_id(Some(0));
+        self.logs.scope.append_name(Some(scope.as_bytes()));
+        self.logs.scope.append_dropped_attributes_count(0);
+        let severity = row.severity.map(|s| match s {
+            Severity::Info => (9, "INFO"),
+            Severity::Warn => (13, "WARN"),
+            Severity::Error => (17, "ERROR"),
+        });
+        self.logs.append_severity_number(severity.map(|s| s.0));
+        self.logs
+            .append_severity_text(severity.map(|s| s.1.as_bytes()));
+        self.attrs.append_parent_id_n(
+            &id,
+            KEYS.len() + row.args.iter().len() + row.defs.iter().len(),
+        );
+        self.attrs.append_known_key(record);
+        self.attrs.any_values_builder.append_int(seq);
+        self.attrs.append_known_key(statement);
+        self.attrs.any_values_builder.append_int(row.statement);
+        self.attrs.append_known_key(stack);
+        self.attrs.any_values_builder.append_slice(row.stack);
+        for (key, value) in row.args.iter() {
+            self.attrs.append_key(key);
+            match value {
+                Scalar::String(s) => self.attrs.any_values_builder.append_str(s.as_bytes()),
+                Scalar::Int(i) => self.attrs.any_values_builder.append_int(i),
+                Scalar::Kvlist(map) => self.attrs.any_values_builder.append_map(map),
+            }
+        }
+        for (key, value) in row.defs.iter() {
+            self.attrs.append_key(key);
+            self.attrs.any_values_builder.append_map(value);
+        }
+        self.rows += 1;
+    }
+
+    fn seal(&mut self, guid: &str) -> io::Result<Logs> {
+        let mut resource = StrKeysAttributesRecordBatchBuilder::<u16>::new();
+        resource.append_parent_id(&0);
+        resource.append_key(schema::RESOURCE.0);
+        resource.any_values_builder.append_str(guid.as_bytes());
+        let mut scope = StrKeysAttributesRecordBatchBuilder::<u16>::new();
+        scope.append_parent_id(&0);
+        scope.append_key(schema::SCOPE.0);
+        scope.any_values_builder.append_int(self.thread);
+        let mut batch = Logs::new();
+        for (ty, rb) in [
+            (Payload::Logs, self.logs.finish()),
+            (Payload::LogAttrs, self.attrs.finish()),
+            (Payload::ResourceAttrs, resource.finish()),
+            (Payload::ScopeAttrs, scope.finish()),
+        ] {
+            batch
+                .set(
+                    ty,
+                    rb.map_err(|e| io::Error::other(format!("{ty:?}: {e}")))?,
+                )
+                .map_err(io::Error::other)?;
+        }
+        self.rows = 0;
+        self.payload_bytes = 0;
+        Ok(batch)
+    }
+}
+
+/// One execution and named instrumentation scope. Seal before a change of
+/// native thread or before either budget would be exceeded. The byte budget
+/// counts variable payload (including definition keys), not allocator capacity or process RSS.
+pub struct BatchSink<F> {
+    guid: String,
+    scope: String,
+    max_rows: NonZeroU16,
+    max_payload_bytes: NonZeroUsize,
+    columns: Columns,
+    sealed: Option<Logs>,
+    seal_failure: Option<String>,
+    publish: F,
+}
+
+impl<F: FnMut(&Logs) -> io::Result<()>> BatchSink<F> {
+    /// `publish` accepts a complete batch or returns an error. On error the
+    /// same sealed batch is retained for retry; no newer record is appended.
+    pub fn new(
+        guid: NonZeroU128,
+        scope: String,
+        max_rows: NonZeroU16,
+        max_payload_bytes: NonZeroUsize,
+        publish: F,
+    ) -> io::Result<Self> {
+        if scope.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "empty instrumentation scope name",
+            ));
+        }
+        Ok(Self {
+            guid: format!("{guid:032x}"),
+            scope,
+            max_rows,
+            max_payload_bytes,
+            columns: Columns::new(),
+            sealed: None,
+            seal_failure: None,
+            publish,
+        })
+    }
+}
+
+impl<F: FnMut(&Logs) -> io::Result<()>> Sink for BatchSink<F> {
+    fn accept(&mut self, row: LogRow<'_>) -> io::Result<()> {
+        let bytes = row.payload_bytes();
+        if bytes > self.max_payload_bytes.get() {
+            return Err(io::Error::new(
+                io::ErrorKind::StorageFull,
+                "record exceeds OTAP batch payload budget",
+            ));
+        }
+        let signed = |n| i64::try_from(n).map_err(io::Error::other);
+        let seq = signed(row.address.sequence())?;
+        let thread = signed(row.address.thread())?;
+        if self.sealed.is_some()
+            || self.seal_failure.is_some()
+            || self.columns.rows == self.max_rows.get()
+            || (self.columns.rows != 0 && self.columns.thread != thread)
+            || self.columns.payload_bytes > self.max_payload_bytes.get() - bytes
+        {
+            self.flush()?;
+        }
+        self.columns.thread = thread;
+        self.columns.append(row, seq, &self.scope);
+        self.columns.payload_bytes += bytes;
+        Ok(())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if let Some(msg) = &self.seal_failure {
+            return Err(io::Error::other(msg.clone()));
+        }
+        if self.sealed.is_none() && self.columns.rows != 0 {
+            self.sealed = Some(
+                self.columns
+                    .seal(&self.guid)
+                    .inspect_err(|e| self.seal_failure = Some(e.to_string()))?,
+            );
+        }
+        if let Some(batch) = &self.sealed {
+            (self.publish)(batch)?;
+            self.sealed = None;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use otel_arrow_dfe_pdata::{
+        otlp::{ProtoBuffer, ProtoBytesEncoder, logs::LogsProtoBytesEncoder},
+        proto::opentelemetry::{common::v1::any_value::Value, logs::v1::LogsData},
+    };
+    use prost::Message as _;
+    use sprintr_prototype::{Context, GlobalRecordRef, attributes, context};
+
+    attributes! {
+        /// Previous record in this example
+        previous: entity(sprintr_prototype::schema::log_record) = "test.previous";
+        /// Thread (not a record)
+        thread_role: entity(sprintr_prototype::schema::log_thread) = "test.thread";
+    }
+
+    fn emit(n: u64) -> Context {
+        context!("accepted {n:x}")
+    }
+
+    #[test]
+    fn qualified_refs_are_one_entry_kvlists_not_strings() {
+        let guid = 17u128.try_into().unwrap();
+        let budget = 65536usize.try_into().unwrap();
+        let mut last = None;
+        let sink = BatchSink::new(
+            guid,
+            "links".into(),
+            1u16.try_into().unwrap(),
+            budget,
+            |logs| {
+                last = Some(logs.clone());
+                Ok(())
+            },
+        )
+        .unwrap();
+        let mut logger = Logger::new(sink, budget);
+        logger.start().unwrap();
+        let (first, second) = logger.with_default(|| {
+            let first = GlobalRecordRef {
+                guid,
+                record: emit(1).origin().unwrap(),
+            };
+            let second = GlobalRecordRef {
+                guid,
+                record: emit(2).origin().unwrap(),
+            };
+            assert!(context!("bad {}", thread_role = first).origin().is_none());
+            let text = first.to_string();
+            let linked = context!("{} {text:s} {}", previous = first, second)
+                .origin()
+                .unwrap();
+            assert_eq!(linked.sequence(), second.record.sequence() + 1);
+            (first, second)
+        });
+        logger.flush().unwrap();
+        drop(logger);
+
+        let mut proto = ProtoBuffer::default();
+        LogsProtoBytesEncoder::new()
+            .encode(&mut last.unwrap().into(), &mut proto)
+            .unwrap();
+        let data = LogsData::decode(proto.as_ref()).unwrap();
+        let attrs = &data.resource_logs[0].scope_logs[0].log_records[0].attributes;
+        let arg = |key| {
+            attrs
+                .iter()
+                .find(|kv| kv.key == key)
+                .unwrap()
+                .value
+                .as_ref()
+                .unwrap()
+                .value
+                .as_ref()
+                .unwrap()
+        };
+        for (key, target) in [("args.0", first), ("args.2", second)] {
+            let Value::KvlistValue(kv) = arg(key) else {
+                panic!("expected OTLP Kvlist")
+            };
+            let [entry] = kv.values.as_slice() else {
+                panic!("expected singleton map")
+            };
+            assert_eq!(entry.key, "$ref");
+            assert_eq!(
+                entry.value.as_ref().unwrap().value.as_ref(),
+                Some(&Value::StringValue(target.to_string()))
+            );
+        }
+        assert_eq!(arg("args.1"), &Value::StringValue(first.to_string()));
+    }
+
+    #[test]
+    fn failed_rollover_preserves_the_batch_but_does_not_publish_a_definition() {
+        let budget = 65536usize.try_into().unwrap();
+        let mut batches = Vec::new();
+        let mut reject = true;
+        let sink = BatchSink::new(
+            1u128.try_into().unwrap(),
+            "test.logger".into(),
+            1u16.try_into().unwrap(),
+            budget,
+            |logs: &Logs| {
+                if std::mem::take(&mut reject) {
+                    return Err(io::Error::other("refused"));
+                }
+                batches.push(logs.clone());
+                Ok(())
+            },
+        )
+        .unwrap();
+        let mut logger = Logger::new(sink, budget);
+        logger.start().unwrap();
+        let (first, warmed) = logger.with_default(|| {
+            assert!(emit(u64::MAX).origin().is_none()); // rejected before touching any builder
+            assert!(emit(101).origin().is_none()); // publishing the full startup batch failed
+            (emit(102).origin().unwrap(), emit(103).origin().unwrap())
+        });
+        logger.flush().unwrap();
+        drop(logger);
+        assert_eq!(batches.len(), 3); // startup was retried, not lost or duplicated
+        let mut decoder = LogsProtoBytesEncoder::new();
+        for (i, logs) in batches.into_iter().enumerate() {
+            for ty in Logs::allowed_payload_types() {
+                assert!(logs.get(*ty).is_some());
+            }
+            let mut proto = ProtoBuffer::default();
+            decoder.encode(&mut logs.into(), &mut proto).unwrap();
+            let data = LogsData::decode(proto.as_ref()).unwrap();
+            let scope = &data.resource_logs[0].scope_logs[0];
+            assert_eq!(scope.scope.as_ref().unwrap().name, "test.logger");
+            let [row] = scope.log_records.as_slice() else {
+                panic!("one row per batch")
+            };
+            if i == 0 {
+                continue;
+            }
+            let attr = |name| {
+                row.attributes
+                    .iter()
+                    .find(|kv| kv.key == name)
+                    .and_then(|kv| kv.value.as_ref()?.value.as_ref())
+            };
+            assert_eq!(
+                attr("log.record"),
+                Some(&Value::IntValue(
+                    (if i == 1 { first } else { warmed }).sequence() as i64
+                ))
+            );
+            assert!(attr("args").is_none());
+            assert_eq!(attr("args.0"), Some(&Value::IntValue(101 + i as i64)));
+            assert!(attr("defs").is_none());
+            let Some(Value::IntValue(stmt)) = attr("log.statement") else {
+                panic!("missing statement")
+            };
+            if i == 1 {
+                assert!(matches!(
+                    attr(&format!("defs.log.statement:{stmt}")),
+                    Some(Value::KvlistValue(_))
+                ));
+            } else {
+                assert!(!row.attributes.iter().any(|kv| kv.key.starts_with("defs.")));
+            }
+        }
+    }
+}

@@ -43,6 +43,12 @@ pub const STATEMENT: &str = "log.statement";
 pub const THREAD: &str = "log.thread";
 /// The record itself, identified on its thread by the wire field `seq`.
 pub const RECORD: &str = "log.record";
+/// Physical OTAP attribute namespace for positional arguments. Logical
+/// pointers continue to use `#/args/<slot>`.
+pub const OTAP_ARG_PREFIX: &str = "args.";
+pub fn otap_arg_key(slot: usize) -> String {
+    format!("{OTAP_ARG_PREFIX}{slot}")
+}
 pub const SOURCE: &str = "log.source";
 pub const STACK: &str = "log.stack";
 /// A record `refs` key with this relation names a literal argument object.

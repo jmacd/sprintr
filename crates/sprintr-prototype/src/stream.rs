@@ -22,7 +22,7 @@ pub(crate) struct StreamState {
 
 #[derive(Default)]
 pub(crate) struct Accepted {
-    statements: HashSet<u64>,
+    pub(crate) statements: HashSet<u64>,
     definitions: HashSet<usize>,
     encoders: HashSet<(u64, usize)>,
     // (writing thread, relation index, entity id): native thread IDs can
@@ -37,10 +37,10 @@ pub(crate) struct Accepted {
 /// Only first use allocates. Nothing is installed until the whole line is accepted.
 #[derive(Default)]
 pub(crate) struct Pending {
-    schema: Vec<usize>,
+    pub(crate) schema: Vec<usize>,
     encoders: Vec<std::sync::Arc<NamedEncoder>>,
     // Keep first-use payloads alive even when a formatter creates a temporary.
-    entities: Vec<EntityHandle>,
+    pub(crate) entities: Vec<EntityHandle>,
     aliases: Vec<(usize, u64, u64)>,
 }
 
@@ -116,7 +116,7 @@ impl Pending {
         Ok(record.seq)
     }
 
-    fn commit(self, state: &mut Accepted, record: Record<'_>) {
+    pub(crate) fn commit(self, state: &mut Accepted, record: Record<'_>) {
         state.definitions.extend(self.schema);
         state
             .encoders

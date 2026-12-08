@@ -9,6 +9,8 @@ use std::sync::OnceLock;
 
 /// One definition, pre-encoded as a `"key":value` member of a `defs` object.
 pub(crate) struct Encoded {
+    #[cfg(feature = "otap")]
+    pub(crate) key: String,
     /// Schema required to interpret this definition (ID keys, scope or target).
     pub(crate) dependencies: Box<[usize]>,
     /// The recorded name: the key without its relation prefix.
@@ -192,8 +194,12 @@ impl Runtime {
                     }
                     let bytes = format!("{}:{value}", serde_json::to_string(&key).expect("key"));
                     let index = self.definitions.len();
+                    #[cfg(feature = "otap")]
+                    let recorded_key = key.clone();
                     self.keys.insert(key, index);
                     self.definitions.push(Encoded {
+                        #[cfg(feature = "otap")]
+                        key: recorded_key,
                         dependencies: Box::default(),
                         name: candidate,
                         bytes: bytes.into_bytes().into_boxed_slice(),

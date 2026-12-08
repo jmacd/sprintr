@@ -1,0 +1,157 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Loopback browser for a finished, partitioned sprintr OTAP logs recording.
+
+mod pivots;
+mod queries;
+mod recording;
+mod span_query;
+
+use axum::{
+    Json, Router,
+    extract::{Query, Request, State},
+    http::{StatusCode, header},
+    middleware::{self, Next},
+    response::{Html, IntoResponse},
+    routing::get,
+};
+use clap::Parser;
+use queries::{Details, Selection};
+use recording::Recording;
+use serde_json::Value;
+use std::{io, net::Ipv4Addr, path::PathBuf, sync::Arc};
+use tokio::{net::TcpListener, sync::Semaphore};
+
+#[derive(Parser)]
+struct Options {
+    /// Recording directory containing logs, log_attrs, resource_attrs and scope_attrs.
+    parquet: PathBuf,
+    /// DataFusion query memory pool in MiB (not an RSS limit).
+    #[arg(long, default_value_t = 128)]
+    memory_mib: usize,
+    /// Existing directory for temporary Parquet indexes and query spill.
+    #[arg(long)]
+    scratch: Option<PathBuf>,
+    /// Loopback port; zero picks an available port.
+    #[arg(long, default_value_t = 0)]
+    port: u16,
+    /// Write reconstructed spans to a new Parquet file instead of serving HTTP.
+    #[arg(long, value_name = "NEW_FILE")]
+    export_spans: Option<PathBuf>,
+}
+
+#[derive(Clone)]
+struct App {
+    recording: Arc<Recording>,
+    requests: Arc<Semaphore>,
+}
+
+type Reply = Result<Json<Value>, (StatusCode, String)>;
+async fn run(app: App, request: impl Future<Output = io::Result<Value>>) -> Reply {
+    let _permit = app.requests.try_acquire().map_err(|_| {
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            "Query in progress; retry shortly".into(),
+        )
+    })?;
+    request.await.map(Json).map_err(|e| {
+        (
+            match e.kind() {
+                io::ErrorKind::InvalidInput => StatusCode::BAD_REQUEST,
+                io::ErrorKind::NotFound => StatusCode::NOT_FOUND,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            },
+            e.to_string(),
+        )
+    })
+}
+
+async fn timeline(State(app): State<App>, Query(q): Query<Selection>) -> Reply {
+    run(app.clone(), app.recording.timeline(q)).await
+}
+async fn frequency(State(app): State<App>, Query(q): Query<Selection>) -> Reply {
+    run(app.clone(), app.recording.frequency(q)).await
+}
+async fn detail(State(app): State<App>, Query(q): Query<Details>) -> Reply {
+    run(app.clone(), app.recording.detail(q)).await
+}
+
+async fn spans(State(app): State<App>, Query(q): Query<Selection>) -> Reply {
+    run(app.clone(), app.recording.spans(q)).await
+}
+
+async fn waterfall(State(app): State<App>, Query(q): Query<Selection>) -> Reply {
+    run(app.clone(), app.recording.waterfall(q)).await
+}
+
+#[tokio::main]
+async fn main() -> io::Result<()> {
+    let o = Options::parse();
+    let budget = o
+        .memory_mib
+        .checked_mul(1 << 20)
+        .filter(|n| *n > 0)
+        .ok_or_else(|| io::Error::other("invalid memory budget"))?;
+    let db = Recording::open(&o.parquet, o.scratch.as_deref(), budget).await?;
+    if let Some(path) = o.export_spans {
+        db.export_spans(&path).await?;
+        println!("Derived spans: {}", path.display());
+        return Ok(());
+    }
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, o.port)).await?;
+    let address = listener.local_addr()?;
+    println!("Recording browser: http://{address}/");
+    let app = App {
+        recording: Arc::new(db),
+        requests: Arc::new(Semaphore::new(2)),
+    };
+    let router = Router::new()
+        .route("/", get(|| async { Html(include_str!("index.html")) }))
+        .route(
+            "/browser.js",
+            get(|| async {
+                (
+                    [("content-type", "text/javascript")],
+                    include_str!("browser.js"),
+                )
+                    .into_response()
+            }),
+        )
+        .route(
+            "/style.css",
+            get(|| async {
+                (
+                    [("content-type", "text/css")],
+                    include_str!("../../../sprintr-cli/browser/style.css"),
+                )
+                    .into_response()
+            }),
+        )
+        .route("/api/timeline", get(timeline))
+        .route("/api/frequency", get(frequency))
+        .route("/api/spans", get(spans))
+        .route("/api/waterfall", get(waterfall))
+        .route("/api/record", get(detail))
+        .with_state(app)
+        .layer(middleware::from_fn(
+            move |request: Request, next: Next| async move {
+                let host = request
+                    .headers()
+                    .get(header::HOST)
+                    .and_then(|v| v.to_str().ok());
+                if !host.is_some_and(|h| {
+                    h == address.to_string() || h == format!("localhost:{}", address.port())
+                }) {
+                    return StatusCode::FORBIDDEN.into_response();
+                }
+                next.run(request).await
+            },
+        ));
+    axum::serve(listener, router)
+        .with_graceful_shutdown(async {
+            if let Err(e) = tokio::signal::ctrl_c().await {
+                eprintln!("signal handler failed: {e}");
+            }
+        })
+        .await
+}

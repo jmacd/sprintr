@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: Apache-2.0
+version: otel_dataflow/v1
+engine: {}
+groups:
+  default:
+    pipelines:
+      logs:
+        nodes:
+          input:
+            type: receiver:otap
+            config:
+              listening_addr: "127.0.0.1:14327"
+              response_stream_channel_size: 8
+              wait_for_result: false
+          parquet:
+            type: exporter:parquet
+            config:
+              storage:
+                file:
+                  base_uri: "./parquet"
+              partitioning_strategies:
+                - schema_metadata: ["_part_id"]
+              writer_options:
+                flush_when_older_than: 2s
+        connections:
+          - from: input
+            to: parquet

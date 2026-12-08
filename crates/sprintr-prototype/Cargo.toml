@@ -8,6 +8,9 @@ license = "Apache-2.0"
 readme = "README.md"
 publish = false
 
+[features]
+otap = ["dep:serde_cbor"]
+
 [dependencies]
 backtrace = "0.3"
 base64 = "0.22"
@@ -20,6 +23,7 @@ pin-project-lite = "0.2"
 scoped-tls-hkt = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+serde_cbor = { version = "0.11.2", optional = true }
 sha2 = "0.10"
 sprintr-message = { path = "../sprintr-message" }
 sprintr-prototype-macros = { path = "../sprintr-prototype-macros" }

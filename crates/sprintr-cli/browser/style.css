@@ -60,6 +60,13 @@ aside details { margin-top: 1rem; }
 .identity-fields { display: grid; grid-template-columns: fit-content(40%) minmax(0, 1fr); gap: .25rem .75rem; margin: .3rem 0; }
 .identity-fields dt { color: var(--muted); }
 .identity-fields dd { margin: 0; font-family: ui-monospace, monospace; }
+.waterfall-row { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr) max-content; gap: .6rem; align-items: center; padding: .3rem 0; border-top: 1px solid var(--line); text-decoration: none; }
+.waterfall-label { overflow-wrap: anywhere; }
+.waterfall-row:hover .waterfall-label, .waterfall-row:focus .waterfall-label { text-decoration: underline; }
+.waterfall-track { position: relative; height: .75rem; background: var(--tint); overflow: hidden; }
+.waterfall-bar { position: absolute; inset-block: 0; min-width: 2px; background: var(--muted); }
+.waterfall-match .waterfall-bar { background: var(--accent); }
+.waterfall-match .waterfall-label { font-weight: 650; }
 summary { cursor: pointer; }
 .call-stack ol { padding-left: 2rem; }
 .call-stack li { white-space: pre-wrap; overflow-wrap: anywhere; font: .85rem/1.6 ui-monospace, monospace; }

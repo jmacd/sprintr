@@ -1,0 +1,500 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! SDK side of the opt-in OTAP logs writer. `sprintr-otap` provides the Arrow sink.
+
+use crate::{
+    CURRENT, EventArgs, EventKind, RecordAddress, Statement, StatementTemplate, Value, announce,
+    buffer::{HeapBuffer, RecordBuffer},
+    context,
+    entity::with_record,
+    runtime::runtime,
+    startup_result,
+    stream::{Accepted, Pending},
+    unstarted,
+};
+use serde::Serialize;
+use std::{
+    cell::RefCell,
+    io::{self, Write},
+    num::NonZeroUsize,
+};
+
+/// Dynamic attribute names consist of this namespace, a dot, then the
+/// complete definition key verbatim (not a JSON Pointer fragment).
+pub const DEFINITION_NAMESPACE: &str = "defs";
+pub use sprintr_message::{OTAP_ARG_PREFIX, otap_arg_key};
+
+/// One OTAP map-valued attribute per definition. Keys and CBOR values share
+/// the same bounded staging buffer as the other fields of this record.
+#[derive(Clone, Copy)]
+pub struct DefinitionAttrs<'a> {
+    bytes: &'a [u8],
+    lengths: &'a [(usize, usize)],
+}
+
+impl<'a> DefinitionAttrs<'a> {
+    pub fn iter(self) -> impl ExactSizeIterator<Item = (&'a str, &'a [u8])> {
+        let mut bytes = self.bytes;
+        self.lengths.iter().map(move |&(k, v)| {
+            let (key, tail) = bytes.split_at(k);
+            let (value, rest) = tail.split_at(v);
+            bytes = rest;
+            (
+                std::str::from_utf8(key).expect("staged UTF-8 attribute key"),
+                value,
+            )
+        })
+    }
+
+    pub fn byte_len(self) -> usize {
+        self.bytes.len()
+    }
+}
+
+/// A positional OTAP AnyValue. Strings borrow the argument; reference maps
+/// borrow the logger's bounded CBOR staging buffer.
+#[derive(Clone, Copy, Debug)]
+pub enum Scalar<'a> {
+    String(&'a str),
+    Int(i64),
+    /// One CBOR map for the OTLP AnyValue `kvlist_value` arm.
+    Kvlist(&'a [u8]),
+}
+
+/// Primitive arguments need neither relation validation nor CBOR staging.
+impl<'a> TryFrom<Value<'a>> for Scalar<'a> {
+    type Error = io::Error;
+    fn try_from(value: Value<'a>) -> io::Result<Self> {
+        match value {
+            Value::String(s) => Ok(Self::String(s)),
+            Value::Unsigned(v) => signed(v).map(Self::Int),
+            _ => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "unsupported non-scalar argument in OTAP scalar output",
+            )),
+        }
+    }
+}
+
+/// Validated before any column is touched. Both the original arguments and
+/// the staged reference maps stay borrowed across a batch rollover.
+#[derive(Clone, Copy)]
+pub struct ScalarArgs<'a> {
+    keys: &'static [&'static str],
+    values: &'a [Value<'a>],
+    maps: &'a [u8],
+    map_lengths: &'a [usize],
+    bytes: usize,
+}
+
+impl<'a> ScalarArgs<'a> {
+    /// Append only maps to scratch, returning its preceding stack/definitions
+    /// separately. No per-occurrence allocation for ordinary scalar arguments.
+    fn stage(
+        keys: &'static [&'static str],
+        values: &'a [Value<'a>],
+        record_relation: usize,
+        scratch: &'a mut HeapBuffer,
+        map_lengths: &'a mut Vec<usize>,
+    ) -> io::Result<(Self, &'a [u8])> {
+        #[derive(Serialize)]
+        struct Reference<'r> {
+            #[serde(rename = "$ref")]
+            target: &'r crate::GlobalRecordRef,
+        }
+        if keys.len() != values.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "argument count differs from statement",
+            ));
+        }
+        map_lengths.clear();
+        let start = scratch.as_slice().len();
+        let mut bytes = 0usize;
+        for (&key, &value) in keys.iter().zip(values) {
+            let scalar = if let Value::GlobalRecord(role, target) = value {
+                if let Some(role) = role {
+                    role.check_relation(record_relation)?;
+                }
+                let offset = scratch.as_slice().len();
+                encode(scratch, &Reference { target })?;
+                let map = &scratch.as_slice()[offset..];
+                map_lengths.push(map.len());
+                Scalar::Kvlist(map)
+            } else {
+                Scalar::try_from(value)?
+            };
+            let size = match scalar {
+                Scalar::String(s) => s.len(),
+                Scalar::Int(_) => size_of::<i64>(),
+                Scalar::Kvlist(map) => map.len(),
+            };
+            bytes = bytes.saturating_add(key.len()).saturating_add(size);
+        }
+        let (prefix, maps) = RecordBuffer::as_slice(&*scratch).split_at(start);
+        Ok((
+            Self {
+                keys,
+                values,
+                maps,
+                map_lengths,
+                bytes,
+            },
+            prefix,
+        ))
+    }
+
+    pub fn iter(self) -> impl ExactSizeIterator<Item = (&'static str, Scalar<'a>)> {
+        let mut lengths = self.map_lengths.iter();
+        let mut maps = self.maps;
+        self.keys
+            .iter()
+            .copied()
+            .zip(self.values.iter().map(move |&v| {
+                if matches!(v, Value::GlobalRecord(..)) {
+                    let (map, tail) = maps.split_at(*lengths.next().expect("staged reference"));
+                    maps = tail;
+                    Scalar::Kvlist(map)
+                } else {
+                    Scalar::try_from(v).expect("validated immutable args")
+                }
+            }))
+    }
+}
+
+/// One fully staged observation, borrowed only until `accept` returns.
+/// Arguments are native values; the stack is a CBOR array and each def a CBOR map.
+#[non_exhaustive]
+pub struct LogRow<'a> {
+    pub address: RecordAddress,
+    pub timestamp_ns: i64,
+    pub statement: i64,
+    pub severity: Option<Severity>,
+    /// Application span correlation, not an identifier allocated for this log.
+    pub span: Option<(crate::OtelSpanIds, u8)>,
+    pub args: ScalarArgs<'a>,
+    pub stack: &'a [u8],
+    pub defs: DefinitionAttrs<'a>,
+}
+
+impl LogRow<'_> {
+    pub fn payload_bytes(&self) -> usize {
+        self.args
+            .bytes
+            .saturating_add(self.stack.len())
+            .saturating_add(self.defs.byte_len())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Severity {
+    Info,
+    Warn,
+    Error,
+}
+
+/// Returning `Ok` accepts every field; returning `Err` accepts none.
+pub trait Sink {
+    fn accept(&mut self, row: LogRow<'_>) -> io::Result<()>;
+    fn flush(&mut self) -> io::Result<()>;
+}
+
+pub(crate) struct Layout {
+    template: StatementTemplate,
+    key: String,
+    severity: Option<Severity>,
+}
+
+impl Layout {
+    fn compile(stmt: &crate::statement::Resolved) -> Result<Self, String> {
+        // Today's macro emits the immutable template as JSON. Decode this static
+        // metadata once per linked callsite, never an occurrence or its arguments.
+        let template: StatementTemplate =
+            serde_json::from_slice(&stmt.template).map_err(|e| e.to_string())?;
+        let severity = match template.attrs.get("log.level").map(String::as_str) {
+            Some("INFO") => Some(Severity::Info),
+            Some("WARN") => Some(Severity::Warn),
+            Some("ERROR") => Some(Severity::Error),
+            _ => None,
+        };
+        Ok(Self {
+            template,
+            key: format!("{}{}", crate::STATEMENT_PREFIX, stmt.id),
+            severity,
+        })
+    }
+}
+
+/// Synchronous scoped logger for strings, unsigned integers in OTLP's signed
+/// range, and process-qualified record references. Unsupported records are
+/// rejected whole, rather than silently losing structure or references.
+#[must_use = "start the logger and flush it before dropping it"]
+pub struct Logger<S: Sink> {
+    sink: S,
+    scratch: HeapBuffer,
+    max_record_bytes: NonZeroUsize,
+    def_lengths: Vec<(usize, usize)>,
+    map_lengths: Vec<usize>,
+    accepted: Accepted,
+    startup: Option<io::Result<()>>,
+}
+
+impl<S: Sink> Drop for Logger<S> {
+    fn drop(&mut self) {
+        if let Err(e) = self.sink.flush() {
+            crate::__private::report(Err(e));
+        }
+    }
+}
+
+impl<S: Sink> Logger<S> {
+    pub fn new(sink: S, max_record_bytes: NonZeroUsize) -> Self {
+        Self {
+            sink,
+            scratch: HeapBuffer::with_capacity_and_limit(
+                2048.min(max_record_bytes.get()),
+                max_record_bytes.get(),
+            ),
+            accepted: Accepted::default(),
+            def_lengths: Vec::new(),
+            map_lengths: Vec::new(),
+            max_record_bytes,
+            startup: None,
+        }
+    }
+
+    pub fn start(&mut self) -> io::Result<()> {
+        if let Some(result) = &self.startup {
+            return startup_result(result);
+        }
+        self.startup = Some(Ok(()));
+        let result = self.with_default(announce);
+        if let Err(e) = &result {
+            self.startup = Some(Err(io::Error::new(e.kind(), e.to_string())));
+        }
+        result
+    }
+
+    pub fn with_default<R>(&mut self, f: impl FnOnce() -> R) -> R {
+        let logger = RefCell::new(self);
+        CURRENT.set(
+            &|statement, stack, args| {
+                let mut logger = logger
+                    .try_borrow_mut()
+                    .map_err(|_| io::Error::other("scoped logger is already in use"))?;
+                if logger.startup.is_none() {
+                    return unstarted(statement, args);
+                }
+                logger.write(statement, stack?, args).map(Some)
+            },
+            f,
+        )
+    }
+
+    pub fn flush(&mut self) -> io::Result<()> {
+        self.sink.flush()
+    }
+
+    fn write(
+        &mut self,
+        stmt: &'static Statement,
+        stack: &[u64],
+        args: EventArgs<'_>,
+    ) -> io::Result<RecordAddress> {
+        let span = context::with_current(|cx| {
+            if !cx.entries().is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "OTAP output does not yet support bound entity context",
+                ));
+            }
+            match args.kind {
+                EventKind::SpanStart(s) => Ok(Some((s.ids(), s.flags()))),
+                EventKind::Ordinary => Ok(cx.span().map(|s| {
+                    (
+                        crate::OtelSpanIds {
+                            trace_id: s.trace_id(),
+                            span_id: s.span_id(),
+                        },
+                        s.propagation().flags,
+                    )
+                })),
+                _ => Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "OTAP output does not yet support exception or explicit carrier records",
+                )),
+            }
+        })?;
+        let keys = stmt.arg_keys;
+        let stmt = stmt.resolve()?;
+        let plan = stmt
+            .otap
+            .get_or_init(|| Layout::compile(stmt))
+            .as_ref()
+            .map_err(|e| io::Error::other(e.clone()))?;
+        let statement = signed(stmt.id)?;
+        let timestamp_ns = signed(crate::timestamp_now()?)?;
+        with_record(|record| {
+            let address = RecordAddress::new(record.thread.id, record.seq)
+                .ok_or_else(|| io::Error::other("zero native thread ID"))?;
+            signed(record.seq)?;
+            signed(record.thread.id)?;
+            let first = !self.accepted.statements.contains(&stmt.id);
+            let mut pending = Pending::default();
+            if first {
+                for &index in &stmt.definitions {
+                    pending.schema(&self.accepted, index);
+                }
+            }
+            pending.schema(&self.accepted, record.record_relation);
+            pending.entity(&self.accepted, record, record.thread)?;
+            if let EventKind::SpanStart(s) = args.kind {
+                pending.schema(&self.accepted, s.entities.span.relation);
+                pending.schema(&self.accepted, s.entities.trace.entity().relation);
+            }
+            self.scratch.clear();
+            for &pc in stack {
+                signed(pc)?;
+            }
+            encode(&mut self.scratch, stack)?;
+            let stack_end = self.scratch.as_slice().len();
+            self.def_lengths.clear();
+            for &i in &pending.schema {
+                let def = &runtime().definitions[i];
+                stage_def(
+                    &mut self.scratch,
+                    &mut self.def_lengths,
+                    &def.key,
+                    &def.definition,
+                )?;
+            }
+            if !pending.entities.is_empty() {
+                #[derive(Serialize)]
+                struct Thread<'a> {
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    name: Option<&'a str>,
+                }
+                stage_def(
+                    &mut self.scratch,
+                    &mut self.def_lengths,
+                    &record.thread.payload.key,
+                    &Thread {
+                        name: std::thread::current().name(),
+                    },
+                )?;
+            }
+            if first {
+                stage_def(
+                    &mut self.scratch,
+                    &mut self.def_lengths,
+                    &plan.key,
+                    &plan.template,
+                )?;
+            }
+            if let EventKind::SpanStart(s) = args.kind {
+                // A fresh start defines its own identity. The end uses the owner's
+                // native IDs; no writer-side history of completed spans is needed.
+                if !s.has_parent() {
+                    stage_def(
+                        &mut self.scratch,
+                        &mut self.def_lengths,
+                        &s.entities.trace.entity().payload.key,
+                        &serde_json::Map::<String, serde_json::Value>::new(),
+                    )?;
+                }
+                stage_def(
+                    &mut self.scratch,
+                    &mut self.def_lengths,
+                    &s.entities.span.payload.key,
+                    &s.creation_fields,
+                )?;
+            }
+            let (args, bytes) = ScalarArgs::stage(
+                keys,
+                args.values,
+                record.record_relation,
+                &mut self.scratch,
+                &mut self.map_lengths,
+            )?;
+            let row = LogRow {
+                address,
+                timestamp_ns,
+                statement,
+                severity: plan.severity,
+                span,
+                args,
+                stack: &bytes[..stack_end],
+                defs: DefinitionAttrs {
+                    bytes: &bytes[stack_end..],
+                    lengths: &self.def_lengths,
+                },
+            };
+            if row.payload_bytes() > self.max_record_bytes.get() {
+                return Err(io::Error::new(
+                    io::ErrorKind::StorageFull,
+                    "record exceeds OTAP record payload budget",
+                ));
+            }
+            self.sink.accept(row)?;
+            if first {
+                self.accepted.statements.insert(stmt.id);
+            }
+            pending.commit(&mut self.accepted, record);
+            Ok(address)
+        })
+    }
+}
+
+fn signed(n: u64) -> io::Result<i64> {
+    i64::try_from(n).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "outside the OTLP signed integer range",
+        )
+    })
+}
+
+fn encode<T: Serialize + ?Sized>(buf: &mut HeapBuffer, value: &T) -> io::Result<()> {
+    serde_cbor::to_writer(buf, &value).map_err(io::Error::other)
+}
+
+fn stage_def(
+    buf: &mut HeapBuffer,
+    lengths: &mut Vec<(usize, usize)>,
+    key: &str,
+    value: &impl Serialize,
+) -> io::Result<()> {
+    let start = buf.as_slice().len();
+    buf.write_all(DEFINITION_NAMESPACE.as_bytes())?;
+    buf.write_all(b".")?;
+    buf.write_all(key.as_bytes())?;
+    let split = buf.as_slice().len();
+    encode(buf, value)?;
+    lengths.push((split - start, buf.as_slice().len() - split));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn charge_the_complete_reference_map_to_the_payload_budget() {
+        let target = crate::GlobalRecordRef {
+            guid: 1u128.try_into().unwrap(),
+            record: RecordAddress::new(1, 0).unwrap(),
+        };
+        let values = [Value::GlobalRecord(None, &target), Value::String("x")];
+        let keys = &["args.0", "args.1"];
+        let map =
+            serde_cbor::to_vec(&std::collections::BTreeMap::from([("$ref", target)])).unwrap();
+        let mut lengths = Vec::new();
+        let mut scratch = HeapBuffer::with_capacity_and_limit(0, map.len());
+        let (args, _) = ScalarArgs::stage(keys, &values, 0, &mut scratch, &mut lengths).unwrap();
+        assert_eq!(args.bytes, keys[0].len() + keys[1].len() + map.len() + 1);
+        // The string value and the keys are borrowed, but the entire map
+        // (not just the address text) must fit the remaining staging buffer.
+        let mut short = HeapBuffer::with_capacity_and_limit(0, map.len() - 1);
+        assert!(ScalarArgs::stage(keys, &values, 0, &mut short, &mut lengths).is_err());
+    }
+}

@@ -94,8 +94,8 @@ Note that every argument must have a known type inside the macro
 expansion, so that we can statically examine all logging callsites and
 build known-type data structures in advance. In the future, we expect
 to explore constructing Arrow record batches directly instead of OTLP
-bytes. The first columnar experiment uses the existing OTAP **trace**
-payload tables. The JSON Lines syntax remains the human-readable form.
+bytes. The direct writer targets the four OTAP **logs** payload tables.
+JSON Lines remains the human-readable form.
 
 Each callsite is represented by an anonymous `log.statement` entity
 containing its message format, static argument bindings, and level.
@@ -497,52 +497,147 @@ under their full names. Each emitted record has both `seq` and `thread`.
 The required `ts` field is the capture time in unsigned Unix nanoseconds.
 It is not part of the record address. Text playback shows UTC to milliseconds.
 
-### OTLP trace carrier: RPC fixture profile `rpc/2`
+### Direct OTAP log output
 
-One observation is an instantaneous INTERNAL span. Its resource identifies
-the process execution; its instrumentation scope identifies the library and
-carries the native thread ID. Span attributes carry the statement number,
-record sequence, canonical graph address and materialized context. The
-carrier identifies **this observation**, not the surrounding operation.
-The client uses its active trace if available or starts a trace; each
-observation gets a fresh nonzero span ID. The RPC packet transmits the
-accepted address and that actual pair. They are never inferred from a
-timestamp, a hash, or the peer's current span. New recordings keep these
-pairs under the optional top-level `otel` encoding metadata, **not** in
-`attrs` or `defs`. `otel.observation` is the pair for this record;
-`otel.links` maps an exact peer record address to its transmitted pair.
-Startup can therefore be encoded as an instantaneous OTel span without
-claiming a logical application span. Plain logging omits `otel` entirely.
+The proposed writer emits one OTel log record per sprintr record using the
+[four OTAP logs payload types](tools/otel-arrow/docs/otap-spec.md#311-logs-allowed-payload-types):
 
-A logical span is the ordinary `span` entity identified by `span.id` in
-the scope of `trace.id`; its accepted definition is sufficient to identify
-the operation across processes. Start and end are distinct records in its
-virtual log. The browser presents the name, parent, timestamps, and bound
-properties **with the records that supplied them**. An ordinary mention
-adds no property value. There is no live-state reducer in playback.
+| Payload | Contents |
+| --- | --- |
+| `LOGS` | Timestamp and severity; trace ID, span ID and flags from the active context when present. `scope.name` is the logger's instrumentation name. |
+| `LOG_ATTRS` | Record sequence, statement, bound attributes, and the record's `args`, `defs` and `refs`. |
+| `RESOURCE_ATTRS` | `log.guid` identifies the process execution. |
+| `SCOPE_ATTRS` | `log.thread` identifies the native thread. Two loggers on the same thread share its record sequence. |
 
-Args and definitions become span events with explicit body-relative paths,
-type tags and scalar values. Container markers retain empty arrays/objects;
-frame events have explicit indices. Local annotations remain path facts.
-RPC links use the target's native IDs and scalar `role`, `path`, and `target`
-attributes. Unsigned values that exceed OTLP's signed integer range use
-decimal text in slots known to be unsigned. This reference projection values
-fidelity over event count. It targets the two-peer fixture, not arbitrary
-logs or an SDK producer hot path. Send raw OTLP/HTTP protobuf without an SDK
-that truncates events or samples records independently.
+The logical record retains its ordered `args` and `refs` arrays. The target
+OTAP layout gives each scalar argument and each ref its own `LOG_ATTRS` row:
 
-The DFE writes one Parquet dataset per populated OTAP payload type. Watertown
-assembles the physical tables by exporter partition and parent ID, then
-navigates logical graph addresses across files. The original flat logs and
-Parquet remain independently readable; the pond views are derivative.
+| Key | Value |
+| --- | --- |
+| `args.0` | `checkout` in the string column |
+| `args.1` | `1` in the integer column |
+| `refs/0/peer` | `#/args/0` in the string column |
+| `refs/1/peer` | `#/args/1` in the string column |
+| `defs.log.statement:2` | Only statement 2's definition, as an AnyValue map |
+
+The zero-based ordinal is the position in the logical array. It preserves
+both `peer` associations as distinct keys regardless of physical row order.
+The pointer is the ref's value; it still addresses the logical record.
+A statement binding such as `{"account.name":{"$arg":0}}` names a slot
+without copying its value. Each definition gets its own attribute:
+`defs.` followed by the complete definition key. Only the individual
+definition's object is CBOR in `LOG_ATTRS.ser`; selecting a definition by
+key does not require decoding the others. The dot is Weaver's template
+namespace separator. The suffix is literal, independent of JSON Pointer escaping.
+
+The scalar writer emits `args.<slot>` keys generated at macro expansion.
+The dot follows OTel attribute naming rules; the logical path to that
+argument is still `#/args/<slot>`.
+A string uses `LOG_ATTRS.str` and an integer uses `LOG_ATTRS.int`; a
+zero-argument statement emits no argument rows. Replay orders the slots
+numerically. The proposed per-record `refs` layout is not yet implemented.
+
+A span is an ordinary entity, identified by `span.id` within its trace.
+Relationships between spans are entity references. For example, a server
+can refer to the client's call entity or to its exact send record (itself
+a `log.record` entity). Neither case requires a new tracing ID for the log
+record. Parent span ID and tracestate remain recorded properties of the
+application context. Start, amendment and end remain distinct records.
+
+The direct writer stamps lifecycle and member logs with the application's
+native trace ID, span ID and effective flags. A child start uses the child's
+identity, not the still-active parent's. The native reader resolves `log.kind`
+once from each statement definition. Only `SPAN_START` and `SPAN_END`
+participate in [duration reconstruction](crates/sprintr-otap/src/browser/span_intervals.sql);
+it pairs by `(trace_id, span_id)` across threads and partitions. Incomplete,
+ambiguous and reversed-clock observations retain their endpoint counts with
+a NULL duration. A complete row uses its start record for the operation
+name, parent and creation properties.
+
+The writer consumes the same captured arguments as the JSON Lines output.
+It appends typed rows without serializing and reparsing JSON or building
+protobuf objects. IPC and export operate on finished batches; applications
+that select only JSON Lines need no Arrow or Weaver dependency.
+
+| When | Work |
+| --- | --- |
+| Macro expansion / Rust type checking | Emit a small static descriptor of the statement, slots, capture operations and declared bindings. Precompute fixed keys, structural paths and constant values. Keep a typed visitor for dynamic `{}` and nested `StructuredValue` fields. |
+| Linked program / cold resolution | Resolve collisions using the same registry as `schema::catalog()`. Bind descriptors to recorded keys once. Emit the Weaver registry and matching configuration from this resolved contract, including never-executed sites, without calling application formatters. |
+| Record invocation | Evaluate arguments once, capture timestamp, stack, active propagation and accepted references, and append the required typed rows. First-use statement/entity definitions belong to the selected output. |
+| Batch seal | Finish and validate the Arrow arrays together. Let the builders own dictionary encoding. Apply transport-specific sorting and ID encodings outside the invocation path. Dictionary indices and physical parent IDs are never application identities. |
+
+Use the pinned pdata [log builders](tools/otel-arrow/rust/otap-dataflow/crates/pdata/src/encode/record/logs.rs)
+and [attribute builders](tools/otel-arrow/rust/otap-dataflow/crates/pdata/src/encode/record/attributes.rs)
+as the first backend. `append_known_key` takes a **vocabulary slot**, not an
+Arrow dictionary index; it can avoid hashing fixed attribute keys while leaving
+dictionary assignment to the batch. Start with ordinary resolved string keys
+for application declarations. Compare a compact plan executed by shared append
+code with specialized per-callsite code before paying the latter's binary-size
+cost. A fallible dynamic formatter must run only once, into reusable typed
+scratch if necessary; a sizing pass that calls it again changes behavior.
+
+**Check the emitted representation with Weaver.** Feed decoded OTel logs
+to live-check against the generated registry. Verify which emitted log,
+resource and scope attributes it checks. Replay separately validates
+statement bindings, nested references and their targets.
+
+**Preserve record acceptance across tables.** A statement can append to
+several builders. Stage fallible work and check byte and ID budgets before
+committing any rows, or provide rollback for *all* affected builders. A failed
+record must not publish an origin or consume a first-use definition. Reserve
+capacity for the whole record; seal and retry without recapturing, or report
+one oversized record explicitly. The initial prototype should have a bounded
+local sink and explicit flush. Its receipt means the sink owns the complete
+record, not that a remote collector acknowledged it. Never evict an accepted
+definition while retaining dependent records. `LOGS.id` is a batch-local
+`u16` join key; the sprintr execution/thread/sequence address survives
+batch boundaries.
+
+**Scalar milestone.** The [direct logging example](crates/sprintr-otap/examples/scalar.rs)
+records one declared callsite twice across a batch boundary. Replay reads
+the indexed scalar values after decoding the actual batches to OTLP; only the
+first occurrence supplies the statement definition. Weaver checks the
+decoded sample against the emitter's attribute registry. A `log.record`
+changed from integer to string produces a `type_mismatch`. Those checks
+establish the wire mapping, not a performance result.
+
+**Remaining evidence:**
+
+1. Expand to child starts before/after a propagation amendment, nested/empty
+   values, an unsigned integer above `i64::MAX`, and a cross-process record link.
+   Compare reconstructed records, types, addresses and links against flat
+   capture with identical inputs. Force multiple batches and reverse peer
+   arrival order. Check process/thread attribution independently at the producer
+   boundary and after the DFE, rather than combining the peers into one batch.
+2. Measure in CI against JSON capture + reference conversion and against an
+   equally featured OTLP-to-OTAP path. Separate producer latency/allocations
+   from batch seal and export; report cold versus warm sites, stack-on versus
+   stack-off, bytes per record and binary size.
+
+### Native Parquet browser
+
+For finished large recordings, native DataFusion opens the four OTAP log
+tables using the [upstream partition-aware join](tools/otel-arrow/rust/parquet-query-examples/examples/query_logs.rs).
+`(_part_id, id)` locates physical fields; process GUID, native thread and
+sequence identify the record across partitions. A reference-valued `args.N`
+is an OTAP map with a literal `$ref` containing the target address. The
+reader uses the pinned pdata CBOR field reader to index these targets and
+statement formats. An ordinary string that looks like an address is not a
+link. Missing targets stay visible.
+
+The server streams index construction to scratch Parquet under a DataFusion
+memory budget. Timeline pages seek by timestamp and address; exact frequency
+pages seek by count and identity. The browser receives one page and one
+record's fields, not every record matching a filter. These indexes are
+derivatives of closed files; they are neither an independent source of truth
+nor a cache to reuse against a changed recording.
 
 ## Paths and graph reconstruction
 
 Reference fragments use the URI fragment representation of
 [JSON Pointer (RFC 6901)](https://www.rfc-editor.org/rfc/rfc6901#section-6).
 The pointer root is the logical record body: the JSON object itself in
-the standalone prototype, or the reconstructed sprintr record for the OTLP
-span projection, not the whole OTLP span or its protobuf-JSON representation.
+the standalone prototype, or the sprintr record reconstructed from OTAP logs.
 For example, `#/args/0`
 identifies the first argument, and `#/defs/my_thing:thing_name/b`
 identifies a nested field in an entity definition.
@@ -583,9 +678,9 @@ The client also exports the active **call entity**, not just the send record.
 `Span::export(execution_guid)` qualifies its accepted start record and appends
 `/defs/<escaped-entity-key>`. This reference travels separately in the RPC
 packet. The receiver can use it in a typed `rpc.context` binding without
-claiming a local definition, a local span start, or a close right. The OTLP
-receive observation uses the exported span as parent and the send observation
-as its RPC link. The entity's virtual log therefore includes the client
+claiming a local definition, a local span start, or a close right. That
+reference makes the receive record part of the call entity's virtual log;
+`rpc.request` separately identifies the exact send record. The log includes the client
 start/send/reply/end and the server receive; the next ping shares the trace
 but belongs to a different call entity. Where both streams are available,
 the definition must exist at the exact claimed origin.
