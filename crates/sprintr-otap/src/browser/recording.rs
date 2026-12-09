@@ -305,21 +305,28 @@ impl Recording {
             HAVING count(template)<>count(*) OR min(template)<>max(template) OR count(DISTINCT coalesce(kind,''))>1 LIMIT 1",vec![]).await?.is_empty() {
             return Err(err("invalid or conflicting format for a statement definition"));
         }
+        // Release sparse source batches before joining and sorting their links.
+        // A small live payload can otherwise retain buffers from hundreds of files.
         self.materialize(
-            "refs",
-            "WITH links AS (
-              SELECT r.address AS source,a.key AS field,sprintr_ref(a.raw) AS target,
-                     starts_with(a.key,'context.') AS entity
-              FROM attrs a JOIN records r ON a.part=r.part AND a.rid=r.rid
-              WHERE (starts_with(a.key,'args.') OR starts_with(a.key,'context.')) AND a.type=5
-            ) SELECT x.source,x.field,x.target,
-                CASE WHEN x.entity THEN d.origin ELSE x.target END AS target_record
-              FROM links x LEFT JOIN definitions d
-                ON d.origin=split_part(x.target,'/defs/',1)
-                AND d.field=sprintr_entity_field(CASE WHEN x.entity THEN x.target END)
-              WHERE x.target IS NOT NULL ORDER BY x.target,x.source",
+            "ref_rows",
+            "SELECT part,rid,key AS field,sprintr_ref(raw) AS target,
+            starts_with(key,'context.') AS entity FROM attrs WHERE
+            (starts_with(key,'args.') OR starts_with(key,'context.')) AND type=5",
         )
         .await?;
+        self.materialize(
+            "refs",
+            "SELECT r.address AS source,x.field,x.target,
+                CASE WHEN x.entity THEN d.origin ELSE x.target END AS target_record
+              FROM ref_rows x JOIN records r ON x.part=r.part AND x.rid=r.rid
+              LEFT JOIN definitions d
+                ON d.origin=split_part(x.target,'/defs/',1)
+                AND d.field=sprintr_entity_field(CASE WHEN x.entity THEN x.target END)
+              WHERE x.target IS NOT NULL ORDER BY x.target,r.address",
+        )
+        .await?;
+        self.ctx.deregister_table("ref_rows").map_err(err)?;
+        std::fs::remove_file(self._scratch.path().join("ref_rows.parquet"))?;
         self.materialize("span_events", "SELECT r.part,r.rid,r.ts,r.address,r.trace_id,r.span_id,r.flags,s.kind,s.template FROM records r JOIN statements s
             ON r.guid=s.guid AND s.field=concat('defs.log.statement:',cast(r.stmt AS VARCHAR))
             WHERE s.kind IN ('SPAN_START','SPAN_END')").await?;
