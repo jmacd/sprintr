@@ -375,6 +375,23 @@ impl Recording {
             SELECT DISTINCT r.trace_id,r.span_id,NULL,NULL,NULL,NULL,NULL,NULL,NULL,0 AS starts,0 AS ends
             FROM records r LEFT ANTI JOIN span_intervals i ON i.trace_id=r.trace_id AND i.span_id=r.span_id
             WHERE r.trace_id IS NOT NULL AND r.span_id IS NOT NULL").await?;
+        // A start record can define more than one entity. Only its actual span
+        // definition can supply that span's name as the label for a role.
+        self.ddl(
+            r#"CREATE VIEW named_refs AS SELECT x.*,t.name AS target_name FROM refs x
+            LEFT JOIN chart_endpoints t ON t.start_record=x.target_record AND
+            (NOT starts_with(x.field,'context.') OR
+             sprintr_entity_field(CASE WHEN starts_with(x.field,'context.') THEN x.target END)
+                = concat('defs.span:[["',t.trace_id,'"],["',t.span_id,'"]]'))"#,
+        )
+        .await?;
+        self.materialize(
+            "chart_labels",
+            "SELECT s.trace_id,s.span_id,substr(x.field,9) AS role,x.target_name AS label
+            FROM chart_endpoints s JOIN named_refs x ON x.source=s.start_record
+            WHERE starts_with(x.field,'context.') AND x.target_name IS NOT NULL",
+        )
+        .await?;
         Ok(())
     }
 
@@ -511,7 +528,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(links.len(), 3);
-        for (reference, id) in [(a, id_a), (b, id_b)] {
+        for (n, (reference, id)) in [(a, id_a), (b, id_b)].into_iter().enumerate() {
             let row = links
                 .iter()
                 .find(|r| r["target"] == reference.to_string())
@@ -519,6 +536,33 @@ mod tests {
             assert_eq!(row["target_record"], reference.origin.to_string());
             assert_eq!(row["span_id"], id);
             assert_eq!(row["n"], 3); // Start on submitter, poll and cancellation on worker.
+            let trace = db
+                .rows(
+                    "SELECT trace_id FROM chart_endpoints WHERE start_record=$1",
+                    vec![reference.origin.to_string().into()],
+                )
+                .await
+                .unwrap();
+            let chart = &trace[0]["trace_id"];
+            let waterfall = db
+                .waterfall(
+                    serde_json::from_value(json!({"chart":chart,"label_role":"test.requested_by"}))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(waterfall["extent"]["spans"], "2");
+            let bars = waterfall["rows"].as_array().unwrap();
+            assert_eq!(bars.len(), 2);
+            let worker = bars.iter().find(|r| r["span_id"] == id).unwrap();
+            assert_eq!(worker["name"], "work");
+            assert_eq!(worker["context_label"], format!("lookup {}", n + 1));
+            assert!(
+                bars.iter()
+                    .find(|r| r["start_record"] == reference.origin.to_string())
+                    .unwrap()["context_label"]
+                    .is_null()
+            );
         }
         let unresolved = links.iter().find(|r| r["target"] == missing).unwrap();
         assert!(unresolved["target_record"].is_null());

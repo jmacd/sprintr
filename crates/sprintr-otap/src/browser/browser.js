@@ -107,6 +107,14 @@ function waterfall(s,data) {
   const pct=ns=>width>0n?Number(ns*100000n/width)/1000:0;
   const hasSelection=filterKeys.some(k=>s.has(k));
   list.append(el("h3","Trace waterfall"),el("p",`${data.trace} · ${extent.spans} spans`,"address"));
+  if(data.label_roles.length){
+    const control=el("label","Label rows by "), select=el("select");
+    select.add(new Option("Recorded span name",""));
+    for(const {role} of data.label_roles)select.add(new Option(`Context: ${role}`,role));
+    select.value=s.get("label_role")||"";
+    select.onchange=()=>{location.hash=href(s,{label_role:select.value||null});};
+    control.append(select);list.append(control);
+  }
   if(lo!=null)list.append(el("p",`Starts ${ts(lo)} · ${duration(width)} elapsed`,"meta"));
   const byId=new Map(rows.map(r=>[r.span_id,r]));
   for(const r of rows){
@@ -115,7 +123,9 @@ function waterfall(s,data) {
     while(parent&&!seen.has(parent)&&depth<10){seen.add(parent);depth++;parent=byId.get(parent)?.parent;}
     const hit=BigInt(r.matching_records)>0n;
     const a=link("",new URLSearchParams(),spanLog(r));a.className="waterfall-row";
-    const label=el("span",r.name??r.span_id,"waterfall-label");
+    const name=r.name??r.span_id;
+    const label=el("span",r.context_label??name,"waterfall-label");
+    if(r.context_label)label.append(el("small",` · ${name}`));
     label.style.paddingInlineStart=`${depth*.75}rem`;
     const track=el("span",undefined,"waterfall-track");
     if(r.duration_ns!=null&&lo!=null){

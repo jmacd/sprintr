@@ -26,6 +26,7 @@ pub struct Selection {
     slot: Option<usize>,
     val: Option<String>,
     chart: Option<String>,
+    label_role: Option<String>,
     after_span: Option<String>,
     prefix: Option<String>,
     after_time: Option<i64>,
@@ -401,14 +402,31 @@ impl Recording {
             _ => return Err(invalid("incomplete waterfall cursor")),
         };
         const CHART_PAGE: usize = 128;
+        let roles = self
+            .rows(
+                "SELECT DISTINCT role FROM chart_labels WHERE trace_id=$1 ORDER BY role",
+                vec![trace.to_owned().into()],
+            )
+            .await?;
+        let (label, labels_join) = if let Some(role) = q.label_role.as_deref() {
+            let role = b.text(role);
+            (
+                "l.label",
+                format!(
+                    "LEFT JOIN chart_labels l ON l.trace_id=c.trace_id AND l.span_id=c.span_id AND l.role={role}"
+                ),
+            )
+        } else {
+            ("cast(NULL AS VARCHAR)", String::new())
+        };
         let mut rows=self.rows(&format!("WITH matches AS (
             SELECT r.span_id,count(*) AS n FROM records r WHERE r.trace_id={id} AND {filter} GROUP BY r.span_id)
-            SELECT {SPAN_FIELDS} FROM chart_spans c LEFT JOIN matches m ON c.span_id=m.span_id
+            SELECT {SPAN_FIELDS},{label} AS context_label FROM chart_spans c LEFT JOIN matches m ON c.span_id=m.span_id {labels_join}
             WHERE c.trace_id={id} {seek} ORDER BY coalesce(c.t0,c.t1,9223372036854775807),c.span_id
             LIMIT {}",CHART_PAGE+1),b.0).await?;
         let more = rows.len() > CHART_PAGE;
         rows.truncate(CHART_PAGE);
-        Ok(json!({"rows":rows,"more":more,"extent":extent[0],"trace":trace}))
+        Ok(json!({"rows":rows,"more":more,"extent":extent[0],"trace":trace,"label_roles":roles}))
     }
 
     pub async fn detail(&self, q: Details) -> io::Result<Value> {
@@ -434,11 +452,10 @@ impl Recording {
         let mut fields=self.rows(&format!("SELECT key,type,b.name AS binding,b.arg_label,substr(textval,1,16384) AS txt,length(textval)>16384 AS shortened,
             CASE WHEN length(textval)>{INLINE_TEXT_CHARS} THEN length(textval) END AS long_chars,
             cast(intval AS VARCHAR) AS num, sprintr_json(raw) AS object,
-            x.target,x.target_record,c.name AS target_name
+            x.target,x.target_record,x.target_name
             FROM attrs LEFT JOIN (SELECT slot,min(name) AS name,min(arg_label) AS arg_label FROM bindings
               WHERE guid=$4 AND field=$5 AND slot IS NOT NULL GROUP BY slot) b ON key=b.slot
-            LEFT JOIN refs x ON x.source=$6 AND x.field=key
-            LEFT JOIN chart_endpoints c ON c.start_record=x.target_record
+            LEFT JOIN named_refs x ON x.source=$6 AND x.field=key
             WHERE part=$1 AND rid=$2 AND key>$3 ORDER BY key LIMIT {}",PAGE+1),
             vec![text(r,"part")?.to_owned().into(),integer(r,"rid")?.into(),q.after.into(),
                 text(r,"guid")?.to_owned().into(),format!("defs.log.statement:{}",text(r,"stmt")?).into(),addr.clone().into()]).await?;

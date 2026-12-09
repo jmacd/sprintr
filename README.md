@@ -307,7 +307,10 @@ Choose **Trace waterfall** on a result to see its parent and siblings on the
 same time scale, with matching spans highlighted. Click a bar to see that
 span's full record timeline; Back restores the attribute selection. Large
 traces page on a shared time axis; an incomplete or ambiguous span has no
-duration bar.
+duration bar. **Label rows by** can emphasize a context role explicitly bound
+at span start. The role's target span supplies the label, and the original
+span name remains alongside it. Rows without that role keep their own name;
+switching labels preserves the bars, filters and time scale.
 
 ## An RPC exchange as OTAP Parquet
 
