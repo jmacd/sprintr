@@ -204,7 +204,7 @@ impl Statement {
             definitions,
         } = self.describe()?;
         let id = NEXT_ID
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .map_err(|_| "statement identity space exhausted".to_string())?;
         Ok(Resolved {
             #[cfg(feature = "otap")]

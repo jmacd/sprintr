@@ -74,7 +74,7 @@ impl EntityIdentity {
 
 pub(crate) fn next_uid() -> io::Result<u64> {
     static NEXT: AtomicU64 = AtomicU64::new(1);
-    NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+    NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
         .map_err(|_| io::Error::other("entity identity space exhausted"))
 }
 
