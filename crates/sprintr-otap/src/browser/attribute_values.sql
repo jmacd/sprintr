@@ -17,8 +17,9 @@ SELECT r.address, b.name, cast(1 AS BIGINT), b.literal, concat(r.address,'|@',b.
 FROM bindings b JOIN records r ON b.guid=r.guid AND b.field=concat('defs.log.statement:',cast(r.stmt AS VARCHAR))
 WHERE b.slot IS NULL
 UNION ALL
-SELECT r.address, coalesce(b.name,x.field), cast(5 AS BIGINT), x.target, concat(r.address,'|',x.field),
-       CASE WHEN b.name IS NULL OR b.arg_label IS NOT NULL
+SELECT r.address, CASE WHEN starts_with(x.field,'context.') THEN substr(x.field,9) ELSE coalesce(b.name,x.field) END,
+       cast(5 AS BIGINT), x.target, concat(r.address,'|',x.field),
+       CASE WHEN starts_with(x.field,'args.') AND (b.name IS NULL OR b.arg_label IS NOT NULL)
             THEN concat(r.guid,':',cast(r.stmt AS VARCHAR)) END, b.arg_label
 FROM refs x JOIN records r ON r.address=x.source
 LEFT JOIN bindings b ON b.guid=r.guid AND b.field=concat('defs.log.statement:',cast(r.stmt AS VARCHAR))

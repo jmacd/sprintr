@@ -82,7 +82,8 @@ impl Selection {
         if let Some(v) = &self.target {
             let v = b.text(v);
             clauses.push(format!(
-                "(r.address={v} OR r.address IN (SELECT source FROM refs WHERE target={v}))"
+                "(r.address={v} OR r.address IN (SELECT source FROM refs WHERE target={v})
+                 OR r.address IN (SELECT target_record FROM refs WHERE target={v}))"
             ));
         }
         if let Some(v) = &self.definition {
@@ -315,7 +316,7 @@ impl Recording {
             ),
             "reference" => (
                 "x.target",
-                "JOIN (SELECT source,target FROM refs UNION ALL SELECT DISTINCT target AS source,target FROM refs) x ON r.address=x.source",
+                "JOIN (SELECT source,target FROM refs UNION ALL SELECT DISTINCT target_record AS source,target FROM refs) x ON r.address=x.source",
             ),
             _ => return Err(invalid("unknown frequency class")),
         };
@@ -433,12 +434,14 @@ impl Recording {
         let mut fields=self.rows(&format!("SELECT key,type,b.name AS binding,b.arg_label,substr(textval,1,16384) AS txt,length(textval)>16384 AS shortened,
             CASE WHEN length(textval)>{INLINE_TEXT_CHARS} THEN length(textval) END AS long_chars,
             cast(intval AS VARCHAR) AS num, sprintr_json(raw) AS object,
-            CASE WHEN starts_with(key,'args.') AND type=5 THEN sprintr_ref(raw) END AS target
+            x.target,x.target_record,c.name AS target_name
             FROM attrs LEFT JOIN (SELECT slot,min(name) AS name,min(arg_label) AS arg_label FROM bindings
               WHERE guid=$4 AND field=$5 AND slot IS NOT NULL GROUP BY slot) b ON key=b.slot
+            LEFT JOIN refs x ON x.source=$6 AND x.field=key
+            LEFT JOIN chart_endpoints c ON c.start_record=x.target_record
             WHERE part=$1 AND rid=$2 AND key>$3 ORDER BY key LIMIT {}",PAGE+1),
             vec![text(r,"part")?.to_owned().into(),integer(r,"rid")?.into(),q.after.into(),
-                text(r,"guid")?.to_owned().into(),format!("defs.log.statement:{}",text(r,"stmt")?).into()]).await?;
+                text(r,"guid")?.to_owned().into(),format!("defs.log.statement:{}",text(r,"stmt")?).into(),addr.clone().into()]).await?;
         let more = fields.len() > PAGE;
         fields.truncate(PAGE);
         for f in &mut fields {
@@ -458,7 +461,8 @@ impl Recording {
                     f["label"] = f["binding"].clone();
                 }
             } else {
-                f["pivot_name"] = f["key"].clone();
+                let key = text(f, "key")?;
+                f["pivot_name"] = json!(key.strip_prefix("context.").unwrap_or(key));
             }
         }
         let sources = self

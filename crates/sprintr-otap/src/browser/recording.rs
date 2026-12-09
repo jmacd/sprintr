@@ -2,7 +2,7 @@
 
 use datafusion::{
     arrow::{
-        array::{Array, BinaryArray, StringBuilder},
+        array::{Array, BinaryArray, StringArray, StringBuilder},
         datatypes::DataType,
     },
     common::{DataFusionError, ScalarValue},
@@ -53,6 +53,33 @@ impl Recording {
         let ctx = SessionContext::new_with_config_rt(config, env);
         super::span_query::register(&ctx);
         super::pivots::register(&ctx);
+        ctx.register_udf(create_udf(
+            "sprintr_entity_field",
+            vec![DataType::Utf8],
+            DataType::Utf8,
+            Volatility::Immutable,
+            Arc::new(|args| {
+                let arrays = ColumnarValue::values_to_arrays(args)?;
+                let input = arrays[0]
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .ok_or_else(|| {
+                        DataFusionError::Execution("expected a qualified entity reference".into())
+                    })?;
+                let mut out = StringBuilder::new();
+                for value in input {
+                    if let Some(value) = value {
+                        let entity = value
+                            .parse::<sprintr_prototype::GlobalEntityRef>()
+                            .map_err(|e| DataFusionError::Execution(e.to_string()))?;
+                        out.append_value(format!("defs.{}", entity.key));
+                    } else {
+                        out.append_null();
+                    }
+                }
+                Ok(ColumnarValue::Array(Arc::new(out.finish())))
+            }),
+        ));
         for (name, fields) in [
             ("sprintr_ref", &["$ref"][..]),
             ("sprintr_format", &["msg"]),
@@ -280,11 +307,17 @@ impl Recording {
         }
         self.materialize(
             "refs",
-            "SELECT * FROM (
-              SELECT r.address AS source,a.key AS field,sprintr_ref(a.raw) AS target
+            "WITH links AS (
+              SELECT r.address AS source,a.key AS field,sprintr_ref(a.raw) AS target,
+                     starts_with(a.key,'context.') AS entity
               FROM attrs a JOIN records r ON a.part=r.part AND a.rid=r.rid
-              WHERE starts_with(a.key,'args.') AND a.type=5
-            ) links WHERE target IS NOT NULL ORDER BY target,source",
+              WHERE (starts_with(a.key,'args.') OR starts_with(a.key,'context.')) AND a.type=5
+            ) SELECT x.source,x.field,x.target,
+                CASE WHEN x.entity THEN d.origin ELSE x.target END AS target_record
+              FROM links x LEFT JOIN definitions d
+                ON d.origin=split_part(x.target,'/defs/',1)
+                AND d.field=sprintr_entity_field(CASE WHEN x.entity THEN x.target END)
+              WHERE x.target IS NOT NULL ORDER BY x.target,x.source",
         )
         .await?;
         self.materialize("span_events", "SELECT r.part,r.rid,r.ts,r.address,r.trace_id,r.span_id,r.flags,s.kind,s.template FROM records r JOIN statements s
@@ -387,6 +420,103 @@ impl Recording {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[cfg(feature = "recording")]
+    #[tokio::test]
+    async fn interleaved_tasks_link_only_to_their_own_published_definition() {
+        use sprintr_otap::{
+            BatchSink, Logger,
+            recording::{create_tables, write_partition},
+        };
+        use sprintr_prototype::{GlobalEntityRef, Instrument, attributes, info, span};
+        use std::{
+            future::poll_fn,
+            task::{Context, Poll, Waker},
+        };
+
+        attributes! {
+            /// Work that submitted this task
+            requester: entity(sprintr_prototype::schema::span) = "test.requested_by";
+        }
+        let dir = tempfile::tempdir().unwrap();
+        create_tables(dir.path()).unwrap();
+        let guid = 17u128.try_into().unwrap();
+        let out = dir.path().to_owned();
+        let sink = BatchSink::new(
+            guid,
+            "worker".into(),
+            2u16.try_into().unwrap(),
+            (1usize << 20).try_into().unwrap(),
+            move |batch| write_partition(&out, batch),
+        )
+        .unwrap();
+        let mut logger = Logger::new(sink, (64usize << 10).try_into().unwrap());
+        logger.start().unwrap();
+        let make = |n: u32| {
+            let request = span!("lookup {n:x}");
+            let reference = request.export(guid).unwrap();
+            let task = request.in_scope(|| {
+                requester
+                    .context(&reference)
+                    .unwrap()
+                    .in_scope(|| span!("work"))
+            });
+            let id = format!("{:016x}", task.reference().unwrap().span_id());
+            let future = poll_fn(|_| {
+                info!("polled");
+                Poll::<()>::Pending
+            })
+            .instrument(task);
+            (reference, id, Box::pin(future))
+        };
+        let ((a, id_a, mut first), (b, id_b, mut second)) =
+            logger.with_default(|| (make(1), make(2)));
+        let wrong = GlobalEntityRef {
+            origin: a.origin,
+            key: b.key.clone(),
+        };
+        let missing = wrong.to_string();
+        std::thread::spawn(move || {
+            logger.with_default(|| {
+                let mut cx = Context::from_waker(Waker::noop());
+                assert!(first.as_mut().poll(&mut cx).is_pending());
+                assert!(second.as_mut().poll(&mut cx).is_pending());
+                drop(first);
+                info!("outside both tasks");
+                drop(second);
+                requester
+                    .context(&wrong)
+                    .unwrap()
+                    .in_scope(|| info!("unresolved definition"));
+            });
+            logger.flush().unwrap();
+        })
+        .join()
+        .unwrap();
+
+        let db = Recording::open(dir.path(), None, 128 << 20).await.unwrap();
+        let links = db
+            .rows(
+                "SELECT r.span_id,x.target,x.target_record,count(*) AS n FROM refs x JOIN records r
+                 ON r.address=x.source GROUP BY r.span_id,x.target,x.target_record",
+                vec![],
+            )
+            .await
+            .unwrap();
+        assert_eq!(links.len(), 3);
+        for (reference, id) in [(a, id_a), (b, id_b)] {
+            let row = links
+                .iter()
+                .find(|r| r["target"] == reference.to_string())
+                .unwrap();
+            assert_eq!(row["target_record"], reference.origin.to_string());
+            assert_eq!(row["span_id"], id);
+            assert_eq!(row["n"], 3); // Start on submitter, poll and cancellation on worker.
+        }
+        let unresolved = links.iter().find(|r| r["target"] == missing).unwrap();
+        assert!(unresolved["target_record"].is_null());
+        assert_eq!(unresolved["n"], 1);
+    }
 
     #[tokio::test]
     async fn positional_frequency_requires_the_owning_statement() {

@@ -135,7 +135,8 @@ function waterfall(s,data) {
   }
 }
 function fieldValue(s,f) {
-  if(f.target) return recordLink(f.target,s,f.target);
+  if(f.target_record) return recordLink(f.target_name||f.target,s,f.target_record);
+  if(f.target) return `${f.target} (definition not in this recording)`;
   if(f.long_chars) {
     const box=el("details"), size=`${f.long_chars.toLocaleString()} characters`;
     box.append(el("summary",f.shortened?`Show preview (${size} total)`:`Show text (${size})`),
@@ -161,7 +162,7 @@ function details(s,d) {
     item("Duration",r.duration_ns==null?"No unique, time-ordered pair":`${BigInt(r.duration_ns).toLocaleString()} ns`);
   }
   for(const f of d.fields){
-    const name=f.pivot_slot!=null?slotName(f.pivot_slot,f.label):f.label?`${f.key} · ${f.label}`:f.key;
+    const name=f.key.startsWith("context.")?f.pivot_name:f.pivot_slot!=null?slotName(f.pivot_slot,f.label):f.label?`${f.key} · ${f.label}`:f.key;
     const value=fieldValue(s,f);
     if((f.pivot_name||f.pivot_slot!=null) && !f.long_chars && (f.txt?.length??0)<=256 && !f.target){
       const token=f.type===2?`i:${f.num}`:`s:${f.txt}`;
