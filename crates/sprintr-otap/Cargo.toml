@@ -11,7 +11,7 @@ publish = false
 
 [features]
 browser = ["dep:axum", "dep:datafusion", "dep:tokio", "dep:serde", "dep:serde_json", "dep:serde_cbor", "dep:tempfile", "dep:clap", "dep:arrow-json"]
-recording = ["dep:otel-arrow-dfe-core-nodes", "dep:parquet"]
+recording = ["dep:otel-arrow-dfe-core-nodes", "dep:parquet", "dep:arrow"]
 send = ["dep:tokio", "dep:tokio-stream"]
 
 [[example]]
@@ -28,6 +28,7 @@ path = "src/browser/main.rs"
 required-features = ["browser"]
 
 [dependencies]
+arrow = { version = "59.3", default-features = false, optional = true }
 otel-arrow-dfe-pdata = { path = "../../tools/otel-arrow/rust/otap-dataflow/crates/pdata" }
 sprintr-prototype = { path = "../sprintr-prototype", features = ["otap"] }
 otel-arrow-dfe-core-nodes = { path = "../../tools/otel-arrow/rust/otap-dataflow/crates/core-nodes", default-features = false, features = ["parquet"], optional = true }

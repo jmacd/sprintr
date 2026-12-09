@@ -2,6 +2,8 @@
 
 //! Direct SDK output using the pinned OTAP logs record builders.
 
+#[cfg(feature = "recording")]
+pub mod recording;
 pub mod schema;
 
 pub use otel_arrow_dfe_pdata::otap::Logs;
