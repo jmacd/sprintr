@@ -84,7 +84,7 @@ impl Columns {
             .append_severity_text(severity.map(|s| s.1.as_bytes()));
         self.attrs.append_parent_id_n(
             &id,
-            KEYS.len() + row.args.iter().len() + row.defs.iter().len(),
+            KEYS.len() + row.args.iter().len() + row.defs.iter().len() + row.context.iter().len(),
         );
         self.attrs.append_known_key(record);
         self.attrs.any_values_builder.append_int(seq);
@@ -100,7 +100,7 @@ impl Columns {
                 Scalar::Kvlist(map) => self.attrs.any_values_builder.append_map(map),
             }
         }
-        for (key, value) in row.defs.iter() {
+        for (key, value) in row.defs.iter().chain(row.context.iter()) {
             self.attrs.append_key(key);
             self.attrs.any_values_builder.append_map(value);
         }

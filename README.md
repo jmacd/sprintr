@@ -159,9 +159,10 @@ integers (through `i64::MAX`), and qualified references to accepted records.
 It captures the native call stack and publishes statement and schema
 definitions on first accepted use. `span!` starts and ends are log records;
 ordinary records inside a span carry its native trace/span IDs and flags.
-General structured arguments, additional entity context bindings and exceptions are not yet
-supported on this output; they report errors rather than emitting partial
-records. The JSON Lines output is unchanged.
+An entity-valued context role bound to an exported `GlobalEntityRef` becomes
+a `context.<role>` map with a `$ref` to the exact definition. The native browser
+resolves both its record address and entity key. Unrecorded local handles,
+general structured arguments and exceptions still report errors on this output.
 
 ```sh
 git submodule update --init -- tools/otel-arrow
@@ -199,7 +200,7 @@ errors; after a callback rejection the same batch is available for retry.
 An application with worker threads can call `Logger::start_process()` instead
 of installing a scoped logger on each worker. The threads share one OTAP
 output and its first-use definitions. Instrument spawned futures with
-`future.instrument(span.into_owner())` to carry their span identity; selecting
+`future.instrument(span)` to carry their span identity and entity bindings; selecting
 an output does not select a parent span. After joining the workers, call the
 returned handle's `finish()` to flush and report rejected records. For local
 Parquet output, the `recording` feature exposes `recording::create_tables` and

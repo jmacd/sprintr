@@ -22,11 +22,23 @@ use std::{
 /// Dynamic attribute names consist of this namespace, a dot, then the
 /// complete definition key verbatim (not a JSON Pointer fragment).
 pub const DEFINITION_NAMESPACE: &str = "defs";
+pub const CONTEXT_NAMESPACE: &str = "context";
 pub use sprintr_message::{OTAP_ARG_PREFIX, otap_arg_key};
 
 mod process;
 pub use process::ProcessRecording;
 pub(crate) use process::process_output;
+
+#[derive(Serialize)]
+struct Reference<'a, T: ?Sized> {
+    #[serde(rename = "$ref")]
+    target: &'a T,
+}
+
+pub(crate) fn encode_role(name: &str, target: &str) -> io::Result<(String, Vec<u8>)> {
+    let value = serde_cbor::to_vec(&Reference { target }).map_err(io::Error::other)?;
+    Ok((format!("{CONTEXT_NAMESPACE}.{name}"), value))
+}
 
 /// One OTAP map-valued attribute per definition. Keys and CBOR values share
 /// the same bounded staging buffer as the other fields of this record.
@@ -101,11 +113,6 @@ impl<'a> ScalarArgs<'a> {
         scratch: &'a mut HeapBuffer,
         map_lengths: &'a mut Vec<usize>,
     ) -> io::Result<(Self, &'a [u8])> {
-        #[derive(Serialize)]
-        struct Reference<'r> {
-            #[serde(rename = "$ref")]
-            target: &'r crate::GlobalRecordRef,
-        }
         if keys.len() != values.len() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -166,6 +173,29 @@ impl<'a> ScalarArgs<'a> {
     }
 }
 
+/// Typed role bindings to already-published entities, pre-encoded when bound.
+#[derive(Clone, Copy)]
+pub struct ContextAttrs<'a>(&'a [crate::EntityContext]);
+
+impl<'a> ContextAttrs<'a> {
+    fn new(entries: &'a [crate::EntityContext]) -> io::Result<Self> {
+        if entries.iter().any(|e| e.data().otap.is_none()) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "OTAP context requires an exported entity definition reference",
+            ));
+        }
+        Ok(Self(entries))
+    }
+
+    pub fn iter(self) -> impl ExactSizeIterator<Item = (&'a str, &'a [u8])> {
+        self.0.iter().map(|e| {
+            let (key, value) = e.data().otap.as_ref().expect("validated role");
+            (key.as_str(), value.as_slice())
+        })
+    }
+}
+
 /// One fully staged observation, borrowed only until `accept` returns.
 /// Arguments are native values; the stack is a CBOR array and each def a CBOR map.
 #[non_exhaustive]
@@ -179,14 +209,19 @@ pub struct LogRow<'a> {
     pub args: ScalarArgs<'a>,
     pub stack: &'a [u8],
     pub defs: DefinitionAttrs<'a>,
+    pub context: ContextAttrs<'a>,
 }
 
 impl LogRow<'_> {
     pub fn payload_bytes(&self) -> usize {
-        self.args
+        let base = self
+            .args
             .bytes
             .saturating_add(self.stack.len())
-            .saturating_add(self.defs.byte_len())
+            .saturating_add(self.defs.byte_len());
+        self.context.iter().fold(base, |n, (key, value)| {
+            n.saturating_add(key.len()).saturating_add(value.len())
+        })
     }
 }
 
@@ -305,30 +340,35 @@ impl<S: Sink> Logger<S> {
         stack: &[u64],
         args: EventArgs<'_>,
     ) -> io::Result<RecordAddress> {
-        let span = context::with_current(|cx| {
-            if !cx.entries().is_empty() {
+        context::with_current(|cx| self.write_scoped(cx, stmt, stack, args))
+    }
+
+    fn write_scoped(
+        &mut self,
+        cx: &crate::Context,
+        stmt: &'static Statement,
+        stack: &[u64],
+        args: EventArgs<'_>,
+    ) -> io::Result<RecordAddress> {
+        let roles = ContextAttrs::new(cx.entries())?;
+        let span = match args.kind {
+            EventKind::SpanStart(s) => Some((s.ids(), s.flags())),
+            EventKind::Ordinary => cx.span().map(|s| {
+                (
+                    crate::OtelSpanIds {
+                        trace_id: s.trace_id(),
+                        span_id: s.span_id(),
+                    },
+                    s.propagation().flags,
+                )
+            }),
+            _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
-                    "OTAP output does not yet support bound entity context",
+                    "OTAP output does not yet support exception or explicit carrier records",
                 ));
             }
-            match args.kind {
-                EventKind::SpanStart(s) => Ok(Some((s.ids(), s.flags()))),
-                EventKind::Ordinary => Ok(cx.span().map(|s| {
-                    (
-                        crate::OtelSpanIds {
-                            trace_id: s.trace_id(),
-                            span_id: s.span_id(),
-                        },
-                        s.propagation().flags,
-                    )
-                })),
-                _ => Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "OTAP output does not yet support exception or explicit carrier records",
-                )),
-            }
-        })?;
+        };
         let keys = stmt.arg_keys;
         let stmt = stmt.resolve()?;
         let plan = stmt
@@ -345,6 +385,10 @@ impl<S: Sink> Logger<S> {
             signed(record.thread.id)?;
             let first = !self.accepted.statements.contains(&stmt.id);
             let mut pending = Pending::default();
+            for entry in cx.entries() {
+                pending.schema(&self.accepted, entry.data().attribute);
+                pending.schema(&self.accepted, entry.data().relation);
+            }
             if first {
                 for &index in &stmt.definitions {
                     pending.schema(&self.accepted, index);
@@ -426,6 +470,7 @@ impl<S: Sink> Logger<S> {
                 statement,
                 severity: plan.severity,
                 span,
+                context: roles,
                 args,
                 stack: &bytes[..stack_end],
                 defs: DefinitionAttrs {

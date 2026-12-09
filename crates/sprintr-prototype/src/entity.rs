@@ -9,16 +9,16 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 use std::cell::Cell;
 use std::io;
-use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// A thread-local identity for an immutable application object. Clones retain
+/// A shared identity for an immutable application object. Clones retain
 /// the same identity and encoded payload without copying the object.
 #[derive(Clone)]
 pub struct EntityHandle {
     pub(crate) id: u64,
     pub(crate) relation: usize,
-    pub(crate) payload: Rc<EntityPayload>,
+    pub(crate) payload: Arc<EntityPayload>,
 }
 
 pub(crate) struct EntityPayload {
@@ -26,7 +26,7 @@ pub(crate) struct EntityPayload {
     pub(crate) fragment: String,
     pub(crate) member: Box<[u8]>,
     body_offset: usize,
-    identity: Rc<EntityIdentity>,
+    identity: Arc<EntityIdentity>,
 }
 
 /// One concrete level of an identity. A handle owns the typed keys of its
@@ -35,7 +35,7 @@ pub(crate) struct EntityPayload {
 pub struct EntityIdentity {
     relation: usize,
     values: Box<[IdentityValue]>,
-    within: Option<Rc<Self>>,
+    within: Option<Arc<Self>>,
 }
 
 impl EntityIdentity {
@@ -227,7 +227,7 @@ fn named_handle(
                         .relation(n.relation().__meta())
                         .map_err(io::Error::other)?;
                     let index = rt.named(n).map_err(io::Error::other)?;
-                    Rc::new(EntityIdentity {
+                    Arc::new(EntityIdentity {
                         relation,
                         values: Box::new([IdentityValue::String(
                             rt.definitions[index].name.clone(),
@@ -243,12 +243,12 @@ fn named_handle(
                         values: Box::new([format!("{:032x}", span.trace_id()).into()]),
                         within: None,
                     };
-                    Rc::new(EntityIdentity {
+                    Arc::new(EntityIdentity {
                         relation: rt
                             .relation(schema::span_start.__meta())
                             .map_err(io::Error::other)?,
                         values: Box::new([format!("{:016x}", span.span_id()).into()]),
-                        within: Some(Rc::new(trace)),
+                        within: Some(Arc::new(trace)),
                     })
                 }
             };
@@ -336,8 +336,8 @@ impl EntityHandle {
         Ok(Self {
             id,
             relation: identity.relation,
-            payload: Rc::new(EntityPayload {
-                identity: Rc::new(identity),
+            payload: Arc::new(EntityPayload {
+                identity: Arc::new(identity),
                 fragment: sprintr_message::definition_fragment(&key),
                 key,
                 member: member.into(),

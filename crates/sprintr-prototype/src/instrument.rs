@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::{Span, SpanOwner};
+use crate::{EntityContext, Span, SpanOwner};
 use pin_project_lite::pin_project;
 use std::{
     future::Future,
@@ -28,8 +28,15 @@ impl Activate for SpanOwner {
     }
 }
 
-/// Run a future in a span on any executor. Use `span.into_owner()` to allow
-/// a `Send` future to migrate without transferring thread-local baggage.
+impl private::Sealed for EntityContext {}
+impl Activate for EntityContext {
+    fn activate<R>(&self, f: impl FnOnce() -> R) -> R {
+        self.in_scope(f)
+    }
+}
+
+/// Scope every poll and cancellation to a span or a role binding. Passing a
+/// `Span` carries its captured context; `SpanOwner` uses the worker's baggage.
 pub trait Instrument: Future + Sized {
     fn instrument<O: Activate>(self, owner: O) -> Instrumented<Self, O> {
         Instrumented {
