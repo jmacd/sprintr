@@ -196,6 +196,15 @@ GUID, scope name, record-count and payload-byte budgets, and a callback that
 accepts or rejects a sealed batch as a unit. Call `flush()` to observe delivery
 errors; after a callback rejection the same batch is available for retry.
 
+An application with worker threads can call `Logger::start_process()` instead
+of installing a scoped logger on each worker. The threads share one OTAP
+output and its first-use definitions. Instrument spawned futures with
+`future.instrument(span.into_owner())` to carry their span identity; selecting
+an output does not select a parent span. After joining the workers, call the
+returned handle's `finish()` to flush and report rejected records. For local
+Parquet output, the `recording` feature exposes `recording::create_tables` and
+`recording::write_partition`; publish the staging directory after `finish()`.
+
 ### Browse a recording larger than the query memory budget
 
 `sprintr-serve` opens **closed, partitioned Parquet** on the local machine.

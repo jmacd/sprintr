@@ -700,6 +700,10 @@ pub mod __private {
         if super::CURRENT.is_set() {
             return super::CURRENT.with(|dispatch| dispatch(statement, stack, arguments));
         }
+        #[cfg(feature = "otap")]
+        if let Some(output) = crate::otap::process_output() {
+            return output.write(statement, stack, arguments);
+        }
         if STDOUT_START.get().is_none() {
             return unstarted(statement, arguments);
         }

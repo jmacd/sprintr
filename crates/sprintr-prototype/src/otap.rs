@@ -24,6 +24,10 @@ use std::{
 pub const DEFINITION_NAMESPACE: &str = "defs";
 pub use sprintr_message::{OTAP_ARG_PREFIX, otap_arg_key};
 
+mod process;
+pub use process::ProcessRecording;
+pub(crate) use process::process_output;
+
 /// One OTAP map-valued attribute per definition. Keys and CBOR values share
 /// the same bounded staging buffer as the other fields of this record.
 #[derive(Clone, Copy)]
