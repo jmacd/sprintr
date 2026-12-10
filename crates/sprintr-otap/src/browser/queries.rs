@@ -28,6 +28,8 @@ pub struct Selection {
     pub(super) chart: Option<String>,
     pub(super) pick: Option<String>,
     pub(super) mark: Option<String>,
+    #[serde(default)]
+    pub(super) canvas: bool,
     x0: Option<i64>,
     x1: Option<i64>,
     y0: Option<i64>,
@@ -384,6 +386,45 @@ impl Recording {
         )
     }
 
+    pub(super) async fn map_bars(
+        &self,
+        trace: &str,
+        q: &Selection,
+        window: super::trace_map::Window,
+        limit: usize,
+    ) -> io::Result<Vec<Value>> {
+        let mut b = Bind::default();
+        let id = b.text(trace);
+        let filter = q.filter(&mut b)?;
+        let (matches, hit) = if b.0.len() > 1 {
+            (
+                format!(
+                    "LEFT JOIN (SELECT DISTINCT r.span_id FROM records r WHERE r.trace_id={id} AND {filter}) m ON m.span_id=p.span_id"
+                ),
+                "m.span_id IS NOT NULL",
+            )
+        } else {
+            (String::new(), "false")
+        };
+        let (labels, label) = if let Some(role) = &q.label_role {
+            let role = b.text(role);
+            (
+                format!(
+                    "LEFT JOIN chart_labels l ON l.trace_id=p.trace_id AND l.span_id=p.span_id AND l.role={role}"
+                ),
+                "l.label",
+            )
+        } else {
+            (String::new(), "cast(NULL AS VARCHAR)")
+        };
+        self.rows(&format!("SELECT span_id,lo,hi,lane,timed,name,start_record,end_record,context_label,matched FROM (
+            SELECT p.lane AS ordinal,p.span_id,cast(p.x0 AS VARCHAR) AS lo,cast(p.x1 AS VARCHAR) AS hi,
+            cast(p.lane AS VARCHAR) AS lane,p.timed,c.name,c.start_record,c.end_record,{label} AS context_label,{hit} AS matched
+            FROM (SELECT * FROM chart_positions p WHERE p.trace_id={id} AND {} ORDER BY lane LIMIT {limit}) p
+            JOIN chart_spans c ON c.trace_id=p.trace_id AND c.span_id=p.span_id
+            {matches} {labels}) bars ORDER BY ordinal",window.predicate()),b.0).await
+    }
+
     pub async fn waterfall(&self, q: Selection) -> io::Result<Value> {
         let trace = super::trace_map::trace_id(q.chart.as_deref().unwrap_or(""))?;
         let world = self.map_extent(trace).await?;
@@ -410,12 +451,7 @@ impl Recording {
             _ => return Err(invalid("incomplete waterfall cursor")),
         };
         const CHART_PAGE: usize = 128;
-        let roles = self
-            .rows(
-                "SELECT DISTINCT role FROM chart_labels WHERE trace_id=$1 ORDER BY role",
-                vec![trace.to_owned().into()],
-            )
-            .await?;
+        let roles = self.chart_roles(trace).await?;
         let (label, labels_join) = if let Some(role) = q.label_role.as_deref() {
             let role = b.text(role);
             (
@@ -435,7 +471,7 @@ impl Recording {
         let more = rows.len() > CHART_PAGE;
         rows.truncate(CHART_PAGE);
         Ok(
-            json!({"rows":rows,"more":more,"extent":world.extent(),"trace":trace,"label_roles":roles}),
+            json!({"rows":rows,"more":more,"extent":world.extent(),"trace":trace,"label_roles":roles,"window":window.unwrap_or(world).json()}),
         )
     }
 

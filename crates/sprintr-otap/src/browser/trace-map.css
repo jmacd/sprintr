@@ -1,0 +1,33 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+.waterfall-view main { padding: .5rem 1rem; }
+.waterfall-view fieldset { margin: 0 0 .4rem; padding: 0 .5rem .35rem; }
+.waterfall-view .panes { grid-template-columns: minmax(0,1fr) clamp(16rem,23vw,25rem); }
+.waterfall-view:not(.has-record) .panes { grid-template-columns: minmax(0,1fr); }
+.waterfall-view:not(.has-record) aside { display: none; }
+.waterfall-view aside { max-height: 85dvh; overflow: auto; }
+.trace-workspace { background: var(--panel); min-width: 0; }
+.trace-workspace:fullscreen { padding: .75rem; display: flex; flex-direction: column; }
+.map-tools { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem; margin: .4rem 0; }
+.map-tools button { font: inherit; padding: .2rem .55rem; }
+.map-role { display: flex; align-items: center; gap: .25rem; }
+.map-role[hidden] { display: none; }
+.trace-ruler { color: var(--muted); font: .8rem ui-monospace,monospace; padding: .2rem; }
+.trace-scroll { overflow: auto; width: 100%; height: max(45vh,calc(100dvh - 19rem)); min-height: 12rem; overscroll-behavior: contain; background: var(--tint); border: 1px solid var(--line); }
+.trace-workspace:fullscreen .trace-scroll { flex: 1; }
+.trace-scroll:focus-visible { outline: 2px solid var(--accent); }
+.trace-map { display: block; max-width: none; fill: var(--muted); touch-action: none; user-select: none; cursor: grab; }
+.trace-map.grabbing { cursor: grabbing; }
+.trace-map text { font: 12px system-ui,sans-serif; fill: var(--ink); stroke: var(--tint); stroke-width: 3px; paint-order: stroke; }
+.canvas-hit { fill: var(--accent); }
+.canvas-hit text { font-weight: bold; }
+.canvas-paper { fill: var(--tint); }
+.trace-locator { width: 100%; height: 1.7rem; display: block; background:var(--paper); cursor: crosshair; }
+.canvas-overlay { pointer-events: none; }
+.map-guide { stroke: var(--ink); stroke-dasharray: 3 4; opacity: .65; }
+.map-picked { fill: #ffb000; stroke: var(--ink); stroke-width: 1.5; }
+.map-marker { stroke: #b34a12; stroke-width: 2; stroke-dasharray: 6 3; }
+.map-box { stroke: var(--accent); fill: var(--accent); fill-opacity: .17; }
+.map-selected-row { outline: 2px solid var(--ink); outline-offset: -2px; }
+.map-selection { font-weight: 650; overflow-wrap: anywhere; margin: .25rem 0; }
+.canvas-status { margin: .25rem 0; }
+@media (max-width: 55rem) { .waterfall-view .panes { grid-template-columns: minmax(0,1fr); } }

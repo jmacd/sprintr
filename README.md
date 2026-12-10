@@ -320,17 +320,19 @@ at span start. The role's target span supplies the label, and the original
 span name remains alongside it. Rows without that role keep their own name;
 switching labels preserves the bars, filters and time scale.
 
-The SVG map above the list covers the whole trace, including spans on other
-pages. Time runs horizontally; rows are ordered by start time. Opening the
-waterfall from a log marks its span and the exact event time. Drag a rectangle
-to zoom in both axes, Ctrl-scroll to zoom at the pointer, Shift-drag to pan,
-or use the labeled controls. A locator shows the current window and selection
-within the whole trace when zoomed. **Zoom to
-selected span** brings its neighborhood into the detail list; **Whole trace**
-restores the overview. Selection and zoom travel in the URL and browser history.
-Above 1,024 spans in a window the map shows occupancy density rather than
-downloading every span. The selected span remains a separate overlay; zooming
-into a sparse region reveals individual bars.
+The waterfall opens on a large scrollable SVG canvas, with readable rows
+ordered by start time. Opening from a log centers its span and marks the
+event time. Scroll in either direction or drag to pan; pinch or Ctrl-scroll
+to zoom at the pointer. **Full screen** expands the workspace. Click the
+locator strip to jump across the trace, **Whole trace** to fit every row, or
+**Zoom to selected span** to return to the selection. Click a labeled bar to
+inspect its record, or choose **Span timeline** to explore its events.
+**List spans in this window** opens the paged text view separately.
+
+The URL preserves the viewport on reload or sharing. Scrolling and zooming
+move the canvas immediately and don't add browser history entries. Dense
+regions show occupancy until individual bars can be loaded; the selection
+and timestamp remain independent of that detail level.
 
 ## An RPC exchange as OTAP Parquet
 

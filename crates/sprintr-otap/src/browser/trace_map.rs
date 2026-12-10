@@ -44,7 +44,7 @@ pub(super) struct Window {
 }
 
 impl Window {
-    fn json(self) -> Value {
+    pub(super) fn json(self) -> Value {
         json!({"lo":self.lo.to_string(),"hi":self.hi.to_string(),"first":self.first.to_string(),"end":self.end.to_string()})
     }
     pub(super) fn extent(self) -> Value {
@@ -83,6 +83,14 @@ impl Viewport {
 }
 
 impl Recording {
+    pub(super) async fn chart_roles(&self, trace: &str) -> io::Result<Vec<Value>> {
+        self.rows(
+            "SELECT DISTINCT role FROM chart_labels WHERE trace_id=$1 ORDER BY role",
+            vec![trace.into()],
+        )
+        .await
+    }
+
     pub(super) async fn map_extent(&self, trace: &str) -> io::Result<Window> {
         let rows=self.rows("SELECT min(first_seen) AS lo,max(last_seen) AS hi,count(*) AS n FROM chart_positions WHERE trace_id=$1",vec![trace.into()]).await?;
         let row = &rows[0];
@@ -107,7 +115,12 @@ impl Recording {
     pub(super) async fn trace_map(&self, q: super::queries::Selection) -> io::Result<Value> {
         let trace = trace_id(q.chart.as_deref().unwrap_or(""))?;
         let world = self.map_extent(trace).await?;
-        let window = q.viewport().resolve(world)?.unwrap_or(world);
+        let initial = q.viewport().resolve(world)?;
+        let window = if q.canvas {
+            world
+        } else {
+            initial.unwrap_or(world)
+        };
         let mark = if let Some(addr) = &q.mark {
             let addr = addr
                 .parse::<sprintr_prototype::GlobalRecordRef>()
@@ -132,8 +145,7 @@ impl Recording {
             None
         };
         let pred = window.predicate();
-        let rows=self.rows(&format!("SELECT span_id,cast(x0 AS VARCHAR) AS lo,cast(x1 AS VARCHAR) AS hi,cast(lane AS VARCHAR) AS lane,timed
-            FROM chart_positions p WHERE trace_id=$1 AND {pred} ORDER BY lane LIMIT {}",EXACT+1),vec![trace.into()]).await?;
+        let rows = self.map_bars(trace, &q, window, EXACT + 1).await?;
         let geometry = if rows.len() <= EXACT {
             json!({"bars":rows})
         } else {
@@ -181,8 +193,11 @@ impl Recording {
             }
             json!({"density":grid})
         };
-        Ok(
-            json!({"world":world.json(),"window":window.json(),"geometry":geometry,"picked":picked,"mark_ns":mark.and_then(|v|v["time_ns"].as_str().map(str::to_owned))}),
-        )
+        let mut map = json!({"world":world.json(),"window":window.json(),"geometry":geometry,"picked":picked,"mark_ns":mark.and_then(|v|v["time_ns"].as_str().map(str::to_owned))});
+        if q.canvas {
+            map["initial"] = json!(initial.map(Window::json));
+            map["label_roles"] = json!(self.chart_roles(trace).await?);
+        }
+        Ok(map)
     }
 }

@@ -135,7 +135,11 @@ async fn main() -> io::Result<()> {
             get(|| async {
                 (
                     [("content-type", "text/css")],
-                    include_str!("../../../sprintr-cli/browser/style.css"),
+                    concat!(
+                        include_str!("../../../sprintr-cli/browser/style.css"),
+                        "\n",
+                        include_str!("trace-map.css")
+                    ),
                 )
                     .into_response()
             }),

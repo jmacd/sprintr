@@ -618,6 +618,17 @@ mod tests {
         let bars = zoom["geometry"]["bars"].as_array().unwrap();
         assert_eq!(bars.len(), 6);
         assert_eq!(bars[5]["span_id"], span);
+        assert_eq!(bars[0]["name"], "work");
+        assert_eq!(bars[0]["matched"], false);
+        db.ddl(&format!("CREATE VIEW records AS SELECT '{trace}' AS trace_id,'{span}' AS span_id,'worker' AS guid")).await.unwrap();
+        let selected =
+            map(json!({"chart":trace,"guid":"worker","x0":1500,"x1":1700,"y0":1020,"y1":1026}))
+                .await
+                .unwrap();
+        let selected = selected["geometry"]["bars"].as_array().unwrap();
+        assert_eq!(selected.len(), 6);
+        assert_eq!(selected.iter().filter(|b| b["matched"] == true).count(), 1);
+        assert_eq!(selected[5]["matched"], true);
         assert!(map(json!({"chart":trace,"x1":1700})).await.is_err());
     }
 
