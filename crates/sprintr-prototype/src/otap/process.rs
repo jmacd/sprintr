@@ -10,7 +10,7 @@ use std::{
 pub(crate) trait ProcessOutput: Send + Sync {
     fn write(
         &self,
-        stmt: &'static Statement,
+        stmt: &Statement,
         stack: io::Result<&[u64]>,
         args: EventArgs<'_>,
     ) -> io::Result<Option<RecordAddress>>;
@@ -19,6 +19,12 @@ pub(crate) trait ProcessOutput: Send + Sync {
 
 static OUTPUT: OnceLock<Box<dyn ProcessOutput>> = OnceLock::new();
 scoped_tls_hkt::scoped_thread_local!(static WRITING: ());
+
+/// External log adapters must not feed the process writer's own sink diagnostics
+/// back into the same writer. Other threads and ordinary application events are unaffected.
+pub fn is_writing() -> bool {
+    WRITING.is_set()
+}
 
 pub(crate) fn process_output() -> Option<&'static dyn ProcessOutput> {
     OUTPUT.get().map(Box::as_ref)
@@ -32,7 +38,7 @@ struct Writer<S: Sink> {
 impl<S: Sink + Send> ProcessOutput for Mutex<Option<Writer<S>>> {
     fn write(
         &self,
-        stmt: &'static Statement,
+        stmt: &Statement,
         stack: io::Result<&[u64]>,
         args: EventArgs<'_>,
     ) -> io::Result<Option<RecordAddress>> {

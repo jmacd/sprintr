@@ -111,6 +111,7 @@ pub enum SlotCapture {
 
 fn source(module: &str, loc: &Location<'_>) -> StatementSource {
     StatementSource {
+        target: None,
         module: module.into(),
         file: loc.file().into(),
         line: loc.line(),

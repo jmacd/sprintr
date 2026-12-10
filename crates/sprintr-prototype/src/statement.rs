@@ -15,7 +15,7 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 /// Compiler-generated anonymous entity, unique to a macro callsite.
 #[doc(hidden)]
 pub struct Statement {
-    encoded: &'static [u8],
+    encoded: Cow<'static, [u8]>,
     #[cfg(feature = "otap")]
     pub(crate) arg_keys: &'static [&'static str],
     attributes: &'static [&'static RelationMeta],
@@ -182,7 +182,7 @@ impl Statement {
         _arg_keys: &'static [&'static str],
     ) -> Self {
         Self {
-            encoded,
+            encoded: Cow::Borrowed(encoded),
             #[cfg(feature = "otap")]
             arg_keys: _arg_keys,
             attributes,
@@ -250,14 +250,24 @@ impl Statement {
             names.push(name);
         }
         let template = if renamed {
-            Cow::Owned(rename(self.encoded, attrs, &names)?)
+            Cow::Owned(rename(&self.encoded, attrs, &names)?)
         } else {
-            Cow::Borrowed(self.encoded)
+            self.encoded.clone()
         };
         Ok(StatementDescription {
             template,
             definitions: definitions.into_boxed_slice(),
         })
+    }
+
+    #[cfg(feature = "log-bridge")]
+    pub(super) fn imported(
+        template: StatementTemplate,
+        level: &'static [&'static Named],
+    ) -> io::Result<Self> {
+        let mut stmt = Self::new(&[], &[], level, &["args.0"]);
+        stmt.encoded = Cow::Owned(serde_json::to_vec(&template).map_err(crate::json_error)?);
+        Ok(stmt)
     }
 }
 

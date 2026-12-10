@@ -75,6 +75,8 @@ impl Columns {
         self.logs.scope.append_name(Some(scope.as_bytes()));
         self.logs.scope.append_dropped_attributes_count(0);
         let severity = row.severity.map(|s| match s {
+            Severity::Trace => (1, "TRACE"),
+            Severity::Debug => (5, "DEBUG"),
             Severity::Info => (9, "INFO"),
             Severity::Warn => (13, "WARN"),
             Severity::Error => (17, "ERROR"),

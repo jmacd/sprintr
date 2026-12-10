@@ -53,6 +53,9 @@ pub use structured::{StructuredValue, ValueWriter};
 
 pub use stack::{DEFAULT_STACK_DEPTH, MAX_STACK_DEPTH, set_stack_limit};
 
+#[cfg(feature = "log-bridge")]
+pub mod log_bridge;
+
 #[doc(hidden)]
 pub use sprintr_prototype_macros::{
     attributes as __attributes, entities as __entities, exception as __exception,
@@ -379,7 +382,7 @@ impl<W: Write, B: RecordBuffer> Logger<W, B> {
 
     fn write_compiled(
         &mut self,
-        statement: &'static Statement,
+        statement: &Statement,
         stack: io::Result<&[u64]>,
         arguments: EventArgs<'_>,
     ) -> io::Result<Option<RecordAddress>> {
@@ -436,10 +439,7 @@ fn startup_result(result: &io::Result<()>) -> io::Result<()> {
         .map_err(|e| io::Error::new(e.kind(), e.to_string()))
 }
 
-fn unstarted(
-    statement: &'static Statement,
-    args: EventArgs<'_>,
-) -> io::Result<Option<RecordAddress>> {
+fn unstarted(statement: &Statement, args: EventArgs<'_>) -> io::Result<Option<RecordAddress>> {
     use std::cell::RefCell;
     thread_local! { static FALLBACK: RefCell<()> = const { RefCell::new(()) }; }
     FALLBACK
@@ -471,7 +471,7 @@ fn unstarted(
         .map_err(|_| io::Error::other("pre-start logging unavailable"))?
 }
 
-type Dispatch<'scope> = dyn Fn(&'static Statement, io::Result<&[u64]>, EventArgs<'_>) -> io::Result<Option<RecordAddress>>
+type Dispatch<'scope> = dyn Fn(&Statement, io::Result<&[u64]>, EventArgs<'_>) -> io::Result<Option<RecordAddress>>
     + 'scope;
 scoped_tls_hkt::scoped_thread_local!(static CURRENT: for<'a> &'a Dispatch<'a>);
 
@@ -649,7 +649,7 @@ pub mod __private {
     }
 
     pub fn write_event(
-        statement: &'static Statement,
+        statement: &Statement,
         stack: io::Result<&[u64]>,
         arguments: &[BorrowedArgument<'_>],
         encoding: Option<&crate::OtelEncoding>,
@@ -693,7 +693,7 @@ pub mod __private {
     }
 
     pub(super) fn dispatch(
-        statement: &'static Statement,
+        statement: &Statement,
         stack: io::Result<&[u64]>,
         arguments: super::EventArgs<'_>,
     ) -> io::Result<Option<RecordAddress>> {

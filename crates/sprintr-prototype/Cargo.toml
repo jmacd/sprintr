@@ -10,8 +10,10 @@ publish = false
 
 [features]
 otap = ["dep:serde_cbor"]
+log-bridge = ["dep:log"]
 
 [dependencies]
+log = { version = "0.4", optional = true }
 backtrace = "0.3"
 base64 = "0.22"
 blazesym = { version = "0.2.7", default-features = false, features = ["gsym", "demangle"] }

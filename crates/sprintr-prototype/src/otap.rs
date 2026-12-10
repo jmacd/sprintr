@@ -26,8 +26,8 @@ pub const CONTEXT_NAMESPACE: &str = "context";
 pub use sprintr_message::{OTAP_ARG_PREFIX, otap_arg_key};
 
 mod process;
-pub use process::ProcessRecording;
 pub(crate) use process::process_output;
+pub use process::{ProcessRecording, is_writing};
 
 #[derive(Serialize)]
 struct Reference<'a, T: ?Sized> {
@@ -227,6 +227,8 @@ impl LogRow<'_> {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Severity {
+    Trace,
+    Debug,
     Info,
     Warn,
     Error,
@@ -251,6 +253,8 @@ impl Layout {
         let template: StatementTemplate =
             serde_json::from_slice(&stmt.template).map_err(|e| e.to_string())?;
         let severity = match template.attrs.get("log.level").map(String::as_str) {
+            Some("TRACE") => Some(Severity::Trace),
+            Some("DEBUG") => Some(Severity::Debug),
             Some("INFO") => Some(Severity::Info),
             Some("WARN") => Some(Severity::Warn),
             Some("ERROR") => Some(Severity::Error),
@@ -336,7 +340,7 @@ impl<S: Sink> Logger<S> {
 
     fn write(
         &mut self,
-        stmt: &'static Statement,
+        stmt: &Statement,
         stack: &[u64],
         args: EventArgs<'_>,
     ) -> io::Result<RecordAddress> {
@@ -346,7 +350,7 @@ impl<S: Sink> Logger<S> {
     fn write_scoped(
         &mut self,
         cx: &crate::Context,
-        stmt: &'static Statement,
+        stmt: &Statement,
         stack: &[u64],
         args: EventArgs<'_>,
     ) -> io::Result<RecordAddress> {
