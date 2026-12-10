@@ -6,6 +6,7 @@ mod pivots;
 mod queries;
 mod recording;
 mod span_query;
+mod trace_map;
 
 use axum::{
     Json, Router,
@@ -48,12 +49,20 @@ struct App {
 
 type Reply = Result<Json<Value>, (StatusCode, String)>;
 async fn run(app: App, request: impl Future<Output = io::Result<Value>>) -> Reply {
-    let _permit = app.requests.try_acquire().map_err(|_| {
-        (
-            StatusCode::TOO_MANY_REQUESTS,
-            "Query in progress; retry shortly".into(),
-        )
-    })?;
+    let _permit = tokio::time::timeout(std::time::Duration::from_secs(5), app.requests.acquire())
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                "Query in progress; retry shortly".into(),
+            )
+        })?
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Reader is shutting down".into(),
+            )
+        })?;
     request.await.map(Json).map_err(|e| {
         (
             match e.kind() {
@@ -82,6 +91,10 @@ async fn spans(State(app): State<App>, Query(q): Query<Selection>) -> Reply {
 
 async fn waterfall(State(app): State<App>, Query(q): Query<Selection>) -> Reply {
     run(app.clone(), app.recording.waterfall(q)).await
+}
+
+async fn trace_map(State(app): State<App>, Query(q): Query<Selection>) -> Reply {
+    run(app.clone(), app.recording.trace_map(q)).await
 }
 
 #[tokio::main]
@@ -131,6 +144,17 @@ async fn main() -> io::Result<()> {
         .route("/api/frequency", get(frequency))
         .route("/api/spans", get(spans))
         .route("/api/waterfall", get(waterfall))
+        .route("/api/trace-map", get(trace_map))
+        .route(
+            "/trace-map.js",
+            get(|| async {
+                (
+                    [("content-type", "text/javascript")],
+                    include_str!("trace-map.js"),
+                )
+                    .into_response()
+            }),
+        )
         .route("/api/record", get(detail))
         .with_state(app)
         .layer(middleware::from_fn(

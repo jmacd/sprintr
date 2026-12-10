@@ -25,7 +25,13 @@ pub struct Selection {
     attr: Option<String>,
     slot: Option<usize>,
     val: Option<String>,
-    chart: Option<String>,
+    pub(super) chart: Option<String>,
+    pub(super) pick: Option<String>,
+    pub(super) mark: Option<String>,
+    x0: Option<i64>,
+    x1: Option<i64>,
+    y0: Option<i64>,
+    y1: Option<i64>,
     label_role: Option<String>,
     after_span: Option<String>,
     prefix: Option<String>,
@@ -64,6 +70,15 @@ impl Bind {
 }
 
 impl Selection {
+    pub(super) fn viewport(&self) -> super::trace_map::Viewport {
+        super::trace_map::Viewport {
+            x0: self.x0,
+            x1: self.x1,
+            y0: self.y0,
+            y1: self.y1,
+        }
+    }
+
     fn record_filter(&self, b: &mut Bind) -> String {
         let mut clauses = vec!["true".to_owned()];
         for (expr, v) in [
@@ -370,27 +385,16 @@ impl Recording {
     }
 
     pub async fn waterfall(&self, q: Selection) -> io::Result<Value> {
-        let trace = q
-            .chart
-            .as_deref()
-            .filter(|s| {
-                s.len() == 32
-                    && s.bytes()
-                        .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-            })
-            .ok_or_else(|| invalid("waterfall requires a trace ID"))?;
-        // Compute the scale from the whole trace, not just the matches or the current page.
-        let extent = self
-            .rows(
-                "SELECT cast(min(least(t0,t1)) AS VARCHAR) AS lo,
-            cast(max(greatest(t0,t1)) AS VARCHAR) AS hi,cast(count(*) AS VARCHAR) AS spans
-            FROM chart_spans WHERE trace_id=$1",
-                vec![trace.to_owned().into()],
-            )
-            .await?;
-        if extent[0]["spans"] == "0" {
-            return Err(io::Error::new(io::ErrorKind::NotFound, "trace not present"));
-        }
+        let trace = super::trace_map::trace_id(q.chart.as_deref().unwrap_or(""))?;
+        let world = self.map_extent(trace).await?;
+        let window = q.viewport().resolve(world)?;
+        let (positions, visible) = match window {
+            Some(w) => (
+                "JOIN chart_positions p ON c.trace_id=p.trace_id AND c.span_id=p.span_id",
+                format!("AND {}", w.predicate()),
+            ),
+            None => ("", "".into()),
+        };
         let mut b = Bind::default();
         let id = b.text(trace);
         let filter = q.filter(&mut b)?;
@@ -425,12 +429,14 @@ impl Recording {
         };
         let mut rows=self.rows(&format!("WITH matches AS (
             SELECT r.span_id,count(*) AS n FROM records r WHERE r.trace_id={id} AND {filter} GROUP BY r.span_id)
-            SELECT {SPAN_FIELDS},{label} AS context_label FROM chart_spans c LEFT JOIN matches m ON c.span_id=m.span_id {labels_join}
-            WHERE c.trace_id={id} {seek} ORDER BY coalesce(c.t0,c.t1,9223372036854775807),c.span_id
+            SELECT {SPAN_FIELDS},{label} AS context_label FROM chart_spans c {positions} LEFT JOIN matches m ON c.span_id=m.span_id {labels_join}
+            WHERE c.trace_id={id} {visible} {seek} ORDER BY coalesce(c.t0,c.t1,9223372036854775807),c.span_id
             LIMIT {}",CHART_PAGE+1),b.0).await?;
         let more = rows.len() > CHART_PAGE;
         rows.truncate(CHART_PAGE);
-        Ok(json!({"rows":rows,"more":more,"extent":extent[0],"trace":trace,"label_roles":roles}))
+        Ok(
+            json!({"rows":rows,"more":more,"extent":world.extent(),"trace":trace,"label_roles":roles}),
+        )
     }
 
     pub async fn detail(&self, q: Details) -> io::Result<Value> {

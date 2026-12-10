@@ -387,6 +387,8 @@ impl Recording {
             SELECT DISTINCT r.trace_id,r.span_id,NULL,NULL,NULL,NULL,NULL,NULL,NULL,0 AS starts,0 AS ends
             FROM records r LEFT ANTI JOIN span_intervals i ON i.trace_id=r.trace_id AND i.span_id=r.span_id
             WHERE r.trace_id IS NOT NULL AND r.span_id IS NOT NULL").await?;
+        self.materialize("chart_positions", include_str!("chart_positions.sql"))
+            .await?;
         // A start record can define more than one entity. Only its actual span
         // definition can supply that span's name as the label for a role.
         self.ddl(
@@ -579,6 +581,44 @@ mod tests {
         let unresolved = links.iter().find(|r| r["target"] == missing).unwrap();
         assert!(unresolved["target_record"].is_null());
         assert_eq!(unresolved["n"], 1);
+    }
+
+    #[tokio::test]
+    async fn dense_trace_preserves_crossing_spans_and_off_page_selection() {
+        let db = Recording {
+            ctx: SessionContext::new(),
+            _scratch: tempfile::tempdir().unwrap(),
+            total: 0,
+        };
+        let trace = "abababababababababababababababab";
+        let span = "0000000000001025";
+        db.ddl(&format!(
+            "CREATE VIEW chart_positions AS SELECT '{trace}' AS trace_id,
+            lpad(cast(value AS VARCHAR),16,'0') AS span_id,value AS x0,cast(2000 AS BIGINT) AS x1,
+            value AS lane,true AS timed,value AS first_seen,cast(2000 AS BIGINT) AS last_seen
+            FROM range(1026)"
+        ))
+        .await
+        .unwrap();
+        db.ddl("CREATE VIEW chart_spans AS SELECT trace_id,span_id,'work' AS name,
+            cast(NULL AS VARCHAR) AS start_record,cast(NULL AS VARCHAR) AS end_record FROM chart_positions").await.unwrap();
+        let map = |params| db.trace_map(serde_json::from_value(params).unwrap());
+        let full = map(json!({"chart":trace,"pick":span})).await.unwrap();
+        assert_eq!(full["picked"]["lane"], "1025");
+        let bands = full["geometry"]["density"].as_array().unwrap();
+        assert_eq!(bands.len(), 48);
+        // Every span runs across the final column, including the selected one.
+        assert_eq!(
+            bands.iter().map(|b| b[127].as_i64().unwrap()).sum::<i64>(),
+            1026
+        );
+        let zoom = map(json!({"chart":trace,"pick":span,"x0":1500,"x1":1700,"y0":1020,"y1":1026}))
+            .await
+            .unwrap();
+        let bars = zoom["geometry"]["bars"].as_array().unwrap();
+        assert_eq!(bars.len(), 6);
+        assert_eq!(bars[5]["span_id"], span);
+        assert!(map(json!({"chart":trace,"x1":1700})).await.is_err());
     }
 
     #[tokio::test]
