@@ -311,28 +311,31 @@ statements, independent of slot. For an unbound argument, choose **Frequency
 statement. Removing the statement filter clears its argument filter.
 String `"1"` and integer `1` are separate values.
 
-Choose **Trace waterfall** on a result to see its parent and siblings on the
-same time scale, with matching spans highlighted. Click a bar to see that
-span's full record timeline; Back restores the attribute selection. Large
-traces page on a shared time axis; an incomplete or ambiguous span has no
-duration bar. **Label rows by** can emphasize a context role explicitly bound
-at span start. The role's target span supplies the label, and the original
-span name remains alongside it. Rows without that role keep their own name;
-switching labels preserves the bars, filters and time scale.
+Choose **Trace waterfall** to open the whole selected trace on one SVG
+canvas. Time runs down the left waterfall; spans that overlap use separate
+lanes. On the right each entity appears once, grouped by its recorded type.
+Event markers and definitions recorded at the same time share a vertical
+coordinate. Simultaneous definitions spread horizontally within their type.
 
-The waterfall opens on a large scrollable SVG canvas, with readable rows
-ordered by start time. Opening from a log centers its span and marks the
-event time. Scroll in either direction or drag to pan; pinch or Ctrl-scroll
-to zoom at the pointer. **Full screen** expands the workspace. Click the
-locator strip to jump across the trace, **Whole trace** to fit every row, or
-**Zoom to selected span** to return to the selection. Click a labeled bar to
-inspect its record, or choose **Span timeline** to explore its events.
-**List spans in this window** opens the paged text view separately.
+The line at zero marks the recorded root start, or the first trace event if
+the root definition is missing. Earlier definitions appear above it in a
+separately scaled time band. Definition time is the earliest publication in
+this recording, not necessarily creation time. A stack uses its first capture;
+unresolved targets without a timestamp occupy an explicitly undated band.
 
-The URL preserves the viewport on reload or sharing. Scrolling and zooming
-move the canvas immediately and don't add browser history entries. Dense
-regions show occupancy until individual bars can be loaded; the selection
-and timestamp remain independent of that detail level.
+Select an event or entity to highlight its incoming and outgoing edges.
+**Follow a connection** navigates either direction, including across the
+canvas. Zoom from the stack glyph to every captured caller PC in order;
+the statement node contains the source callsite. Use **Record details** for
+the underlying event or definition. Drag to pan, pinch or Ctrl-scroll to
+zoom, or use **Zoom to selection** and **Whole trace**. The URL preserves the
+selected identity and camera.
+
+**Span lanes** and **Span list** retain the earlier bounded waterfall views,
+with filters and alternate role labels. The entity canvas pages the trace's
+graph facts into the browser; it retains the graph for local navigation.
+Use span lanes to explore a recording too large to hold that graph in browser
+memory.
 
 ## An RPC exchange as OTAP Parquet
 

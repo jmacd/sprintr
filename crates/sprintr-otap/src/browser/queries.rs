@@ -226,7 +226,7 @@ impl Recording {
         )
     }
 
-    async fn add_messages(&self, rows: &mut [Value]) -> io::Result<()> {
+    pub(super) async fn add_messages(&self, rows: &mut [Value]) -> io::Result<()> {
         if !rows.is_empty() {
             let mut bind = Bind::default();
             let mut tests = Vec::new();

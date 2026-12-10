@@ -2,6 +2,7 @@
 
 //! Loopback browser for a finished, partitioned sprintr OTAP logs recording.
 
+mod entity_graph;
 mod pivots;
 mod queries;
 mod recording;
@@ -97,6 +98,10 @@ async fn trace_map(State(app): State<App>, Query(q): Query<Selection>) -> Reply 
     run(app.clone(), app.recording.trace_map(q)).await
 }
 
+async fn entity_graph(State(app): State<App>, Query(q): Query<entity_graph::GraphQuery>) -> Reply {
+    run(app.clone(), app.recording.entity_graph(q)).await
+}
+
 #[tokio::main]
 async fn main() -> io::Result<()> {
     let o = Options::parse();
@@ -149,6 +154,17 @@ async fn main() -> io::Result<()> {
         .route("/api/spans", get(spans))
         .route("/api/waterfall", get(waterfall))
         .route("/api/trace-map", get(trace_map))
+        .route("/api/entity-graph", get(entity_graph))
+        .route(
+            "/entity-graph.js",
+            get(|| async {
+                (
+                    [("content-type", "text/javascript")],
+                    include_str!("entity-graph.js"),
+                )
+                    .into_response()
+            }),
+        )
         .route(
             "/trace-map.js",
             get(|| async {

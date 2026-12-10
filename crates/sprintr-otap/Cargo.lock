@@ -4480,6 +4480,7 @@ dependencies = [
  "clap",
  "datafusion",
  "getrandom 0.3.4",
+ "hex",
  "otel-arrow-dfe-core-nodes",
  "otel-arrow-dfe-pdata",
  "parquet",

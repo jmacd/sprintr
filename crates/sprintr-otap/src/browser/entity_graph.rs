@@ -1,0 +1,100 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Keyset-paged facts for the vertical trace canvas. Schema and stack payloads
+//! travel once per identity, never once per occurrence.
+
+use super::{recording::Recording, trace_map::trace_id};
+use datafusion::common::ScalarValue;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::io;
+
+const PAGE: usize = 1024;
+#[derive(Deserialize)]
+pub(super) struct GraphQuery {
+    chart: String,
+    layer: String,
+    after: Option<String>,
+    after_field: Option<String>,
+    addresses: Option<String>,
+}
+
+impl Recording {
+    pub(super) async fn entity_graph(&self, q: GraphQuery) -> io::Result<Value> {
+        let trace = trace_id(&q.chart)?;
+        if q.layer == "messages" {
+            let addresses: Vec<String> =
+                serde_json::from_str(q.addresses.as_deref().unwrap_or("[]"))
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            if addresses.is_empty() || addresses.len() > 32 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "expected 1 to 32 event addresses",
+                ));
+            }
+            let mut args = vec![ScalarValue::from(trace)];
+            for addr in addresses {
+                args.push(
+                    addr.parse::<sprintr_prototype::GlobalRecordRef>()
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?
+                        .to_string()
+                        .into(),
+                );
+            }
+            let slots = (2..=args.len())
+                .map(|i| format!("${i}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let mut rows=self.rows(&format!("SELECT r.part,r.rid,r.address,cast(r.stmt AS VARCHAR) AS stmt,
+                substr(s.template,1,4096) AS template,length(s.template)>4096 AS template_shortened FROM graph_events r
+                LEFT JOIN statements s ON r.guid=s.guid AND s.field=concat('defs.log.statement:',cast(r.stmt AS VARCHAR))
+                WHERE r.trace_id=$1 AND r.address IN ({slots})"),args).await?;
+            self.add_messages(&mut rows).await?;
+            return Ok(json!({"rows":rows,"more":false}));
+        }
+        let after = q.after.as_deref().unwrap_or("");
+        let second = q.after_field.as_deref().unwrap_or("");
+        let (sql,fields)=match q.layer.as_str(){
+            "events"=>("SELECT address,cast(ts AS VARCHAR) AS time_ns,span_id,guid,cast(tid AS VARCHAR) AS thread,
+                cast(stmt AS VARCHAR) AS stmt,cast(stack_id AS VARCHAR) AS stack FROM graph_events
+                WHERE trace_id=$1 AND address>$2 ORDER BY address",false),
+            "links"=>("SELECT x.source AS address,x.field,x.target,x.target_record,r.guid,cast(t.ts AS VARCHAR) AS target_time,
+                coalesce(b.name,x.field) AS role FROM refs x JOIN graph_events r ON x.source=r.address
+                LEFT JOIN records t ON t.address=x.target_record
+                LEFT JOIN bindings b ON b.guid=r.guid AND b.field=concat('defs.log.statement:',cast(r.stmt AS VARCHAR))
+                    AND b.slot=x.field AND b.arg_label IS NULL
+                WHERE r.trace_id=$1 AND (x.source>$2 OR (x.source=$2 AND x.field>$3))
+                ORDER BY x.source,x.field",true),
+            "definitions"=>("SELECT d.origin AS address,d.field,d.guid,cast(r.ts AS VARCHAR) AS time_ns,sprintr_json(a.raw) AS body
+                FROM definitions d JOIN records r ON d.origin=r.address JOIN attrs a ON a.part=r.part AND a.rid=r.rid AND a.key=d.field
+                WHERE (d.guid IN (SELECT DISTINCT guid FROM graph_events WHERE trace_id=$1)
+                  OR d.origin IN (SELECT x.target_record FROM refs x JOIN graph_events e ON x.source=e.address WHERE e.trace_id=$1))
+                AND (d.origin>$2 OR (d.origin=$2 AND d.field>$3)) ORDER BY d.origin,d.field",true),
+            "stacks"=>("SELECT concat(s.guid,':',cast(s.id AS VARCHAR)) AS address,s.guid,cast(s.id AS VARCHAR) AS stack,cast(s.first_seen AS VARCHAR) AS time_ns,encode(s.raw,'hex') AS cbor
+                FROM graph_stack_ids s JOIN (SELECT DISTINCT guid,stack_id FROM graph_events WHERE trace_id=$1) e
+                ON e.guid=s.guid AND e.stack_id=s.id WHERE concat(s.guid,':',cast(s.id AS VARCHAR))>$2 ORDER BY address",false),
+            _=>return Err(io::Error::new(io::ErrorKind::InvalidInput,"unknown graph layer")),
+        };
+        let mut args = vec![trace.into(), after.into()];
+        if fields {
+            args.push(second.into());
+        }
+        let mut rows = self
+            .rows(&format!("{sql} LIMIT {}", PAGE + 1), args)
+            .await?;
+        let more = rows.len() > PAGE;
+        rows.truncate(PAGE);
+        if q.layer == "stacks" {
+            for row in &mut rows {
+                let raw = row["cbor"].take();
+                let hex = raw
+                    .as_str()
+                    .ok_or_else(|| io::Error::other("missing stack bytes"))?;
+                let data = hex::decode(hex).map_err(io::Error::other)?;
+                let pcs: Vec<u64> = serde_cbor::from_slice(&data).map_err(io::Error::other)?;
+                row["frames"] = json!(pcs.iter().map(|pc| format!("{pc:#x}")).collect::<Vec<_>>());
+                row.as_object_mut().expect("query row").remove("cbor");
+            }
+        }
+        Ok(json!({"rows":rows,"more":more}))
+    }
+}

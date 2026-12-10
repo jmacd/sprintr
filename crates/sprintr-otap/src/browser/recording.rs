@@ -406,6 +406,12 @@ impl Recording {
             WHERE starts_with(x.field,'context.') AND x.target_name IS NOT NULL",
         )
         .await?;
+        self.materialize("graph_stack_ids","SELECT guid,raw,first_seen,cast(row_number() OVER (PARTITION BY guid ORDER BY encode(raw,'hex') ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS BIGINT) AS id
+            FROM (SELECT r.guid,a.raw,min(r.ts) AS first_seen FROM attrs a JOIN records r ON a.part=r.part AND a.rid=r.rid
+                WHERE a.key='log.stack' GROUP BY r.guid,a.raw)").await?;
+        self.materialize("graph_events","SELECT r.part,r.rid,r.trace_id,r.span_id,r.address,r.ts,r.guid,r.tid,r.seq,r.stmt,s.id AS stack_id
+            FROM records r LEFT JOIN attrs a ON a.part=r.part AND a.rid=r.rid AND a.key='log.stack'
+            LEFT JOIN graph_stack_ids s ON s.guid=r.guid AND s.raw=a.raw WHERE r.trace_id IS NOT NULL").await?;
         Ok(())
     }
 
@@ -558,6 +564,39 @@ mod tests {
                 .await
                 .unwrap();
             let chart = &trace[0]["trace_id"];
+            let facts =
+                |layer: &str| serde_json::from_value(json!({"chart":chart,"layer":layer})).unwrap();
+            let definitions = db.entity_graph(facts("definitions")).await.unwrap();
+            let published = definitions["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| {
+                    r["field"] == format!("defs.{}", reference.key)
+                        && r["address"] == reference.origin.to_string()
+                })
+                .unwrap();
+            let events = db.entity_graph(facts("events")).await.unwrap();
+            let origin = events["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["address"] == reference.origin.to_string())
+                .unwrap();
+            assert_eq!(published["time_ns"], origin["time_ns"]);
+            let stacks = db.entity_graph(facts("stacks")).await.unwrap();
+            for event in events["rows"].as_array().unwrap() {
+                let stack = stacks["rows"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|r| r["guid"] == event["guid"] && r["stack"] == event["stack"])
+                    .unwrap();
+                assert!(
+                    stack["time_ns"].as_str().unwrap().parse::<i64>().unwrap()
+                        <= event["time_ns"].as_str().unwrap().parse::<i64>().unwrap()
+                );
+            }
             let waterfall = db
                 .waterfall(
                     serde_json::from_value(json!({"chart":chart,"label_role":"test.requested_by"}))

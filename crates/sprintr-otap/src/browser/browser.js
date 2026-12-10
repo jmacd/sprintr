@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import {traceMap} from "./trace-map.js";
+import {entityCanvas} from "./entity-graph.js";
 const $ = id => document.getElementById(id);
 function el(tag, text, cls) {
   const node = document.createElement(tag);
@@ -32,7 +33,7 @@ const recordLink = (name,s,address) => link(name,s,{focus:address,after:null});
 function pivot(s,key,value) {
   return {...cursor,view:null,chart:null,[key]:value,focus:null,after:null};
 }
-const mapState={pick:null,mark:null,x0:null,x1:null,y0:null,y1:null,layout:null};
+const mapState={pick:null,mark:null,x0:null,x1:null,y0:null,y1:null,layout:null,gz:null,gx:null,gy:null,entity:null};
 const switchView = view => ({...cursor,...mapState,view,chart:null,focus:null,after:null,prefix:null});
 const clearArg = {slot:null,slot_label:null,val:null};
 const slotName=(slot,label)=>label?`${label} (args.${slot})`:`args.${slot}`;
@@ -104,9 +105,29 @@ function spans(s,data) {
   }
   if(data.more) $("pages").append(link("Next page",s,{after_span:spanKey(data.rows.at(-1))}));
 }
-function waterfall(s,data,signal) {
+async function waterfall(s,data,signal) {
   const list=$("rows"), query=new URLSearchParams(s);
   const current=()=>new URLSearchParams(location.hash.slice(1));
+  if(!s.has("layout")||s.get("layout")==="graph"){
+    const graphQuery=(extra)=>new URLSearchParams({chart:s.get("chart"),...extra});
+    const views=el("nav",undefined,"graph-views");
+    views.append(link("Span lanes",s,{layout:"spans",...cursor}),link("Span list",s,{layout:"list",...cursor}));
+    list.append(views);
+    await entityCanvas(list,data,s,{
+      signal,
+      load:(layer,after,after_field)=>get("entity-graph",graphQuery({layer,...after&&{after},...after_field&&{after_field}}),signal),
+      geometry:camera=>{
+        const p=new URLSearchParams(query);p.delete("canvas");
+        for(const [k,v] of Object.entries(camera))p.set(k,v);
+        return get("trace-map",p,signal);
+      },
+      messages:addresses=>get("entity-graph",graphQuery({layer:"messages",addresses:JSON.stringify(addresses)}),signal),
+      detail:(address,abort)=>get("record",new URLSearchParams({address}),abort),
+      save:camera=>{if(!signal.aborted)history.replaceState(history.state,"",href(current(),camera));},
+      open:address=>{location.hash=href(current(),{...switchView(null),focus:address});}
+    });
+    return;
+  }
   if(s.get("layout")!=="list"){
     const save=camera=>{
       const params=current();
@@ -130,7 +151,7 @@ function waterfall(s,data,signal) {
     list.append(showList);return;
   }
   const {extent,rows}=data;
-  list.append(link("Back to canvas",s,{layout:null,...cursor}));
+  list.append(link("Entity canvas",s,{layout:null,...cursor})," · ",link("Span lanes",s,{layout:"spans",...cursor}));
   const lo=BigInt(data.window.lo), hi=BigInt(data.window.hi);
   const width=lo==null||hi==null?0n:hi-lo;
   const pct=ns=>width>0n?Math.max(0,Math.min(100,Number(ns*100000n/width)/1000)):0;
@@ -218,6 +239,7 @@ async function draw() {
   controller?.abort();controller=new AbortController();const {signal}=controller;
   const s=new URLSearchParams(location.hash.slice(1)), view=s.get("view")||"timeline";
   document.body.classList.toggle("waterfall-view",view==="waterfall");
+  document.body.classList.toggle("entity-view",view==="waterfall"&&(!s.has("layout")||s.get("layout")==="graph"));
   document.body.classList.toggle("has-record",s.has("focus"));
   for(const [id,v] of [["timeline",null],["frequency","frequency"]]){
     $(id).href=href(s,{...switchView(v),facet:s.has("attr")||s.has("slot")?"value":"attribute"});
@@ -245,10 +267,10 @@ async function draw() {
     if(canvas)query.set("canvas","true");
     const data=await get(canvas?"trace-map":view,query,signal);if(signal.aborted)return;
     if(s.has("after_time")||s.has("after_count")||s.has("after_span")) $("pages").append(link("First page",s,{...cursor,focus:null,after:null})," · ");
-    render(s,data,signal);
+    await render(s,data,signal);if(signal.aborted)return;
     if(restoreMapFocus)document.querySelector(".trace-scroll")?.focus({preventScroll:true});
     $("status").textContent=view==="waterfall"?`Trace contains ${canvas?data.world.end:data.extent.spans} spans`:`${filterKeys.some(k=>s.has(k))?`${data.matched} of `:""}${data.total} records`;
-    if(s.has("focus")){
+    if(s.has("focus")&&!document.body.classList.contains("entity-view")){
       const p=new URLSearchParams({address:s.get("focus")});if(s.has("after"))p.set("after",s.get("after"));
       try {const d=await get("record",p,signal);if(!signal.aborted)details(s,d);}
       catch(e){if(!signal.aborted)$("details").textContent=e.message;}
