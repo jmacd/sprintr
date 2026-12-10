@@ -84,6 +84,10 @@ impl Recording {
             ("sprintr_ref", &["$ref"][..]),
             ("sprintr_format", &["msg"]),
             ("sprintr_kind", &["attrs", "log.kind"]),
+            ("sprintr_target", &["source", "target"]),
+            ("sprintr_level", &["attrs", "log.level"]),
+            ("sprintr_source_file", &["source", "file"]),
+            ("sprintr_source_line", &["source", "line"]),
             ("sprintr_parent", &["parent.span_id"]),
             ("sprintr_tracestate", &["tracestate"]),
         ] {
@@ -111,6 +115,11 @@ impl Recording {
                             .flatten()
                         {
                             Some(SerializedAttributeScalarValue::Text(s)) => out.append_value(s),
+                            Some(SerializedAttributeScalarValue::Integer(n))
+                                if name == "sprintr_source_line" =>
+                            {
+                                out.append_value(n.to_string())
+                            }
                             None => out.append_null(),
                             _ => {
                                 return Err(DataFusionError::Execution(
@@ -297,9 +306,12 @@ impl Recording {
         }
         self.materialize("definitions", "SELECT r.guid,a.key AS field,r.address AS origin,
             CASE WHEN starts_with(a.key,'defs.log.statement:') THEN sprintr_format(a.raw) END AS template,
-            CASE WHEN starts_with(a.key,'defs.log.statement:') THEN sprintr_kind(a.raw) END AS kind
+            CASE WHEN starts_with(a.key,'defs.log.statement:') THEN sprintr_kind(a.raw) END AS kind,
+            CASE WHEN starts_with(a.key,'defs.log.statement:') THEN sprintr_target(a.raw) END AS target,
+            CASE WHEN starts_with(a.key,'defs.log.statement:') AND sprintr_target(a.raw) IS NOT NULL
+              THEN concat(sprintr_level(a.raw),' ',sprintr_target(a.raw),' (',sprintr_source_file(a.raw),':',sprintr_source_line(a.raw),')') END AS callsite
             FROM attrs a JOIN records r ON a.part=r.part AND a.rid=r.rid WHERE starts_with(a.key,'defs.')").await?;
-        self.materialize("statements", "SELECT guid,field,min(origin) AS origin,min(template) AS template,min(kind) AS kind
+        self.materialize("statements", "SELECT guid,field,min(origin) AS origin,min(template) AS template,min(kind) AS kind,min(target) AS target,min(callsite) AS callsite
             FROM definitions WHERE starts_with(field,'defs.log.statement:') GROUP BY guid,field ORDER BY guid,field").await?;
         if !self.rows("SELECT guid,field FROM definitions WHERE starts_with(field,'defs.log.statement:') GROUP BY guid,field
             HAVING count(template)<>count(*) OR min(template)<>max(template) OR count(DISTINCT coalesce(kind,''))>1 LIMIT 1",vec![]).await?.is_empty() {

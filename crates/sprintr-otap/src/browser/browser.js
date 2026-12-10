@@ -46,7 +46,7 @@ function timeline(s,data) {
   const last=data.rows.at(-1);
   if(data.more) $("pages").append(link("Next page",s,{after_time:last.time_ns,after_address:last.address,focus:null,after:null}));
 }
-const facets={attribute:"attr",process:"guid",thread:"thread",statement:"statement",trace:"trace",span:"span",definition:"definition",reference:"target"};
+const facets={attribute:"attr",process:"guid",thread:"thread",statement:"statement",callsite:"statement",trace:"trace",span:"span",definition:"definition",reference:"target"};
 function frequency(s,data) {
   const facet=s.get("facet")||"process", nav=el("nav",undefined,"entity-refs");
   for (const k of Object.keys(facets)) nav.append(link(k,s,{...cursor,facet:k,prefix:null}));
@@ -66,6 +66,8 @@ function frequency(s,data) {
       const label=r.positional?slotName(slot,r.label):r.value;
       node.append(link(`${label} · ${r.records} records`,s,{...switchView("frequency"),facet:"value",
         attr:r.positional?null:r.value,slot,slot_label:r.label||null,val:null}));
+    }else if(facet==="callsite"){
+      node.append(link(`${r.label} · ${r.records} records`,s,{...switchView(null),statement:r.value, ...clearArg}));
     }else if(facet==="statement"){
       const pick={...switchView("frequency"),facet:"attribute",statement:r.value};
       if(s.has("slot")&&s.get("statement")!==r.value)Object.assign(pick,clearArg);
@@ -163,6 +165,7 @@ function details(s,d) {
   item("log.guid",link(r.guid,s,pivot(s,"guid",r.guid)));
   item("log.thread",link(r.thread,s,pivot(s,"thread",`${r.guid}:${r.thread}`)));
   item("Statement definition",r.statement_origin?recordLink(r.template||"(empty format)",s,r.statement_origin):"Not present");
+  if(r.callsite)item("External callsite",r.callsite);
   if(r.span_id){
     item("Trace ID",link(r.trace_id,s,pivot(s,"trace",r.trace_id)));
     item("Waterfall",waterfallLink(s,r.trace_id));

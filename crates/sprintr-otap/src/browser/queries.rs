@@ -307,7 +307,7 @@ impl Recording {
             "trace" => ("r.trace_id", ""),
             "span" => ("concat(r.trace_id, '/', r.span_id)", ""),
             "thread" => ("concat(r.guid,':',cast(r.tid AS VARCHAR))", ""),
-            "statement" => (
+            "statement" | "callsite" => (
                 "concat(r.guid,':',cast(r.stmt AS VARCHAR))",
                 "LEFT JOIN statements s ON s.guid=r.guid AND s.field=concat('defs.log.statement:',cast(r.stmt AS VARCHAR))",
             ),
@@ -323,6 +323,7 @@ impl Recording {
         };
         let seek = rank_cursor(&q, &mut b)?;
         let eligible = match facet {
+            "callsite" => " AND s.target IS NOT NULL",
             "span" | "trace" => " AND r.trace_id IS NOT NULL AND r.span_id IS NOT NULL",
             "attribute" if q.statement.is_none() => " AND v.slot_owner IS NULL",
             _ => "",
@@ -332,7 +333,10 @@ impl Recording {
                 ",min(v.name) AS name,min(v.arg_label) AS label",
                 "ranked.name AS value,ranked.value AS cursor,starts_with(ranked.value,'slot:') AS positional,label",
             ),
-            "statement" => (",min(substr(s.template,1,256)) AS label", "value,label"),
+            "statement" | "callsite" => (
+                ",min(coalesce(s.callsite,substr(s.template,1,256))) AS label",
+                "value,label",
+            ),
             _ => ("", "value"),
         };
         let mut rows=self.rows(&format!("WITH ranked AS (SELECT {expr} AS value{extra},count(DISTINCT r.address) AS n
@@ -438,7 +442,7 @@ impl Recording {
         let mut rows=self.rows("SELECT r.address,r.part,r.rid,r.guid,cast(r.ts AS VARCHAR) AS time_ns,r.logger,
             cast(r.tid AS VARCHAR) AS thread,cast(r.seq AS VARCHAR) AS seq,cast(r.stmt AS VARCHAR) AS stmt,
             r.trace_id,r.span_id,s.kind,i.start_record,i.end_record,cast(i.duration_ns AS VARCHAR) AS duration_ns,
-            s.origin AS statement_origin,substr(s.template,1,4096) AS template,length(s.template)>4096 AS template_shortened
+            s.origin AS statement_origin,s.callsite,substr(s.template,1,4096) AS template,length(s.template)>4096 AS template_shortened
             FROM records r LEFT JOIN statements s ON r.guid=s.guid AND s.field=concat('defs.log.statement:',cast(r.stmt AS VARCHAR))
             LEFT JOIN span_intervals i ON i.trace_id=r.trace_id AND i.span_id=r.span_id
             WHERE r.address=$1 LIMIT 1",vec![addr.clone().into()]).await?;

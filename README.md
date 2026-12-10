@@ -153,6 +153,14 @@ enum wrapping a structured cause, a warning that refers to it, and
 
 ## Direct OTAP logs (scalar prototype)
 
+The optional `sprintr-prototype/log-bridge` feature provides `LogBridge::record`
+for applications that already own the Rust `log` facade. Filter before calling
+it. A statement definition stores the original level, target, module, file and
+line once per observed callsite; occurrences store the formatted message and
+the active sprintr context. DEBUG and TRACE retain their native OTAP severity.
+In the native viewer, **Frequency → callsite** groups these records by source
+and opens the individual occurrences. No global logger is installed by the SDK.
+
 The existing logging macros can write directly into the four OTAP **logs**
 tables. The first implementation accepts unscoped strings, unsigned
 integers (through `i64::MAX`), and qualified references to accepted records.
