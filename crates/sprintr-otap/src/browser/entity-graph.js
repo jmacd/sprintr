@@ -125,9 +125,9 @@ function html(tag,cls,parent,text){
 export async function entityCanvas(host,data,s,{load,geometry,detail,messages,save,open,signal}){
   const panel=html("div","trace-workspace graph-workspace",host),tools=html("div","map-tools",panel);
   const status=html("p","meta",panel,"Reading the selected trace…");
-  const viewport=html("div","trace-scroll",panel);
+  const stage=html("div","graph-stage",panel),viewport=html("div","trace-scroll",stage);
   viewport.tabIndex=0;viewport.setAttribute("role","region");
-  viewport.setAttribute("aria-label","Trace entity graph. Time runs down. Drag to pan; Ctrl-scroll or plus and minus to zoom.");
+  viewport.setAttribute("aria-label","Trace entity graph. Scroll to zoom, drag to pan. Click a point for detail; Home fits the trace.");
   const scene=svg("svg",{class:"trace-map entity-map",role:"group","aria-label":"Vertical event waterfall and shared entity columns"},viewport);
   const facts={};
   for(const layer of ["events","links","definitions","stacks"]){
@@ -202,57 +202,113 @@ export async function entityCanvas(host,data,s,{load,geometry,detail,messages,sa
   });
   let selected=nodes.get(s.get("entity"))||nodes.get(s.get("mark"))||nodes.get(s.get("focus"));
   if(!selected&&data.picked)selected=nodes.get(data.picked.start_record||data.picked.end_record);
+  const DETAIL=1.6;
   let scale=1,w=0,h=0,raf=0,timer=0,drag,lookup,details=null,initial=true,loadingText=false;
   let cx=1,cy=1;
   const captions=new Map();
   const edgesLayer=svg("g",{class:"graph-edges"},scene),ink=svg("g",{},scene),headers=svg("g",{class:"graph-headings"},scene);
-  const badge=html("p","map-selection",panel);
-  const nav=html("div","graph-nav",panel);
+  const inspector=html("div","graph-inspector",stage);
+  inspector.setAttribute("role","region");inspector.setAttribute("aria-label","Selection details");
+  html("h3","",inspector,"Selection details");
+  const badge=html("p","map-selection",inspector),meta=html("p","meta",inspector);
+  const shortcuts=html("div","graph-actions",inspector),properties=html("div","graph-properties",inspector);
+  const nav=html("div","graph-nav",inspector);
   const btn=(name,fn)=>{const b=html("button","",tools,name);b.type="button";b.onclick=fn;return b;};
-  btn("Whole trace",fit);btn("−",()=>zoom(1/1.5));btn("+",()=>zoom(1.5));
-  const find=btn("Zoom to selection",()=>center(selected,Math.max(1,scale)));find.disabled=!selected;
+  btn("Whole trace",fit);btn("Zoom out",()=>stepZoom(-1));btn("Zoom in",()=>stepZoom(1));
+  const find=btn("Zoom to detail",focusDetail);
+  const zoomLabel=html("label","graph-zoom",tools,"Zoom"),slider=html("input","",zoomLabel);
+  slider.type="range";slider.min="0";slider.max="100";slider.step="any";slider.value="0";
+  slider.setAttribute("aria-label","Graph zoom from overview to detail");
+  slider.oninput=()=>zoomAtSelection(minScale()*(maxScale()/minScale())**(Number(slider.value)/100));
   const full=btn("Full screen",async()=>{try{if(document.fullscreenElement===panel)await document.exitFullscreen();else await panel.requestFullscreen();}catch(e){status.textContent=e.message;}});
   if(!document.fullscreenEnabled)full.hidden=true;
-  const eventsLink=btn("Record details",()=>{if(selected?.r)open(selected.id);else if(selected?.origin)open(selected.origin);});
+  const eventsLink=html("button","",inspector,"Open full record");eventsLink.type="button";
+  eventsLink.onclick=()=>{if(selected?.r)open(selected.id);else if(selected?.origin)open(selected.origin);};
+  html("span","meta",tools,"Scroll to zoom · drag to pan · click for detail");
   const vw=()=>Math.max(1,viewport.clientWidth),vh=()=>Math.max(1,viewport.clientHeight);
   const minScale=()=>Math.min(vw()/baseW,vh()/baseH);
+  const maxScale=()=>Math.max(1,Math.min(24,8000000/baseH,8000000/baseW));
   function resize(z){
-    scale=clamp(z,minScale(),Math.max(1,Math.min(24,8000000/baseH,8000000/baseW)));
+    scale=clamp(z,minScale(),maxScale());
     cx=Math.max(scale,vw()/baseW);cy=Math.max(scale,vh()/baseH);
     w=baseW*cx;h=baseH*cy;scene.setAttribute("width",Math.max(w,vw()));scene.setAttribute("height",Math.max(h,vh()));
   }
   function fit(){resize(minScale());viewport.scrollTo(0,0);schedule();}
   function center(n,z){if(!n)return;resize(z);viewport.scrollTo(n.x*cx-vw()*.32,n.y*cy-vh()/2);schedule();}
   function zoom(f,x=vw()/2,y=vh()/2){const a=(viewport.scrollLeft+x)/cx,b=(viewport.scrollTop+y)/cy;resize(scale*f);viewport.scrollTo(a*cx-x,b*cy-y);schedule();}
+  function zoomAtSelection(z){
+    const x=selected?selected.x*cx-viewport.scrollLeft:-1,y=selected?selected.y*cy-viewport.scrollTop:-1;
+    if(x>=0&&x<=vw()&&y>=0&&y<=vh())zoom(z/scale,x,y);
+    else zoom(z/scale);
+  }
+  function stepZoom(direction){
+    const levels=[minScale(),.72,DETAIL,3.2,6.4,12.8,maxScale()].filter(z=>z>=minScale()&&z<=maxScale());
+    const next=direction>0?levels.find(z=>z>scale*1.001):levels.findLast(z=>z<scale*.999);
+    zoomAtSelection(next??(direction>0?maxScale():minScale()));
+  }
+  function focusDetail(){
+    if(selected)center(selected,Math.max(DETAIL,scale));
+    else zoom(Math.max(DETAIL,scale)/scale);
+  }
   function remember(){if(!initial)save({gz:scale.toFixed(7),gx:String(Math.round(viewport.scrollLeft)),gy:String(Math.round(viewport.scrollTop)),entity:selected?.id||null});}
   function schedule(){if(signal.aborted)return;if(!raf)raf=requestAnimationFrame(draw);clearTimeout(timer);timer=setTimeout(remember,150);}
   function pick(n,move=true){
-    if(!n)return;selected=n;find.disabled=false;
-    if(move)center(n,Math.max(scale,1));else schedule();
+    if(!n)return;selected=n;
+    if(move)focusDetail();else schedule();
     selection();
   }
   const compact=n=>n.r?`record ${n.r.address.split("/").at(-1)} · ${n.label}`:titleOf(n);
   function selection(){
     lookup?.abort();lookup=new AbortController();details=null;
     eventsLink.disabled=!(selected?.r||selected?.origin);
-    nav.replaceChildren();if(!selected){badge.textContent="Select an event or an entity.";return;}
+    nav.replaceChildren();shortcuts.replaceChildren();properties.replaceChildren();meta.textContent="";inspector.scrollTop=0;
+    find.textContent=selected?"Zoom to selection":"Zoom to detail";
+    if(!selected){badge.textContent="Click a point to zoom in and inspect it.";return;}
     const n=selected, time=n.ts==null?"Time not recorded":`${n.when||"Recorded"}: ${Number(n.ts-root)/1e6} ms relative to ${starts?"the trace root":"the first trace event"}`;
-    badge.textContent=`${n.type} · ${compact(n)} · ${time} · ${n.adj.length} connections`;
-    const options=html("select","",nav);options.setAttribute("aria-label","Connected events and entities");
-    options.add(new Option("Follow a connection…",""));
+    badge.textContent=compact(n);
+    meta.textContent=`${n.type} · ${time} · ${n.adj.length} connections`;
+    const shortcut=(text,target)=>{
+      const b=html("button","",shortcuts,text);b.type="button";b.title=compact(target);b.onclick=()=>pick(target);
+    };
+    for(const [role,title] of [["captured stack","Show stack"],["statement","Statement"],["type","Type schema"],["watertown.requested_by","Requester"]]){
+      const target=n.adj.find(e=>e.a===n&&e.role===role)?.b;
+      if(target)shortcut(title,target);
+    }
+    if(n.frames){
+      html("strong","",properties,`Captured frames (${n.frames.length})`);
+      const list=html("ol","",properties);
+      n.frames.forEach(pc=>html("li","",list,pc));
+    }else if(n.body){
+      const fields=html("dl","",properties);
+      for(const [k,v] of Object.entries(n.body)){
+        html("dt","",fields,k);html("dd","",fields,typeof v==="string"?v:JSON.stringify(v));
+      }
+    }
+    const field=html("label","",nav,"Connections"),options=html("select","",field);
+    options.setAttribute("aria-label","Connected events and entities");options.add(new Option("Follow a connection…",""));
     // Every neighbor is reachable, including off-screen and overlapping nodes.
     for(const e of n.adj){const other=e.a===n?e.b:e.a;options.add(new Option(`${e.a===n?"→":"←"} ${e.role} · ${compact(other)}`,other.id));}
     options.onchange=()=>pick(nodes.get(options.value));
     if(n.r){
       const req=lookup;detail(n.id,req.signal).then(d=>{
-        if(!req.signal.aborted&&!signal.aborted){details=d.record;badge.textContent=`Event · ${d.record.message} · ${n.adj.length} connections`;schedule();}
+        if(!req.signal.aborted&&!signal.aborted){
+          details=d.record;badge.textContent=d.record.message;
+          const fields=html("dl","",properties);
+          for(const f of d.fields.filter(f=>f.key.startsWith("args.")||f.key.startsWith("context."))){
+            html("dt","",fields,f.binding||f.pivot_name||f.key);
+            html("dd","",fields,f.target_name??f.target??f.txt??f.num??f.object??"(empty)");
+          }
+          schedule();
+        }
       }).catch(e=>{if(!req.signal.aborted&&!signal.aborted)status.textContent=`Could not load event: ${e.message}`;});
     }
   }
   function draw(){
     raf=0;ink.replaceChildren();edgesLayer.replaceChildren();headers.replaceChildren();
     const left=viewport.scrollLeft,top=viewport.scrollTop,right=left+vw(),bottom=top+vh();
-    const near=scale>=.72, close=scale>=1.55, now=scale/minScale();
+    const near=scale>=.72, close=scale>=DETAIL, now=scale/minScale();
+    slider.value=100*Math.log(scale/minScale())/Math.log(maxScale()/minScale());
+    slider.setAttribute("aria-valuetext",close?"Detailed":near?"Labels visible":"Overview");
     const on=(x,y,pad=40)=>x>=left-pad&&x<=right+pad&&y>=top-pad&&y<=bottom+pad;
     const peers=new Set(selected?.adj.map(e=>e.a===selected?e.b.id:e.a.id));
     const label=(g,x,y,text,cls)=>svg("text",{x,y,class:cls||""},g,text);
@@ -337,23 +393,35 @@ export async function entityCanvas(host,data,s,{load,geometry,detail,messages,sa
     }
   }
   function local(e){const r=viewport.getBoundingClientRect();return [e.clientX-r.left,e.clientY-r.top];}
-  viewport.addEventListener("wheel",e=>{if(e.ctrlKey||e.metaKey){e.preventDefault();zoom(2**clamp(-e.deltaY*(e.deltaMode===1?16:e.deltaMode===2?vh():1)/220,-2,2),...local(e));}},{passive:false});
+  viewport.addEventListener("wheel",e=>{
+    if(e.shiftKey||!e.deltaY||Math.abs(e.deltaX)>Math.abs(e.deltaY))return;
+    e.preventDefault();zoom(2**clamp(-e.deltaY*(e.deltaMode===1?16:e.deltaMode===2?vh():1)/160,-2,2),...local(e));
+  },{passive:false});
+  const eventOf=target=>{
+    const id=target.closest("[data-node]")?.dataset.node;
+    if(id)return nodes.get(id);
+    const bar=bars.get(target.closest("[data-bar]")?.dataset.bar);
+    return bar&&nodes.get(bar.start_record||bar.end_record);
+  };
   scene.onpointerdown=e=>{
     if(e.button!==0||drag)return;viewport.focus({preventScroll:true});scene.setPointerCapture(e.pointerId);
-    drag={id:e.pointerId,x:e.clientX,y:e.clientY,l:viewport.scrollLeft,t:viewport.scrollTop,node:e.target.closest("[data-node]")?.dataset.node,bar:e.target.closest("[data-bar]")?.dataset.bar,moved:false};scene.classList.add("grabbing");
+    drag={id:e.pointerId,x:e.clientX,y:e.clientY,l:viewport.scrollLeft,t:viewport.scrollTop,node:eventOf(e.target),moved:false};scene.classList.add("grabbing");
   };
   scene.onpointermove=e=>{if(!drag||drag.id!==e.pointerId)return;const x=e.clientX-drag.x,y=e.clientY-drag.y;drag.moved||=Math.abs(x)+Math.abs(y)>4;if(drag.moved)viewport.scrollTo(drag.l-x,drag.t-y);};
   const release=()=>{drag=null;scene.classList.remove("grabbing");};
   scene.onpointercancel=release;
-  scene.onpointerup=e=>{if(drag?.id!==e.pointerId)return;const d=drag;release();if(d.moved)return;
-    if(d.node)pick(nodes.get(d.node),false);else if(d.bar){const b=bars.get(d.bar);pick(nodes.get(b.start_record||b.end_record),false);}};
-  viewport.onkeydown=e=>{const f={Home:fit,"+":()=>zoom(1.5),"=":()=>zoom(1.5),"-":()=>zoom(1/1.5),
+  scene.onpointerup=e=>{
+    if(drag?.id!==e.pointerId)return;const d=drag;release();
+    if(!d.moved&&d.node)pick(d.node,scale<DETAIL);
+  };
+  viewport.onkeydown=e=>{const f={Home:fit,"+":()=>stepZoom(1),"=":()=>stepZoom(1),"-":()=>stepZoom(-1),
     ArrowUp:()=>viewport.scrollBy(0,-vh()/4),ArrowDown:()=>viewport.scrollBy(0,vh()/4),
     ArrowLeft:()=>viewport.scrollBy(-vw()/4,0),ArrowRight:()=>viewport.scrollBy(vw()/4,0)};
     if(Object.hasOwn(f,e.key)){e.preventDefault();f[e.key]();}};
   viewport.onscroll=schedule;
   const z=Number(s.get("gz")),sx=Number(s.get("gx")),sy=Number(s.get("gy"));
-  if(z>0&&[z,sx,sy].every(Number.isFinite)){resize(z);viewport.scrollTo(sx,sy);}else fit();
+  if(z>0&&[z,sx,sy].every(Number.isFinite)){resize(z);viewport.scrollTo(sx,sy);}
+  else if(selected)focusDetail();else fit();
   const observer=new ResizeObserver(()=>{if(!scene.isConnected)return;if(scale<=minScale()*1.02)fit();else{resize(scale);schedule();}});
   observer.observe(viewport);
   signal.addEventListener("abort",()=>{observer.disconnect();cancelAnimationFrame(raf);clearTimeout(timer);lookup?.abort();},{once:true});

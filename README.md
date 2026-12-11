@@ -323,13 +323,16 @@ separately scaled time band. Definition time is the earliest publication in
 this recording, not necessarily creation time. A stack uses its first capture;
 unresolved targets without a timestamp occupy an explicitly undated band.
 
-Select an event or entity to highlight its incoming and outgoing edges.
-**Follow a connection** navigates either direction, including across the
-canvas. Zoom from the stack glyph to every captured caller PC in order;
-the statement node contains the source callsite. Use **Record details** for
-the underlying event or definition. Drag to pan, pinch or Ctrl-scroll to
-zoom, or use **Zoom to selection** and **Whole trace**. The URL preserves the
-selected identity and camera.
+Opening from a log centers that event at detail scale. **Selection details**
+shows its message, arguments and context; **Show stack** goes straight to
+all captured caller PCs in order. **Statement** opens the source definition.
+Click a node in the overview to zoom straight to its details. At detail
+scale, clicking inspects a node without moving the canvas. **Follow a
+connection** navigates either direction and reveals
+the target at detail scale. Drag to pan. Scroll or pinch to zoom at the
+pointer, or use the zoom slider. **Whole trace** returns to the overview;
+**Zoom to selection** finds the selected node again. A saved URL restores
+its selected identity and camera.
 
 **Span lanes** and **Span list** retain the earlier bounded waterfall views,
 with filters and alternate role labels. The entity canvas pages the trace's
