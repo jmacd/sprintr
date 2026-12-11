@@ -311,9 +311,22 @@ statements, independent of slot. For an unbound argument, choose **Frequency
 statement. Removing the statement filter clears its argument filter.
 String `"1"` and integer `1` are separate values.
 
-Choose **Trace waterfall** to open the whole selected trace on one SVG
-canvas. Time runs down the left waterfall; spans that overlap use separate
-lanes. On the right each entity appears once, grouped by its recorded type.
+Choose **Trace waterfall** to see spans on a vertical time axis. Overlapping
+spans occupy different tracks. Where spans crowd a screen region, a single
+area graphic replaces them: the count and most frequent **recorded names**
+identify the work. The profile runs from top (earlier) to bottom (later);
+its width shows the average number of those spans active in each time slice,
+scaled to the region's own peak. Counts are distinct within a region. A span
+crossing two time regions appears in both; these counts are not additive.
+Partial spans contribute to the count at their observed point but have no
+invented duration. Sparse regions retain individual bars and SVG labels;
+zooming scales the lettering with the bars. Click a region to drill in,
+scroll to zoom at the pointer or drag to pan. A selected span is highlighted
+independently of the abstraction. **Whole trace** restores the overview.
+Only span intervals and names are paged in for this view, not the entity graph.
+
+Choose **Entity graph** to see what the events refer to. Time runs down the
+left waterfall; on the right each entity appears once, grouped by its recorded type.
 Event markers and definitions recorded at the same time share a vertical
 coordinate. Simultaneous definitions spread horizontally within their type.
 

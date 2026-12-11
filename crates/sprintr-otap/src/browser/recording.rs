@@ -646,6 +646,14 @@ mod tests {
         assert_eq!(full["picked"]["lane"], "1025");
         let bands = full["geometry"]["density"].as_array().unwrap();
         assert_eq!(bands.len(), 48);
+        let page = map(json!({"chart":trace,"regional":true})).await.unwrap();
+        assert_eq!(page["geometry"]["more"], true);
+        assert_eq!(page["geometry"]["bars"].as_array().unwrap().len(), 1024);
+        let tail = map(json!({"chart":trace,"regional":true,"x0":0,"x1":2000,"y0":1024,"y1":1026}))
+            .await
+            .unwrap();
+        assert_eq!(tail["geometry"]["more"], false);
+        assert_eq!(tail["geometry"]["bars"][1]["span_id"], span);
         // Every span runs across the final column, including the selected one.
         assert_eq!(
             bands.iter().map(|b| b[127].as_i64().unwrap()).sum::<i64>(),

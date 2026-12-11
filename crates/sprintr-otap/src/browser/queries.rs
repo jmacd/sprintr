@@ -30,6 +30,8 @@ pub struct Selection {
     pub(super) mark: Option<String>,
     #[serde(default)]
     pub(super) canvas: bool,
+    #[serde(default)]
+    pub(super) regional: bool,
     x0: Option<i64>,
     x1: Option<i64>,
     y0: Option<i64>,

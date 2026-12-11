@@ -69,6 +69,27 @@
 .entity-map .trace-root { stroke:var(--accent);stroke-width:2; }
 .entity-map .boundary-title { font:11px system-ui,sans-serif;fill:var(--accent); }
 .entity-map .time-tick { font:9px ui-monospace,monospace;fill:var(--muted); }
+.region-view .panes { grid-template-columns:minmax(0,1fr); }
+.region-view aside { display:none; }
+.region-chart { width:100%;height:max(45vh,calc(100dvh - 19rem));min-height:16rem;display:block;background:var(--paper);touch-action:none;user-select:none;cursor:grab; }
+.regional-workspace:fullscreen .region-chart { flex:1; }
+.region-chart:active { cursor:grabbing; }
+.region-chart text { font-family:system-ui,sans-serif;fill:var(--ink); }
+.region-chart .region-axis { fill:var(--muted);font:10px ui-monospace,monospace; }
+.region-grid { stroke:var(--line); }
+.regional-span { fill:var(--muted);cursor:pointer; }
+.regional-span.region-picked { fill:#e59500; }
+.regional-span.region-match { stroke:var(--accent); }
+.region-chart .region-name { font-size:12px; }
+.work-region { cursor:zoom-in; }
+.region-bg { fill:var(--tint);stroke:var(--line); }
+.work-region:hover .region-bg,.work-region:focus .region-bg { stroke:var(--accent);stroke-width:2; }
+.region-area { fill:var(--accent);opacity:.63; }
+.region-hit { fill:var(--accent); }
+.region-count { font-size:12px;font-weight:650; }
+.region-key { font-size:11px; }
+.region-record { stroke:#bf7300;stroke-dasharray:4 3;pointer-events:none; }
+.region-readout { min-height:2em; }
 @media (max-width: 55rem) {
   .waterfall-view .panes { grid-template-columns:minmax(0,1fr); }
   .graph-stage { grid-template-columns:minmax(0,1fr); grid-template-rows:minmax(12rem,2fr) minmax(8rem,1fr); height:65dvh; }

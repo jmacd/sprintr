@@ -156,6 +156,16 @@ async fn main() -> io::Result<()> {
         .route("/api/trace-map", get(trace_map))
         .route("/api/entity-graph", get(entity_graph))
         .route(
+            "/waterfall-regions.js",
+            get(|| async {
+                (
+                    [("content-type", "text/javascript")],
+                    include_str!("waterfall-regions.js"),
+                )
+                    .into_response()
+            }),
+        )
+        .route(
             "/entity-graph.js",
             get(|| async {
                 (

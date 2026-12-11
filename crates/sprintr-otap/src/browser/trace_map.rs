@@ -145,8 +145,12 @@ impl Recording {
             None
         };
         let pred = window.predicate();
-        let rows = self.map_bars(trace, &q, window, EXACT + 1).await?;
-        let geometry = if rows.len() <= EXACT {
+        let mut rows = self.map_bars(trace, &q, window, EXACT + 1).await?;
+        let geometry = if q.regional {
+            let more = rows.len() > EXACT;
+            rows.truncate(EXACT);
+            json!({"bars":rows,"more":more})
+        } else if rows.len() <= EXACT {
             json!({"bars":rows})
         } else {
             // Bucket interval *ends*, not every pixel crossed by every interval.
