@@ -96,6 +96,13 @@ pub struct ModuleMap {
 }
 
 impl ModuleMap {
+    /// Validate recorded ranges and canonicalize ELF build IDs and Mach-O UUIDs.
+    pub fn from_reader(reader: impl io::Read) -> io::Result<Self> {
+        let mut map = serde_json::from_reader(reader)?;
+        bundle::normalize_map(&mut map)?;
+        Ok(map)
+    }
+
     /// Snapshot after recording, while the originating images are still loaded.
     pub fn current_process() -> io::Result<Self> {
         let exe = std::env::current_exe()?;
@@ -156,7 +163,8 @@ pub struct SourceLocation {
     pub line: Option<u32>,
 }
 
-fn short_function(name: &str) -> &str {
+/// Compact display name for a demangled frame. Keep the full name for inspection.
+pub fn short_function(name: &str) -> &str {
     crate::rust_leaf_name(name).unwrap_or("<unknown function>")
 }
 

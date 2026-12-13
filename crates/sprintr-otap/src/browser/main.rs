@@ -7,6 +7,7 @@ mod pivots;
 mod queries;
 mod recording;
 mod span_query;
+mod symbols;
 mod trace_map;
 
 use axum::{
@@ -34,6 +35,9 @@ struct Options {
     /// Existing directory for temporary Parquet indexes and query spill.
     #[arg(long)]
     scratch: Option<PathBuf>,
+    /// Trusted local executable or debug object (repeat per image); must match a recorded build ID.
+    #[arg(long, value_name = "FILE", conflicts_with = "export_spans")]
+    symbols: Vec<PathBuf>,
     /// Loopback port; zero picks an available port.
     #[arg(long, default_value_t = 0)]
     port: u16,
@@ -102,6 +106,10 @@ async fn entity_graph(State(app): State<App>, Query(q): Query<entity_graph::Grap
     run(app.clone(), app.recording.entity_graph(q)).await
 }
 
+async fn record_stack(State(app): State<App>, Query(q): Query<entity_graph::StackQuery>) -> Reply {
+    run(app.clone(), app.recording.record_stack(q)).await
+}
+
 #[tokio::main]
 async fn main() -> io::Result<()> {
     let o = Options::parse();
@@ -110,12 +118,13 @@ async fn main() -> io::Result<()> {
         .checked_mul(1 << 20)
         .filter(|n| *n > 0)
         .ok_or_else(|| io::Error::other("invalid memory budget"))?;
-    let db = Recording::open(&o.parquet, o.scratch.as_deref(), budget).await?;
+    let mut db = Recording::open(&o.parquet, o.scratch.as_deref(), budget).await?;
     if let Some(path) = o.export_spans {
         db.export_spans(&path).await?;
         println!("Derived spans: {}", path.display());
         return Ok(());
     }
+    db.load_symbols(&o.parquet, &o.symbols).await?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, o.port)).await?;
     let address = listener.local_addr()?;
     println!("Recording browser: http://{address}/");
@@ -155,6 +164,7 @@ async fn main() -> io::Result<()> {
         .route("/api/waterfall", get(waterfall))
         .route("/api/trace-map", get(trace_map))
         .route("/api/entity-graph", get(entity_graph))
+        .route("/api/record-stack", get(record_stack))
         .route(
             "/waterfall-regions.js",
             get(|| async {

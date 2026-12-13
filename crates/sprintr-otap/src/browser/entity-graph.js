@@ -82,10 +82,11 @@ export function graphModel(trace,bars,facts){
   }
   for(const s of facts.stacks){
     const stack=nodes.get(stackId(s.guid,s.stack));if(!stack)continue;
-    stack.ts=BigInt(s.time_ns);stack.when="First captured";stack.frames=s.frames;stack.label=`Stack ${s.stack} · ${s.frames.length} frames`;
+    stack.ts=BigInt(s.time_ns);stack.when="First captured";stack.frames=s.symbols;stack.label=`Stack ${s.stack} · ${s.frames.length} frames`;
     s.frames.forEach((pc,i)=>{
       const key=`log.source:${pc}`;
-      const frame=node(defId(s.guid,key),"log.source",stack.ts,{guid:s.guid,key,label:pc,when:"First seen in these stacks"});
+      const {label,full}=s.symbols[i];
+      const frame=node(defId(s.guid,key),"log.source",stack.ts,{guid:s.guid,key,label,frame:full,when:"First seen in these stacks"});
       if(stack.ts<frame.ts)frame.ts=stack.ts;
       edge(stack,frame,`frame ${i+1}`);
     });
@@ -277,7 +278,9 @@ export async function entityCanvas(host,data,s,{load,geometry,detail,messages,sa
     if(n.frames){
       html("strong","",properties,`Captured frames (${n.frames.length})`);
       const list=html("ol","",properties);
-      n.frames.forEach(pc=>html("li","",list,pc));
+      n.frames.forEach(f=>html("li","",list,f.full));
+    }else if(n.frame){
+      html("p","message",properties,n.frame);
     }else if(n.body){
       const fields=html("dl","",properties);
       for(const [k,v] of Object.entries(n.body)){
@@ -348,8 +351,13 @@ export async function entityCanvas(host,data,s,{load,geometry,detail,messages,sa
         label(g,x+11,y+4,content.length>52?content.slice(0,51)+"…":content);
         if(close&&stack&&n.frames){
           const x0=x+12,step=14;
-          svg("rect",{x:x0-2,y:y+7,width:167,height:step*n.frames.length+5,class:"frame-paper"},g);
-          n.frames.forEach((pc,i)=>label(g,x0,y+20+i*step,`${i+1}. ${pc}`,"frame-line"));
+          const paper=svg("rect",{x:x0-2,y:y+7,height:step*n.frames.length+5,class:"frame-paper"},g);
+          let width=167;
+          n.frames.forEach((f,i)=>{
+            const text=label(g,x0,y+20+i*step,`${i+1}. ${f.label}`,"frame-line");
+            width=Math.max(width,text.getComputedTextLength()+6);svg("title",{},text,f.full);
+          });
+          paper.setAttribute("width",width);
         }else if(close&&!n.r&&n.body&&n===selected){
           Object.entries(n.body).forEach(([k,v],i)=>label(g,x+12,y+20+i*14,`${k}: ${typeof v==="string"?v:JSON.stringify(v)}`,"schema-line"));
         }

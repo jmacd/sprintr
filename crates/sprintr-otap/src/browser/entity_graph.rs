@@ -19,7 +19,77 @@ pub(super) struct GraphQuery {
     spans: Option<String>,
 }
 
+#[derive(Deserialize)]
+pub(super) struct StackQuery {
+    chart: String,
+    address: String,
+}
+
 impl Recording {
+    fn caller_frames(
+        &self,
+        guid: &Value,
+        encoded: &Value,
+    ) -> io::Result<(Vec<String>, Vec<super::symbols::Frame>)> {
+        let guid = guid
+            .as_str()
+            .ok_or_else(|| io::Error::other("missing stack execution GUID"))?;
+        Ok(super::symbols::caller_pcs(encoded)?
+            .into_iter()
+            .map(|pc| (format!("{pc:#x}"), self.symbols.describe(guid, pc)))
+            .unzip())
+    }
+    pub(super) async fn record_stack(&self, q: StackQuery) -> io::Result<Value> {
+        let trace = trace_id(&q.chart)?;
+        let address = q
+            .address
+            .parse::<sprintr_prototype::GlobalRecordRef>()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let rows = self.rows("SELECT e.address,e.span_id,e.guid,cast(e.stack_id AS VARCHAR) AS stack,
+            encode(k.raw,'hex') AS callers,encode(a.raw,'hex') AS statement FROM graph_events e
+            LEFT JOIN graph_stack_ids k ON k.guid=e.guid AND k.id=e.stack_id
+            LEFT JOIN statements s ON s.guid=e.guid AND s.field=concat('defs.log.statement:',cast(e.stmt AS VARCHAR))
+            LEFT JOIN records o ON o.address=s.origin
+            LEFT JOIN attrs a ON a.part=o.part AND a.rid=o.rid AND a.key=s.field
+            WHERE e.trace_id=$1 AND e.address=$2 LIMIT 2",vec![trace.into(),address.to_string().into()]).await?;
+        let row = match rows.as_slice() {
+            [row] => row,
+            [] => {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "record not present in trace",
+                ));
+            }
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "ambiguous stack capture for record",
+                ));
+            }
+        };
+        #[derive(Deserialize)]
+        struct Callsite {
+            source: Option<sprintr_prototype::StatementSource>,
+        }
+        let source = if let Some(raw) = row["statement"].as_str() {
+            let bytes = hex::decode(raw).map_err(io::Error::other)?;
+            serde_cbor::from_slice::<Callsite>(&bytes)
+                .map_err(io::Error::other)?
+                .source
+        } else {
+            None
+        };
+        let (frames, symbols) = if row["stack"].is_null() {
+            (Vec::new(), Vec::new())
+        } else {
+            self.caller_frames(&row["guid"], &row["callers"])?
+        };
+        Ok(
+            json!({"address":row["address"],"span_id":row["span_id"],"guid":row["guid"],
+            "stack":row["stack"],"source":source,"frames":frames,"symbols":symbols}),
+        )
+    }
+
     pub(super) async fn entity_graph(&self, q: GraphQuery) -> io::Result<Value> {
         let trace = trace_id(&q.chart)?;
         if q.layer == "span-attributes" {
@@ -121,13 +191,9 @@ impl Recording {
         rows.truncate(PAGE);
         if q.layer == "stacks" {
             for row in &mut rows {
-                let raw = row["cbor"].take();
-                let hex = raw
-                    .as_str()
-                    .ok_or_else(|| io::Error::other("missing stack bytes"))?;
-                let data = hex::decode(hex).map_err(io::Error::other)?;
-                let pcs: Vec<u64> = serde_cbor::from_slice(&data).map_err(io::Error::other)?;
-                row["frames"] = json!(pcs.iter().map(|pc| format!("{pc:#x}")).collect::<Vec<_>>());
+                let (frames, symbols) = self.caller_frames(&row["guid"], &row["cbor"])?;
+                row["frames"] = json!(frames);
+                row["symbols"] = json!(symbols);
                 row.as_object_mut().expect("query row").remove("cbor");
             }
         }

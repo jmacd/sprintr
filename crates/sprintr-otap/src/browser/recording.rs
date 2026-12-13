@@ -18,6 +18,7 @@ use std::{io, path::Path, sync::Arc};
 
 pub struct Recording {
     ctx: SessionContext,
+    pub(super) symbols: super::symbols::SymbolCache,
     _scratch: tempfile::TempDir,
     pub total: i64,
 }
@@ -179,6 +180,7 @@ impl Recording {
         }
         let mut db = Self {
             ctx,
+            symbols: Default::default(),
             _scratch: tmp,
             total: 0,
         };
@@ -640,6 +642,29 @@ mod tests {
                 json!(["lookup", format!("input {}", n + 1)]).to_string()
             );
             assert_eq!(worker["context_label"], format!("lookup {}", n + 1));
+            let start = &worker["start_record"];
+            let capture = db
+                .record_stack(
+                    serde_json::from_value(json!({"chart":chart,"address":start})).unwrap(),
+                )
+                .await
+                .unwrap();
+            let event = events["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["address"] == *start)
+                .unwrap();
+            let callers = stacks["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["guid"] == event["guid"] && r["stack"] == event["stack"])
+                .unwrap();
+            assert_eq!(capture["span_id"], id);
+            assert_eq!(capture["frames"], callers["frames"]);
+            assert_eq!(capture["source"]["file"], file!());
+            assert!(capture["source"]["line"].as_u64().unwrap() > 0);
             assert!(
                 bars.iter()
                     .find(|r| r["start_record"] == reference.origin.to_string())
@@ -656,6 +681,7 @@ mod tests {
     async fn dense_trace_preserves_crossing_spans_and_off_page_selection() {
         let db = Recording {
             ctx: SessionContext::new(),
+            symbols: Default::default(),
             _scratch: tempfile::tempdir().unwrap(),
             total: 0,
         };
@@ -713,6 +739,7 @@ mod tests {
     async fn positional_frequency_requires_the_owning_statement() {
         let db = Recording {
             ctx: SessionContext::new(),
+            symbols: Default::default(),
             _scratch: tempfile::tempdir().unwrap(),
             total: 3,
         };
