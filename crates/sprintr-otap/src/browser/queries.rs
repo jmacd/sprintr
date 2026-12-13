@@ -419,9 +419,9 @@ impl Recording {
         } else {
             (String::new(), "cast(NULL AS VARCHAR)")
         };
-        self.rows(&format!("SELECT span_id,lo,hi,lane,timed,name,start_record,end_record,context_label,matched FROM (
+        self.rows(&format!("SELECT span_id,lo,hi,lane,timed,name,parent,start_record,end_record,context_label,matched FROM (
             SELECT p.lane AS ordinal,p.span_id,cast(p.x0 AS VARCHAR) AS lo,cast(p.x1 AS VARCHAR) AS hi,
-            cast(p.lane AS VARCHAR) AS lane,p.timed,c.name,c.start_record,c.end_record,{label} AS context_label,{hit} AS matched
+            cast(p.lane AS VARCHAR) AS lane,p.timed,c.name,c.parent,c.start_record,c.end_record,{label} AS context_label,{hit} AS matched
             FROM (SELECT * FROM chart_positions p WHERE p.trace_id={id} AND {} ORDER BY lane LIMIT {limit}) p
             JOIN chart_spans c ON c.trace_id=p.trace_id AND c.span_id=p.span_id
             {matches} {labels}) bars ORDER BY ordinal",window.predicate()),b.0).await

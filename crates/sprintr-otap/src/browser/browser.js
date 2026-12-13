@@ -34,7 +34,7 @@ const recordLink = (name,s,address) => link(name,s,{focus:address,after:null});
 function pivot(s,key,value) {
   return {...cursor,view:null,chart:null,[key]:value,focus:null,after:null};
 }
-const mapState={pick:null,mark:null,x0:null,x1:null,y0:null,y1:null,layout:null,gz:null,gx:null,gy:null,entity:null,wt0:null,wt1:null,wl0:null,wl1:null};
+const mapState={pick:null,mark:null,x0:null,x1:null,y0:null,y1:null,layout:null,gz:null,gx:null,gy:null,entity:null,wt0:null,wt1:null,wl0:null,wl1:null,wr0:null,wr1:null};
 const switchView = view => ({...cursor,...mapState,view,chart:null,focus:null,after:null,prefix:null});
 const clearArg = {slot:null,slot_label:null,val:null};
 const slotName=(slot,label)=>label?`${label} (args.${slot})`:`args.${slot}`;
@@ -112,15 +112,17 @@ async function waterfall(s,data,signal) {
   // An old shared entity/camera URL still addresses that graph.
   const graph=s.get("layout")==="graph"||(!s.has("layout")&&s.has("entity"));
   if(!graph&&(!s.has("layout")||s.get("layout")==="regions")){
-    const views=el("nav",undefined,"graph-views");
-    views.append(link("Entity graph",s,{layout:"graph",...cursor}),link("Span list",s,{layout:"list",...cursor}));list.append(views);
-    await regionalWaterfall(list,data,s,{signal,
+    await regionalWaterfall($("canvas-root"),data,s,{signal,
       load:camera=>{
         const p=new URLSearchParams(query);p.delete("canvas");
         for(const [k,v] of Object.entries(camera))p.set(k,v);
         return get("trace-map",p,signal);
       },
+      // The empty address sorts before every record exactly at the viewport start.
+      loadEvents:(id,from,abort)=>get("timeline",new URLSearchParams({span:`${s.get("chart")}/${id}`,after_time:from,after_address:""}),abort),
+      loadStack:(address,abort)=>get("record-stack",new URLSearchParams({chart:s.get("chart"),address}),abort),
       save:camera=>{if(!signal.aborted)history.replaceState(history.state,"",href(current(),camera));},
+      layout:name=>{location.hash=href(current(),{layout:name,...cursor});},
       open:(b,record)=>{location.hash=href(new URLSearchParams(),{...spanLog({span_id:b.id,trace_id:s.get("chart"),start_record:b.start,end_record:b.end}),focus:record||b.start||b.end});}
     });
     return;
@@ -259,6 +261,9 @@ async function draw() {
   const graph=s.get("layout")==="graph"||(!s.has("layout")&&s.has("entity"));
   document.body.classList.toggle("entity-view",view==="waterfall"&&graph);
   document.body.classList.toggle("region-view",view==="waterfall"&&!graph&&(!s.has("layout")||s.get("layout")==="regions"));
+  const canvasRoot=$("canvas-root");
+  canvasRoot.hidden=!document.body.classList.contains("region-view");
+  canvasRoot.textContent=canvasRoot.hidden?"":"Loading trace…";
   document.body.classList.toggle("has-record",s.has("focus"));
   for(const [id,v] of [["timeline",null],["frequency","frequency"]]){
     $(id).href=href(s,{...switchView(v),facet:s.has("attr")||s.has("slot")?"value":"attribute"});
@@ -295,6 +300,6 @@ async function draw() {
       try {const d=await get("record",p,signal);if(!signal.aborted)details(s,d);}
       catch(e){if(!signal.aborted)$("details").textContent=e.message;}
     }
-  }catch(e){if(!signal.aborted)$("status").textContent=`Could not load recording: ${e.message}`;}
+  }catch(e){if(!signal.aborted)(canvasRoot.hidden?$("status"):canvasRoot).textContent=`Could not load recording: ${e.message}`;}
 }
 window.addEventListener("hashchange",draw);draw();

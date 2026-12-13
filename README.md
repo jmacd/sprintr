@@ -311,21 +311,42 @@ statements, independent of slot. For an unbound argument, choose **Frequency
 statement. Removing the statement filter clears its argument filter.
 String `"1"` and integer `1` are separate values.
 
-Choose **Trace waterfall** to see spans on a vertical time axis. Overlapping
-spans occupy different tracks. Where spans crowd a screen region, a single
-area graphic replaces them: the count and most frequent **recorded names**
-identify the work. The profile runs from top (earlier) to bottom (later);
-its width shows the average number of those spans active in each time slice,
-scaled to the region's own peak. Counts are distinct within a region. A span
-crossing two time regions appears in both; these counts are not additive.
-Partial spans contribute to the count at their observed point but have no
-invented duration. Sparse regions retain individual bars and SVG labels;
-zooming scales the lettering with the bars. Click a region to drill in,
-scroll to zoom at the pointer or drag to pan. A selected span is highlighted
-independently of the abstraction. **Whole trace** restores the overview.
-Only span intervals and names are paged in for this view, not the entity graph.
+**Trace waterfall** fills the window with one SVG. Time runs left to right:
+each filled block starts and ends at its recorded times. Read down the canvas
+from parent to children; each sibling subtree appears in start order. A child
+can extend beyond its parent. A span with no measured duration is a point.
 
-Choose **Entity graph** to see what the events refer to. Time runs down the
+Scroll to zoom at the pointer, drag to pan, or click a block to focus it.
+As each block gains room, it shows its name, then duration, start offset and
+parent, then event messages at their recorded times. This works without a
+selection, even in a large trace. Zoom closer to see **Start stack** inside
+the box, even if the span started to the left of the visible time window.
+Frame `#0` is the recorded statement source; subsequent lines are callers,
+innermost first. For recordings with an execution-specific
+`modules-<32-digit-log-guid>.json` (`symbols::ModuleMap`), provide the exact
+local executable or debug object with `sprintr-serve RECORDING --symbols FILE`.
+Repeat the flag for additional images. The reader matches each artifact's
+Mach-O UUID or ELF build ID, relocates return PCs using that execution's map,
+and shows demangled functions and available source lines. Hover a frame for
+its full name, inline chain and original PC. Without coverage it shows the
+recorded image and linked address, or the raw PC if no map is available.
+Zoom in to reveal more frames in order, down each column. The heading shows
+how many fit until the whole stack is visible. Opening the waterfall from a log
+record shows that record's **Event stack** in its span instead.
+Span lettering below 12 CSS pixels is omitted. Click an event dot for its exact
+record, or press **T** for the selected span's timeline. **Home** or a
+double-click on empty space fits the trace. The arrow keys pan; **+** and
+**-** zoom. Press **G** for the entity graph or **L** for the span list.
+
+The overview is a miniature of the same waterfall: long horizontal marks are
+long spans, and blank space is time with no recorded span on those rows.
+The translucent **Color by depth** key lists the depths in view and an example
+span name for each color. The five colors repeat by ancestry depth. Collapse
+the key to see beneath it. Click a band of miniature spans to drill in.
+When several rows fit in one pixel, the overview paints occupied pixels with
+the most common contributing color; zooming separates the individual spans.
+
+In the **Entity graph**, time runs down the
 left waterfall; on the right each entity appears once, grouped by its recorded type.
 Event markers and definitions recorded at the same time share a vertical
 coordinate. Simultaneous definitions spread horizontally within their type.

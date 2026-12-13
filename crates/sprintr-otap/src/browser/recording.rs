@@ -696,6 +696,7 @@ mod tests {
         .await
         .unwrap();
         db.ddl("CREATE VIEW chart_spans AS SELECT trace_id,span_id,'work' AS name,
+            CASE WHEN lane>1 THEN '0000000000000001' END AS parent,
             cast(NULL AS VARCHAR) AS start_record,cast(NULL AS VARCHAR) AS end_record FROM chart_positions").await.unwrap();
         let map = |params| db.trace_map(serde_json::from_value(params).unwrap());
         let full = map(json!({"chart":trace,"pick":span})).await.unwrap();
@@ -710,6 +711,7 @@ mod tests {
             .unwrap();
         assert_eq!(tail["geometry"]["more"], false);
         assert_eq!(tail["geometry"]["bars"][1]["span_id"], span);
+        assert_eq!(tail["geometry"]["bars"][1]["parent"], "0000000000000001");
         // Every span runs across the final column, including the selected one.
         assert_eq!(
             bands.iter().map(|b| b[127].as_i64().unwrap()).sum::<i64>(),
