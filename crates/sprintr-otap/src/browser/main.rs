@@ -166,6 +166,15 @@ async fn main() -> io::Result<()> {
         .route("/api/entity-graph", get(entity_graph))
         .route("/api/record-stack", get(record_stack))
         .route(
+            "/telescope.js",
+            get(|| async {
+                (
+                    [("content-type", "text/javascript")],
+                    include_str!("telescope.js"),
+                )
+            }),
+        )
+        .route(
             "/waterfall-regions.js",
             get(|| async {
                 (

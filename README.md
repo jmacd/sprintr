@@ -338,6 +338,15 @@ record, or press **T** for the selected span's timeline. **Home** or a
 double-click on empty space fits the trace. The arrow keys pan; **+** and
 **-** zoom. Press **G** for the entity graph or **L** for the span list.
 
+Hover or keyboard-focus a span to see its **scope** in the translucent panel
+anchored to the left edge of the canvas. The
+overlay walks recorded parent IDs from the root to that span, including
+off-screen parents. Each group names the span that supplied its `key = value`
+rows. Pin the panel and hover a key for its declared type or a value for its
+unclipped preview. Rebinding a name stays visible
+under its own span; an unchanged propagated entity role is shown once.
+Press **A** to pin the overlay for scrolling and **Esc** to dismiss it.
+
 The overview is a miniature of the same waterfall: long horizontal marks are
 long spans, and blank space is time with no recorded span on those rows.
 The translucent **Color by depth** key lists the depths in view and an example

@@ -103,6 +103,22 @@
 .waterfall-legend li { display:grid;grid-template-columns:13px auto minmax(0,1fr);align-items:center;gap:.45rem; }
 .waterfall-legend li span { white-space:nowrap;overflow:hidden;text-overflow:ellipsis; }
 .waterfall-legend li span:last-child { color:var(--muted); }
+.span-telescope { position:fixed;left:0;top:1.75rem;z-index:2;pointer-events:none;overflow:hidden;
+  color-scheme:light;--muted:#465e68;--line:#c9d6d9;
+  width:min(34rem,78vw);max-height:55dvh;
+  padding:.5rem .75rem;border:1px solid var(--line);border-left:0;border-radius:0 .5rem .5rem 0;
+  background:rgb(248 252 251 / 88%);color:#172d36;
+  font:inherit;overflow-wrap:anywhere; }
+.span-telescope.pinned { pointer-events:auto;overflow:auto;overscroll-behavior:contain; }
+.span-telescope table { width:100%;margin-top:.4rem;table-layout:fixed;border-collapse:collapse; }
+.span-telescope col:first-child { width:44%; }
+.span-telescope col:nth-child(2) { width:1.4em; }
+.span-telescope th,.span-telescope td { padding:.1rem 0;text-align:left;white-space:nowrap;overflow:hidden;text-overflow:ellipsis; }
+.span-telescope th { font-weight:550; }
+.span-telescope th[scope=rowgroup] { padding-top:.35rem;border-top:1px solid var(--line);color:var(--muted);font-weight:650; }
+.span-telescope td[aria-hidden] { text-align:center;color:var(--muted); }
+.span-telescope small { color:var(--muted); }
+.span-telescope > div > small { display:block; }
 .region-record { stroke:#bf7300;stroke-dasharray:4 3;pointer-events:none; }
 @media (max-width: 55rem) {
   .waterfall-view .panes { grid-template-columns:minmax(0,1fr); }

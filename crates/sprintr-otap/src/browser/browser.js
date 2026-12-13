@@ -121,6 +121,7 @@ async function waterfall(s,data,signal) {
       // The empty address sorts before every record exactly at the viewport start.
       loadEvents:(id,from,abort)=>get("timeline",new URLSearchParams({span:`${s.get("chart")}/${id}`,after_time:from,after_address:""}),abort),
       loadStack:(address,abort)=>get("record-stack",new URLSearchParams({chart:s.get("chart"),address}),abort),
+      loadAttributes:(ids,abort)=>get("entity-graph",new URLSearchParams({chart:s.get("chart"),layer:"span-attributes",spans:ids.join(",")}),abort),
       save:camera=>{if(!signal.aborted)history.replaceState(history.state,"",href(current(),camera));},
       layout:name=>{location.hash=href(current(),{layout:name,...cursor});},
       open:(b,record)=>{location.hash=href(new URLSearchParams(),{...spanLog({span_id:b.id,trace_id:s.get("chart"),start_record:b.start,end_record:b.end}),focus:record||b.start||b.end});}

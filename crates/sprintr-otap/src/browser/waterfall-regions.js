@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import {telescope} from "./telescope.js";
 const NS="http://www.w3.org/2000/svg";
 // The plot's viewBox is in CSS pixels, independent of display pixel density.
 const READABLE=12;
@@ -165,7 +166,7 @@ function stackBox(g,stack,address,kind,x,y,width,slots,size){
   }
 }
 
-export async function regionalWaterfall(host,data,s,{load,loadEvents,loadStack,save,open,layout,signal}){
+export async function regionalWaterfall(host,data,s,{load,loadEvents,loadStack,loadAttributes,save,open,layout,signal}){
   const origin=BigInt(data.world.lo),duration=Number(BigInt(data.world.hi)-origin),end=Math.max(1,duration);
   const all=[];let page=data;
   for(;;){
@@ -181,10 +182,12 @@ export async function regionalWaterfall(host,data,s,{load,loadEvents,loadStack,s
   const rows=ancestry(all,byId),count=rows.length;
   host.replaceChildren();
   const chart=svg("svg",{class:"region-chart",tabindex:0,role:"group","aria-label":"Trace waterfall: time across, ancestry down"},host);
-  const help="Scroll to zoom, drag to pan. Click a span to focus, then press T for its timeline. Home fits the trace. G opens the entity graph; L opens the span list.";
+  const help="Hover or focus a span for its ancestor attributes. A pins the overlay; Escape dismisses it. Scroll to zoom, drag to pan. Click a span to focus, then press T for its timeline. Home fits the trace. G opens the entity graph; L opens the span list.";
   svg("desc",{},chart,help);
   const drawing=svg("g",{},chart);
   const updateKey=colorKey(host);
+  const scope=telescope(host,byId,loadAttributes,signal);
+  let pointer=null;
   let win={lo:0,hi:end,first:0,last:count},picked=byId.get(data.picked?.span_id);
   let mark=data.mark_ns==null?null:Number(BigInt(data.mark_ns)-origin),drag=null,lastBlank=null,raf=0,timer=0,cells=new Map();
   let frame={left:0,top:0,w:1,h:1},stackPitch=0;
@@ -350,6 +353,19 @@ export async function regionalWaterfall(host,data,s,{load,loadEvents,loadStack,s
       }
     }
     if(mark!=null&&mark>=win.lo&&mark<=win.hi)svg("line",{x1:x(mark),x2:x(mark),y1:0,y2:h,class:"region-record"},plot);
+    if(pointer&&!drag)hoverAt(document.elementFromPoint(...pointer),...pointer);
+  }
+  function hoverAt(target,x,y){
+    const hit=target?.closest("[data-owner],[data-work-span]")?.dataset;
+    let b=byId.get(hit?.owner??hit?.workSpan);
+    if(!b&&target?.closest("[data-region]")){
+      const rect=chart.getBoundingClientRect(),pitch=frame.h/(win.last-win.first);
+      const row=win.first+(y-rect.top-frame.top)/pitch;
+      const t=win.lo+(x-rect.left-frame.left)*(win.hi-win.lo)/frame.w;
+      const candidate=rows[Math.floor(row)];
+      if(pitch>=1&&candidate&&t>=candidate.t0&&t<=candidate.t1)b=candidate;
+    }
+    scope.hover(b??null);
   }
   function hit(target){return target.closest("[data-event],[data-work-span],[data-region]")?.dataset;}
   function activate(d,clientX){
@@ -374,10 +390,14 @@ export async function regionalWaterfall(host,data,s,{load,loadEvents,loadStack,s
   }
   chart.onpointerdown=e=>{
     if(e.button!==0||drag)return;
+    scope.reset();pointer=null;
     chart.focus({preventScroll:true});chart.setPointerCapture(e.pointerId);
     drag={id:e.pointerId,x:e.clientX,y:e.clientY,win,hit:hit(e.target),moved:false};
   };
   chart.onpointermove=e=>{
+    if(!drag&&e.pointerType!=="touch"){
+      pointer=[e.clientX,e.clientY];hoverAt(e.target,...pointer);return;
+    }
     if(drag?.id!==e.pointerId)return;
     const dx=e.clientX-drag.x,dy=e.clientY-drag.y;drag.moved||=Math.abs(dx)+Math.abs(dy)>4;
     if(drag.moved){
@@ -393,6 +413,12 @@ export async function regionalWaterfall(host,data,s,{load,loadEvents,loadStack,s
     else lastBlank={time:e.timeStamp,x:d.x,y:d.y};
   };
   chart.onpointercancel=()=>{drag=null;};
+  chart.onpointerleave=()=>{pointer=null;scope.hover(null);};
+  chart.onfocusin=e=>{
+    if(e.target===chart)return;
+    const r=e.target.getBoundingClientRect();hoverAt(e.target,r.x+r.width/2,r.y+r.height/2);
+  };
+  chart.onfocusout=()=>scope.hover(null);
   chart.addEventListener("wheel",e=>{
     e.preventDefault();const rect=chart.getBoundingClientRect();
     zoom(2**clamp(-e.deltaY*(e.deltaMode===1?16:e.deltaMode===2?frame.h:1)/180,-2,2),
@@ -402,7 +428,7 @@ export async function regionalWaterfall(host,data,s,{load,loadEvents,loadStack,s
     if(e.metaKey||e.ctrlKey||e.altKey)return;
     if(["Enter"," "].includes(e.key)&&hit(e.target)){e.preventDefault();activate(hit(e.target));chart.focus();return;}
     const dt=(win.hi-win.lo)/4,dr=(win.last-win.first)/4;
-    const actions={Home:whole,"+":()=>zoom(1.6),"=":()=>zoom(1.6),"-":()=>zoom(1/1.6),
+    const actions={Home:whole,a:()=>scope.pin(),Escape:()=>{pointer=null;scope.reset();},"+":()=>zoom(1.6),"=":()=>zoom(1.6),"-":()=>zoom(1/1.6),
       ArrowLeft:()=>camera(win.lo-dt,win.hi-dt,win.first,win.last),ArrowRight:()=>camera(win.lo+dt,win.hi+dt,win.first,win.last),
       ArrowUp:()=>camera(win.lo,win.hi,win.first-dr,win.last-dr),ArrowDown:()=>camera(win.lo,win.hi,win.first+dr,win.last+dr),
       g:()=>layout("graph"),l:()=>layout("list"),t:()=>{if(picked)openRecord(picked,mark==null?null:s.get("mark"));}};
