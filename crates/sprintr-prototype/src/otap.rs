@@ -401,6 +401,9 @@ impl<S: Sink> Logger<S> {
             pending.schema(&self.accepted, record.record_relation);
             pending.entity(&self.accepted, record, record.thread)?;
             if let EventKind::SpanStart(s) = args.kind {
+                for &index in &s.attribute_schema {
+                    pending.schema(&self.accepted, index);
+                }
                 pending.schema(&self.accepted, s.entities.span.relation);
                 pending.schema(&self.accepted, s.entities.trace.entity().relation);
             }

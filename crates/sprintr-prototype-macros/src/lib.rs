@@ -232,12 +232,13 @@ fn attribute(root: &Path, item: AttributeItem) -> syn::Result<Tokens> {
         AttributeType::Value(ty) => {
             let value_type = match ty.to_token_stream().to_string().as_str() {
                 "str" => quote!(#root::RelationType::String),
+                "[String]" => quote!(#root::RelationType::StringArray),
                 "u64" => quote!(#root::RelationType::U64),
                 "[u64]" => quote!(#root::RelationType::U64Array),
                 _ => {
                     return Err(syn::Error::new_spanned(
                         ty,
-                        "attribute types are `str`, `u64`, `[u64]`, or `entity(relation)`",
+                        "attribute types are `str`, `[String]`, `u64`, `[u64]`, or `entity(relation)`",
                     ));
                 }
             };
@@ -695,27 +696,28 @@ fn compile(input: &Input, capture: Capture) -> syn::Result<Compiled> {
     })
 }
 
+struct EventInput(Option<Expr>, Input);
+impl Parse for EventInput {
+    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
+        let extra = if input.peek(syn::token::Bracket) {
+            let value;
+            syn::bracketed!(value in input);
+            let e = value.parse()?;
+            if !value.is_empty() {
+                return Err(value.error("expected a single expression"));
+            }
+            Some(e)
+        } else {
+            None
+        };
+        Ok(Self(extra, input.parse()?))
+    }
+}
+
 /// Write a statement whose template carries the given static named values.
 #[proc_macro]
 pub fn record(input: TokenStream) -> TokenStream {
-    struct Record(Option<Expr>, Input);
-    impl Parse for Record {
-        fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
-            let encoding = if input.peek(syn::token::Bracket) {
-                let value;
-                syn::bracketed!(value in input);
-                let e = value.parse()?;
-                if !value.is_empty() {
-                    return Err(value.error("expected a single encoding"));
-                }
-                Some(e)
-            } else {
-                None
-            };
-            Ok(Self(encoding, input.parse()?))
-        }
-    }
-    let Record(encoding, input) = parse_macro_input!(input as Record);
+    let EventInput(encoding, input) = parse_macro_input!(input as EventInput);
     let encoding = encoding.map_or_else(|| quote!(None), |e| quote!(Some(#e)));
     event(input, format_ident!("write_event"), quote!(, #encoding))
 }
@@ -723,11 +725,9 @@ pub fn record(input: TokenStream) -> TokenStream {
 /// Record a start and return the single lifecycle owner.
 #[proc_macro]
 pub fn span(input: TokenStream) -> TokenStream {
-    event(
-        parse_macro_input!(input as Input),
-        format_ident!("start_span"),
-        Tokens::new(),
-    )
+    let EventInput(attributes, input) = parse_macro_input!(input as EventInput);
+    let attributes = attributes.map_or_else(|| quote!([]), |e| quote!(#e));
+    event(input, format_ident!("start_span"), quote!(, #attributes))
 }
 
 fn event(input: Input, method: Ident, extra: Tokens) -> TokenStream {

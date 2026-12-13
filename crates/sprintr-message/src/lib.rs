@@ -77,6 +77,8 @@ pub enum RelationKind {
 #[serde(rename_all = "lowercase")]
 pub enum RelationType {
     String,
+    #[serde(rename = "[string]")]
+    StringArray,
     U64,
     #[serde(rename = "[u64]")]
     U64Array,
@@ -132,6 +134,7 @@ impl RelationDefinition {
                     && matches!(
                         self.value_type,
                         RelationType::String
+                            | RelationType::StringArray
                             | RelationType::U64
                             | RelationType::U64Array
                             | RelationType::Entity(_)

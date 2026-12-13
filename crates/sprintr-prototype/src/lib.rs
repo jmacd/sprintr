@@ -34,7 +34,7 @@ use statement::Statement;
 use stream::StreamState;
 
 pub use context::{Context, ContextEntity, EntityContext};
-pub use declare::{Attribute, Entity, Named};
+pub use declare::{Attribute, Entity, Named, SpanAttribute};
 pub use entity::BorrowedArgument as Value;
 pub use entity::{EntityHandle, EntityIdentity, IdentityScopeRef, IdentityValues, Within};
 pub use exception::{ExceptionRef, StructuredError};
@@ -309,8 +309,13 @@ macro_rules! context {
 
 /// Record a span start and return its sole close owner. Entering the span is
 /// explicit, using [`Span::in_scope`]; closing records a separate end statement.
+/// `span!(attributes = [path.bind("/input")], "open")` stores declared values
+/// on the span definition once, independently of its display name.
 #[macro_export]
 macro_rules! span {
+    (attributes = $attributes:expr, $($input:tt)*) => {
+        $crate::__span!([$attributes] $crate; [$crate::schema::log_kind::SPAN_START]; $($input)*)
+    };
     ($($input:tt)*) => { $crate::__span!($crate; [$crate::schema::log_kind::SPAN_START]; $($input)*) };
 }
 
@@ -664,13 +669,14 @@ pub mod __private {
         )
     }
 
-    pub fn start_span(
+    pub fn start_span<const N: usize>(
         statement: &'static Statement,
         stack: io::Result<&[u64]>,
         arguments: &[BorrowedArgument<'_>],
+        attributes: [crate::SpanAttribute; N],
     ) -> crate::Span {
         let base = Context::current();
-        let start = super::span::Start::new(&base);
+        let start = super::span::Start::new(&base, attributes);
         let (reference, entities) = match start {
             Ok(start) => {
                 let reference = accepted_address(dispatch(

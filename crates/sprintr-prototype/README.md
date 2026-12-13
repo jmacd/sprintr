@@ -544,6 +544,12 @@ assert_eq!(environment::STAGING.description(), "Pre-production testing");
 
 Each doc comment is the recorded description and is required. Attribute values
 are `str`, `u64`, or an entity of a relation declared with `entity(relation)`.
+Span starts also accept declared properties independently of the span's name:
+`span!(attributes = [account_name.bind("Ada"), retry_count.bind(2)], "request")`.
+Use `[String]` for an ordered string-list property such as an argument vector.
+The span entity stores the values once under `attributes`, with the same
+recorded relation names and schemas used by the rest of the SDK. Children
+refer to their parent; they do not copy its properties.
 Entity relations hold object values; statically named values
 such as `log.level:INFO` are the unusual case.
 `#[anonymous]` marks a relation whose values have no names, such as
