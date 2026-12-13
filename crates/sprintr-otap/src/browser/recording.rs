@@ -365,6 +365,8 @@ impl Recording {
         .await?;
         self.materialize("attr_occurrences", include_str!("attribute_values.sql"))
             .await?;
+        self.materialize("span_attributes", include_str!("span_attributes.sql"))
+            .await?;
         // Assign equal long values a single exact token in a spillable sort.
         // Interactive aggregates need only the short token, never the bulk text.
         self.materialize("attribute_values", "SELECT address,name,slot_owner,arg_label,ty,
@@ -481,6 +483,8 @@ mod tests {
         attributes! {
             /// Work that submitted this task
             requester: entity(sprintr_prototype::schema::span) = "test.requested_by";
+            /// Argument tokens recorded on the requester
+            test_args: [String] = "test.command_args";
         }
         let dir = tempfile::tempdir().unwrap();
         create_tables(dir.path()).unwrap();
@@ -497,7 +501,10 @@ mod tests {
         let mut logger = Logger::new(sink, (64usize << 10).try_into().unwrap());
         logger.start().unwrap();
         let make = |n: u32| {
-            let request = span!("lookup {n:x}");
+            let request = span!(
+                attributes = [test_args.bind(&["lookup".into(), format!("input {n}")])],
+                "lookup {n:x}"
+            );
             let reference = request.export(guid).unwrap();
             let task = request.in_scope(|| {
                 requester
@@ -609,6 +616,29 @@ mod tests {
             assert_eq!(bars.len(), 2);
             let worker = bars.iter().find(|r| r["span_id"] == id).unwrap();
             assert_eq!(worker["name"], "work");
+            let parent = worker["parent"].as_str().unwrap();
+            let scoped = db
+                .entity_graph(
+                    serde_json::from_value(json!({
+                        "chart":chart,"layer":"span-attributes","spans":format!("{parent},{id}")
+                    }))
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            let args: Vec<_> = scoped["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|r| r["name"] == "test.command_args")
+                .collect();
+            assert_eq!(args.len(), 1);
+            assert_eq!(args[0]["span_id"], parent);
+            assert_eq!(args[0]["type"], "[string]");
+            assert_eq!(
+                args[0]["value"],
+                json!(["lookup", format!("input {}", n + 1)]).to_string()
+            );
             assert_eq!(worker["context_label"], format!("lookup {}", n + 1));
             assert!(
                 bars.iter()

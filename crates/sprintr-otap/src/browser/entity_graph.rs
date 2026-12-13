@@ -16,11 +16,47 @@ pub(super) struct GraphQuery {
     after: Option<String>,
     after_field: Option<String>,
     addresses: Option<String>,
+    spans: Option<String>,
 }
 
 impl Recording {
     pub(super) async fn entity_graph(&self, q: GraphQuery) -> io::Result<Value> {
         let trace = trace_id(&q.chart)?;
+        if q.layer == "span-attributes" {
+            let ids: Vec<_> = q.spans.as_deref().unwrap_or("").split(',').collect();
+            if ids.len() > 32 || ids.iter().any(|id| !super::trace_map::hex_id(id, 16)) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "expected 1 to 32 span IDs",
+                ));
+            }
+            let mut args = vec![ScalarValue::from(trace)];
+            args.extend(ids.into_iter().map(ScalarValue::from));
+            let slots = (2..=args.len())
+                .map(|i| format!("${i}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let rows=self.rows(&format!("SELECT span_id,name,field,declaration,substr(val,1,4096) AS value,
+                length(val)>4096 AS shortened FROM span_attributes WHERE trace_id=$1 AND span_id IN ({slots})
+                ORDER BY span_id,name,field"),args).await?;
+            let mut bindings = Vec::new();
+            for mut row in rows {
+                let schema: sprintr_prototype::RelationDefinition = serde_json::from_str(
+                    row["declaration"]
+                        .as_str()
+                        .ok_or_else(|| io::Error::other("missing attribute declaration"))?,
+                )
+                .map_err(io::Error::other)?;
+                if schema.kind == sprintr_prototype::RelationKind::Attribute {
+                    row.as_object_mut()
+                        .expect("query row")
+                        .remove("declaration");
+                    row["type"] = json!(schema.value_type);
+                    bindings.push(row);
+                }
+            }
+            return Ok(json!({"rows":bindings}));
+        }
         if q.layer == "messages" {
             let addresses: Vec<String> =
                 serde_json::from_str(q.addresses.as_deref().unwrap_or("[]"))

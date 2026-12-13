@@ -28,7 +28,7 @@ pub(super) fn trace_id(id: &str) -> io::Result<&str> {
         Err(invalid("expected a trace ID"))
     }
 }
-fn hex_id(id: &str, n: usize) -> bool {
+pub(super) fn hex_id(id: &str, n: usize) -> bool {
     id.len() == n
         && id
             .bytes()
