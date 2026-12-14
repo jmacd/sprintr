@@ -345,7 +345,8 @@ off-screen parents. Each group names the span that supplied its `key = value`
 rows. Pin the panel and hover a key for its declared type or a value for its
 unclipped preview. Rebinding a name stays visible
 under its own span; an unchanged propagated entity role is shown once.
-Press **A** to pin the overlay for scrolling and **Esc** to dismiss it.
+Press **A** to pin the overlay for scrolling. Click an entity-valued binding
+to open its target in the graph; **Esc** dismisses the overlay.
 
 The overview is a miniature of the same waterfall: long horizontal marks are
 long spans, and blank space is time with no recorded span on those rows.
@@ -359,6 +360,9 @@ In the **Entity graph**, time runs down the
 left waterfall; on the right each entity appears once, grouped by its recorded type.
 Event markers and definitions recorded at the same time share a vertical
 coordinate. Simultaneous definitions spread horizontally within their type.
+Use **Application entities** to find recorded instances by type without
+hunting for a dot. An entity's **Related records** opens its definition and
+uses in the selected trace when they share one exact definition reference.
 
 The line at zero marks the recorded root start, or the first trace event if
 the root definition is missing. Earlier definitions appear above it in a

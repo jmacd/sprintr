@@ -37,7 +37,8 @@ export function graphModel(trace,bars,facts){
   }
   function definition(guid,key,ts){
     const id=defId(guid,key),d=defs.get(id),type=typeOf(key);
-    const n=node(id,type,d?.ts??null,{...d,guid,key,label:d?.body?.msg||key,missing:!d});
+    const display=d?.body?.["display.name"];
+    const n=node(id,type,d?.ts??null,{...d,guid,key,label:typeof display==="string"?display:d?.body?.msg||key,missing:!d});
     if(!d||expanded.has(id))return n;
     expanded.add(id);
     const schema=(r,role)=>edge(n,definition(guid,`log.relation:${r}`,ts),role);
@@ -100,6 +101,12 @@ export function graphModel(trace,bars,facts){
         label:`record ${id.split("/").at(-1)}`,external:true,when:"Event"});
     const role=l.field.startsWith("context.")?l.field.slice(8):l.role;
     edge(e,to,role);
+    if(l.target_record&&l.target.includes("/defs/")){
+      // One logical identity can have several definition origins. Only offer
+      // an exact-reference pivot when it identifies all uses in this trace.
+      if(to.reference===undefined)to.reference=l.target;
+      else if(to.reference!==l.target)to.reference=null;
+    }
     if(l.field.startsWith("context."))edge(e,definition(e.guid,`log.relation:${role}`,e.ts),"context schema");
   }
   // A referenced definition may have been published before this trace. Its
@@ -123,7 +130,7 @@ function html(tag,cls,parent,text){
   const e=document.createElement(tag);e.className=cls;if(text!=null)e.textContent=text;parent.append(e);return e;
 }
 
-export async function entityCanvas(host,data,s,{load,geometry,detail,messages,save,open,signal}){
+export async function entityCanvas(host,data,s,{load,geometry,detail,messages,save,open,related,signal}){
   const panel=html("div","trace-workspace graph-workspace",host),tools=html("div","map-tools",panel);
   const status=html("p","meta",panel,"Reading the selected trace…");
   const stage=html("div","graph-stage",panel),viewport=html("div","trace-scroll",stage);
@@ -201,7 +208,8 @@ export async function entityCanvas(host,data,s,{load,geometry,detail,messages,sa
     }
     baseW+=Math.max(1,slots.length)*224+32;groups.push({type,start,end:baseW});
   });
-  let selected=nodes.get(s.get("entity"))||nodes.get(s.get("mark"))||nodes.get(s.get("focus"));
+  const target=s.get("entity");
+  let selected=nodes.get(target)||(target&&nodes.get(decodeTarget(target)))||nodes.get(s.get("mark"))||nodes.get(s.get("focus"));
   if(!selected&&data.picked)selected=nodes.get(data.picked.start_record||data.picked.end_record);
   const DETAIL=1.6;
   let scale=1,w=0,h=0,raf=0,timer=0,drag,lookup,details=null,initial=true,loadingText=false;
@@ -225,6 +233,17 @@ export async function entityCanvas(host,data,s,{load,geometry,detail,messages,sa
   if(!document.fullscreenEnabled)full.hidden=true;
   const eventsLink=html("button","",inspector,"Open full record");eventsLink.type="button";
   eventsLink.onclick=()=>{if(selected?.r)open(selected.id);else if(selected?.origin)open(selected.origin);};
+  const appTypes=types.filter(t=>!ranks.includes(t)&&columns.get(t).some(n=>n.body));
+  let entities;
+  if(appTypes.length){
+    const field=html("label","graph-entities",tools,"Application entities");
+    entities=html("select","",field);entities.add(new Option("Choose an entity…",""));
+    for(const t of appTypes){
+      const group=html("optgroup","",entities);group.label=t;
+      for(const n of columns.get(t))if(n.body)group.append(new Option(titleOf(n),n.id));
+    }
+    entities.onchange=()=>pick(nodes.get(entities.value));
+  }
   html("span","meta",tools,"Scroll to zoom · drag to pan · click for detail");
   const vw=()=>Math.max(1,viewport.clientWidth),vh=()=>Math.max(1,viewport.clientHeight);
   const minScale=()=>Math.min(vw()/baseW,vh()/baseH);
@@ -266,15 +285,20 @@ export async function entityCanvas(host,data,s,{load,geometry,detail,messages,sa
     find.textContent=selected?"Zoom to selection":"Zoom to detail";
     if(!selected){badge.textContent="Click a point to zoom in and inspect it.";return;}
     const n=selected, time=n.ts==null?"Time not recorded":`${n.when||"Recorded"}: ${Number(n.ts-root)/1e6} ms relative to ${starts?"the trace root":"the first trace event"}`;
+    if(entities)entities.value=appTypes.includes(n.type)?n.id:"";
     badge.textContent=compact(n);
     meta.textContent=`${n.type} · ${time} · ${n.adj.length} connections`;
     const shortcut=(text,target)=>{
       const b=html("button","",shortcuts,text);b.type="button";b.title=compact(target);b.onclick=()=>pick(target);
     };
+    if(n.reference){
+      const b=html("button","",shortcuts,"Related records");b.type="button";b.onclick=()=>{remember();related(n.reference);};
+    }
     for(const [role,title] of [["captured stack","Show stack"],["statement","Statement"],["type","Type schema"],["watertown.requested_by","Requester"]]){
       const target=n.adj.find(e=>e.a===n&&e.role===role)?.b;
       if(target)shortcut(title,target);
     }
+    for(const e of n.adj)if(e.a===n&&appTypes.includes(e.b.type))shortcut(e.role,e.b);
     if(n.frames){
       html("strong","",properties,`Captured frames (${n.frames.length})`);
       const list=html("ol","",properties);
@@ -284,7 +308,14 @@ export async function entityCanvas(host,data,s,{load,geometry,detail,messages,sa
     }else if(n.body){
       const fields=html("dl","",properties);
       for(const [k,v] of Object.entries(n.body)){
-        html("dt","",fields,k);html("dd","",fields,typeof v==="string"?v:JSON.stringify(v));
+        html("dt","",fields,k);
+        const dd=html("dd","",fields);
+        if(k==="columns"&&Array.isArray(v)&&v.length&&v.every(c=>c&&typeof c.name==="string"&&typeof c.type==="string"&&typeof c.nullable==="boolean"&&Object.keys(c).length===3)){
+          const table=html("table","graph-columns",dd),head=table.createTHead().insertRow();
+          for(const label of ["Column","Type","Nullable"])html("th","",head,label).scope="col";
+          const body=table.createTBody();
+          for(const c of v){const row=body.insertRow();for(const val of [c.name,c.type,c.nullable?"yes":"no"])html("td","",row,val);}
+        }else dd.textContent=typeof v==="string"?v:JSON.stringify(v);
       }
     }
     const field=html("label","",nav,"Connections"),options=html("select","",field);

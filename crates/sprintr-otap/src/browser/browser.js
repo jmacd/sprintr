@@ -122,6 +122,7 @@ async function waterfall(s,data,signal) {
       loadEvents:(id,from,abort)=>get("timeline",new URLSearchParams({span:`${s.get("chart")}/${id}`,after_time:from,after_address:""}),abort),
       loadStack:(address,abort)=>get("record-stack",new URLSearchParams({chart:s.get("chart"),address}),abort),
       loadAttributes:(ids,abort)=>get("entity-graph",new URLSearchParams({chart:s.get("chart"),layer:"span-attributes",spans:ids.join(",")}),abort),
+      entityHref:target=>href(current(),{layout:"graph",entity:target,gx:null,gy:null,gz:null,...cursor}),
       save:camera=>{if(!signal.aborted)history.replaceState(history.state,"",href(current(),camera));},
       layout:name=>{location.hash=href(current(),{layout:name,...cursor});},
       open:(b,record)=>{location.hash=href(new URLSearchParams(),{...spanLog({span_id:b.id,trace_id:s.get("chart"),start_record:b.start,end_record:b.end}),focus:record||b.start||b.end});}
@@ -144,6 +145,7 @@ async function waterfall(s,data,signal) {
       messages:addresses=>get("entity-graph",graphQuery({layer:"messages",addresses:JSON.stringify(addresses)}),signal),
       detail:(address,abort)=>get("record",new URLSearchParams({address}),abort),
       save:camera=>{if(!signal.aborted)history.replaceState(history.state,"",href(current(),camera));},
+      related:target=>{location.hash=href(new URLSearchParams(),{trace:s.get("chart"),target});},
       open:address=>{location.hash=href(current(),{...switchView(null),focus:address});}
     });
     return;

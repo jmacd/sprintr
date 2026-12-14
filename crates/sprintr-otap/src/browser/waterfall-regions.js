@@ -166,7 +166,7 @@ function stackBox(g,stack,address,kind,x,y,width,slots,size){
   }
 }
 
-export async function regionalWaterfall(host,data,s,{load,loadEvents,loadStack,loadAttributes,save,open,layout,signal}){
+export async function regionalWaterfall(host,data,s,{load,loadEvents,loadStack,loadAttributes,entityHref,save,open,layout,signal}){
   const origin=BigInt(data.world.lo),duration=Number(BigInt(data.world.hi)-origin),end=Math.max(1,duration);
   const all=[];let page=data;
   for(;;){
@@ -186,7 +186,7 @@ export async function regionalWaterfall(host,data,s,{load,loadEvents,loadStack,l
   svg("desc",{},chart,help);
   const drawing=svg("g",{},chart);
   const updateKey=colorKey(host);
-  const scope=telescope(host,byId,loadAttributes,signal);
+  const scope=telescope(host,byId,loadAttributes,entityHref,signal);
   let pointer=null;
   let win={lo:0,hi:end,first:0,last:count},picked=byId.get(data.picked?.span_id);
   let mark=data.mark_ns==null?null:Number(BigInt(data.mark_ns)-origin),drag=null,lastBlank=null,raf=0,timer=0,cells=new Map();

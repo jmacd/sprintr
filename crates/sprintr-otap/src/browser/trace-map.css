@@ -34,6 +34,9 @@
 .entity-view aside { display:none; }
 .graph-views { display:flex; gap:1rem; align-items:center; }
 .graph-nav select { max-width:100%; }
+.graph-entities select { max-width:min(26rem,85vw); }
+.graph-columns { border-collapse:collapse; }
+.graph-columns th,.graph-columns td { padding:.15rem .4rem;text-align:left;border-bottom:1px solid var(--line); }
 .graph-stage { display:grid; grid-template-columns:minmax(0,1fr) clamp(17rem,24vw,25rem); height:max(45vh,calc(100dvh - 16rem)); min-height:14rem; }
 .graph-stage .trace-scroll { height:100%; min-height:0; }
 .graph-workspace:fullscreen .graph-stage { flex:1; min-height:0; }
@@ -118,6 +121,7 @@
 .span-telescope th[scope=rowgroup] { padding-top:.35rem;border-top:1px solid var(--line);color:var(--muted);font-weight:650; }
 .span-telescope td[aria-hidden] { text-align:center;color:var(--muted); }
 .span-telescope small { color:var(--muted); }
+.span-telescope a { color:#006451; }
 .span-telescope > div > small { display:block; }
 .region-record { stroke:#bf7300;stroke-dasharray:4 3;pointer-events:none; }
 @media (max-width: 55rem) {

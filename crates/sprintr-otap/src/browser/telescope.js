@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // The cache holds only local bindings. Even a parent outside the viewport is
 // reached through the recorded parent ID, never by time or worker thread.
-export function telescope(host,byId,load,signal){
+export function telescope(host,byId,load,entityHref,signal){
   const box=document.createElement("div"),cache=new Map();
   const starts=new Map();
   for(const span of byId.values())if(span.start)starts.set(span.start,span.name);
@@ -14,6 +14,9 @@ export function telescope(host,byId,load,signal){
     clearTimeout(timer);request?.abort();request=null;active=null;pinned=false;
     box.classList.remove("pinned");box.hidden=true;box.replaceChildren();
   }
+  box.onkeydown=e=>{
+    if(e.key==="Escape"){e.preventDefault();reset();host.querySelector(".region-chart")?.focus({preventScroll:true});}
+  };
   function render(chain){
     box.replaceChildren();const heading=line(box,"div","");
     line(heading,"strong",`Scope of ${active.name}`);
@@ -43,7 +46,11 @@ export function telescope(host,byId,load,signal){
         line(entry,"td","=").setAttribute("aria-hidden","true");
         const owner=row.type?.entity==="span"?starts.get(row.value.split("/defs/")[0]):null;
         const value=row.value+(row.shortened?"…":"");
-        line(entry,"td",owner??value).title=value;
+        const cell=line(entry,"td","");cell.title=value;
+        if(row.type?.entity&&!row.shortened){
+          const label=owner??(value.includes("/defs/")?decodeURIComponent(value.split("/defs/")[1]).replaceAll("~1","/").replaceAll("~0","~"):value);
+          const link=line(cell,"a",label);link.href=entityHref(value);link.tabIndex=pinned?0:-1;
+        }else cell.textContent=value;
       }
     }
     if(table.tBodies.length)box.append(table);
@@ -82,6 +89,7 @@ export function telescope(host,byId,load,signal){
     pin(){
       if(active&&!box.hidden){
         pinned=!pinned;box.classList.toggle("pinned",pinned);
+        for(const a of box.querySelectorAll("a"))a.tabIndex=pinned?0:-1;
         const hint=box.querySelector("div > small");
         if(hint)hint.textContent=pinned?"Pinned · Esc to dismiss":"A to pin and scroll · Esc to dismiss";
       }
