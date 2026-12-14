@@ -210,6 +210,9 @@ impl StreamState {
                 }
             }
             let thread = record.thread.id;
+            if let EventKind::Definition(e) = args.kind {
+                pending.entity(state, record, e)?;
+            }
             if let EventKind::SpanStart(start) = args.kind {
                 for &index in &start.attribute_schema {
                     pending.schema(state, index);

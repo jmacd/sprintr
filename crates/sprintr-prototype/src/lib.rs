@@ -296,7 +296,7 @@ macro_rules! context {
     (otel = $encoding:expr, $($input:tt)*) => {
         $crate::__private::created_context(
             $crate::Context::current(),
-            $crate::__record!([$encoding] $crate; [$crate::schema::log_kind::CONTEXT_START]; $($input)*)
+            $crate::__record!([$crate::__private::RecordAttachment::Encoding($encoding)] $crate; [$crate::schema::log_kind::CONTEXT_START]; $($input)*)
         )
     };
     ($($input:tt)*) => {
@@ -335,6 +335,7 @@ struct EventArgs<'a> {
 #[derive(Clone, Copy)]
 enum EventKind<'a> {
     Ordinary,
+    Definition(&'a EntityHandle),
     Encoded(&'a OtelEncoding),
     SpanStart(&'a span::Start),
     Exception(exception::Occurrence),
@@ -653,18 +654,27 @@ pub mod __private {
         }))
     }
 
+    pub enum RecordAttachment<'a> {
+        Encoding(&'a crate::OtelEncoding),
+        Definition(&'a crate::EntityHandle),
+    }
+
     pub fn write_event(
         statement: &Statement,
         stack: io::Result<&[u64]>,
         arguments: &[BorrowedArgument<'_>],
-        encoding: Option<&crate::OtelEncoding>,
+        attachment: Option<RecordAttachment<'_>>,
     ) -> io::Result<Option<RecordAddress>> {
         dispatch(
             statement,
             stack,
             super::EventArgs {
                 values: arguments,
-                kind: encoding.map_or(super::EventKind::Ordinary, super::EventKind::Encoded),
+                kind: match attachment {
+                    None => super::EventKind::Ordinary,
+                    Some(RecordAttachment::Encoding(e)) => super::EventKind::Encoded(e),
+                    Some(RecordAttachment::Definition(e)) => super::EventKind::Definition(e),
+                },
             },
         )
     }

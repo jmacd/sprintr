@@ -357,7 +357,7 @@ impl<S: Sink> Logger<S> {
         let roles = ContextAttrs::new(cx.entries())?;
         let span = match args.kind {
             EventKind::SpanStart(s) => Some((s.ids(), s.flags())),
-            EventKind::Ordinary => cx.span().map(|s| {
+            EventKind::Ordinary | EventKind::Definition(_) => cx.span().map(|s| {
                 (
                     crate::OtelSpanIds {
                         trace_id: s.trace_id(),
@@ -400,6 +400,9 @@ impl<S: Sink> Logger<S> {
             }
             pending.schema(&self.accepted, record.record_relation);
             pending.entity(&self.accepted, record, record.thread)?;
+            if let EventKind::Definition(e) = args.kind {
+                pending.schema(&self.accepted, e.relation);
+            }
             if let EventKind::SpanStart(s) = args.kind {
                 for &index in &s.attribute_schema {
                     pending.schema(&self.accepted, index);
@@ -444,6 +447,16 @@ impl<S: Sink> Logger<S> {
                     &mut self.def_lengths,
                     &plan.key,
                     &plan.template,
+                )?;
+            }
+            if let EventKind::Definition(e) = args.kind {
+                let body: serde_json::Value =
+                    serde_json::from_str(e.encoded_body()).map_err(crate::json_error)?;
+                stage_def(
+                    &mut self.scratch,
+                    &mut self.def_lengths,
+                    &e.payload.key,
+                    &body,
                 )?;
             }
             if let EventKind::SpanStart(s) = args.kind {

@@ -471,6 +471,68 @@ mod tests {
 
     #[cfg(feature = "recording")]
     #[tokio::test]
+    async fn published_provider_has_one_definition_and_exact_cross_thread_links() {
+        use sprintr_otap::{
+            BatchSink, Logger,
+            recording::{create_tables, write_partition},
+        };
+        use sprintr_prototype::{attributes, entities, info, span};
+        entities! {
+            /// Table in the native publication fixture
+            #[anonymous]
+            fixture_table = "test.table";
+        }
+        attributes! {
+            /// Actual table used by the operation
+            uses: entity(fixture_table) = "test.uses_table";
+        }
+        let dir = tempfile::tempdir().unwrap();
+        create_tables(dir.path()).unwrap();
+        let dest = dir.path().to_owned();
+        let guid = 17u128.try_into().unwrap();
+        let budget = 65536usize.try_into().unwrap();
+        let sink = BatchSink::new(
+            guid,
+            "table".into(),
+            1u16.try_into().unwrap(),
+            budget,
+            move |b| write_partition(&dest, b),
+        )
+        .unwrap();
+        let mut logger = Logger::new(sink, budget);
+        logger.start().unwrap();
+        let (target, role) = logger.with_default(|| {
+            let target = fixture_table
+                .publish(guid, json!({"columns":["temp"]}))
+                .unwrap();
+            let role = uses.context(&target).unwrap();
+            role.in_scope(|| info!("registered source"));
+            (target, role)
+        });
+        std::thread::spawn(move || {
+            logger.with_default(|| role.in_scope(|| span!("scan").in_scope(|| info!("read"))));
+            logger.flush().unwrap();
+        })
+        .join()
+        .unwrap();
+        let db = Recording::open(dir.path(), None, 128 << 20).await.unwrap();
+        let rows=db.rows("SELECT d.origin,sprintr_json(a.raw) AS body FROM definitions d
+            JOIN records r ON r.address=d.origin JOIN attrs a ON a.part=r.part AND a.rid=r.rid AND a.key=d.field WHERE d.field=$1",
+            vec![format!("defs.{}",target.key).into()]).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["body"], r#"{"columns":["temp"]}"#);
+        let origins=db.rows("SELECT DISTINCT r.tid,x.target_record FROM refs x JOIN records r ON r.address=x.source
+            WHERE field='context.test.uses_table' AND target=$1",vec![target.to_string().into()]).await.unwrap();
+        assert_eq!(origins.len(), 2);
+        assert!(
+            origins
+                .iter()
+                .all(|r| r["target_record"] == target.origin.to_string())
+        );
+    }
+
+    #[cfg(feature = "recording")]
+    #[tokio::test]
     async fn interleaved_tasks_link_only_to_their_own_published_definition() {
         use sprintr_otap::{
             BatchSink, Logger,

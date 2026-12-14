@@ -654,6 +654,13 @@ Another output on the same thread defines the object on first use there.
 Handles share immutable bytes through `Arc`. Transferring a handle within a
 process is distinct from exporting a reference to a particular recorded definition.
 
+For cross-thread observation in native OTAP or JSON Lines, use
+`session.publish(execution_guid, object)?` on a started output. This assigns
+a fresh identity and returns a `GlobalEntityRef` only after the definition
+record is accepted. Bind that reference to a declared `entity(session)` role
+with `role.context(&reference)?`. Records in that scope carry the reference,
+including on another worker; the object's payload is not repeated.
+
 ### Collisions
 
 The compiler cannot check declarations across independently compiled crates,

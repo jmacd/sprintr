@@ -114,6 +114,25 @@ fn object(value: impl Serialize) -> io::Result<Map<String, Value>> {
 }
 
 impl Entity<true> {
+    /// Publish one fresh immutable entity and return its exact, transferable
+    /// definition reference. A rejected record never produces a usable reference.
+    #[allow(unsafe_code)] // linkme callsite registration
+    pub fn publish(
+        &'static self,
+        guid: std::num::NonZeroU128,
+        value: impl Serialize,
+    ) -> io::Result<crate::GlobalEntityRef> {
+        let entity = self.new(value)?;
+        let kind = entity.identity().entity_type();
+        let record = crate::__record!([crate::__private::RecordAttachment::Definition(&entity)]
+            crate; [crate::schema::log_level::INFO]; "defined {kind:s}")?
+        .ok_or_else(|| io::Error::other("entity publication requires a started output"))?;
+        Ok(crate::GlobalEntityRef {
+            origin: crate::GlobalRecordRef { guid, record },
+            key: entity.payload.key.clone(),
+        })
+    }
+
     /// Give a serializable object a new process-local identity. No record is written yet.
     #[allow(clippy::new_ret_no_self, clippy::wrong_self_convention)]
     pub fn new(&'static self, value: impl Serialize) -> io::Result<EntityHandle> {
