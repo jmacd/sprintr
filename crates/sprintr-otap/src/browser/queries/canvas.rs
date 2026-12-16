@@ -42,6 +42,7 @@ pub(crate) struct CanvasQuery {
     val: Option<String>,
     scope_guid: Option<String>,
     scope_trace: Option<String>,
+    scope_source: Option<String>,
     from_ns: Option<i64>,
     to_ns: Option<i64>,
     after_time: Option<i64>,
@@ -51,6 +52,9 @@ pub(crate) struct CanvasQuery {
 impl Selection {
     fn canvas_scope_filter(&self, b: &mut Bind) -> io::Result<String> {
         let mut clauses = vec!["true".to_owned()];
+        if let Some(source) = &self.scope_source {
+            clauses.push(format!("r.source_name={}", b.text(source)));
+        }
         if let Some(guid) = &self.scope_guid {
             if !crate::trace_map::hex_id(guid, 32) {
                 return Err(invalid("expected an execution GUID"));
@@ -151,7 +155,11 @@ impl Recording {
         }
         let scope_params = b.0.len();
         let filter = q.filter(b)?;
-        if q.subject.is_none() && q.highlight.is_none() && q.mode == Mode::Highlight {
+        if q.subject.is_none()
+            && q.highlight.is_none()
+            && q.highlight_attr.is_none()
+            && q.mode == Mode::Highlight
+        {
             return Ok((format!(
                 "WITH displayed AS (SELECT r.*,true AS matched,false AS defined,0 AS uses,NULL AS marked_fields
                  FROM records r WHERE {scope} AND {filter})"
@@ -161,9 +169,13 @@ impl Recording {
             Some(target) => Some(self.canvas_subject(target).await?),
             None => None,
         };
-        let highlight = match &q.highlight {
-            Some(target) => Some(self.canvas_subject(target).await?),
-            None => subject.clone(),
+        let highlight = match (&q.highlight, &q.highlight_attr) {
+            (Some(_), Some(_)) => {
+                return Err(invalid("choose an entity or a declaration to highlight"));
+            }
+            (Some(target), None) => Some(self.canvas_subject(target).await?),
+            (None, Some(_)) => None,
+            (None, None) => subject.clone(),
         };
         let resolved = subject.as_ref().is_none_or(|s| s.1);
         let (join, eligible) = if b.0.len() == scope_params {
@@ -206,9 +218,15 @@ impl Recording {
                 )
             }
         };
-        let (marks,columns) = match highlight {
-            None => (String::new(),"false AS defined,0 AS uses,NULL AS marked_fields"),
-            Some((key,_)) => (format!(
+        let (marks,columns) = match (highlight,&q.highlight_attr) {
+            (_,Some(name)) => (format!(
+                "LEFT JOIN (SELECT address,count(*) AS uses,
+                    array_agg(coalesce(field,concat('@',name)) ORDER BY field) AS marked_fields
+                 FROM attribute_values WHERE slot_owner IS NULL AND name={} GROUP BY address) h
+                 ON h.address=r.address",b.text(name)),
+                "false AS defined,coalesce(h.uses,0) AS uses,h.marked_fields"),
+            (None,None) => (String::new(),"false AS defined,0 AS uses,NULL AS marked_fields"),
+            (Some((key,_)),None) => (format!(
                 "LEFT JOIN (SELECT address,bool_or(defined) AS defined,count(*) FILTER (WHERE direct) AS uses,
                    bool_or(direct AND ({role})) AS qualifies,array_agg(field ORDER BY field) AS marked_fields FROM canvas_entities
                    WHERE (defined OR direct) AND entity_id={} GROUP BY address) h ON h.address=r.address",b.text(&key)),
@@ -242,6 +260,7 @@ impl Recording {
         let predicates = Selection {
             scope_guid: q.scope_guid,
             scope_trace: q.scope_trace,
+            scope_source: q.scope_source,
             statement: q.statement,
             attr: q.attr,
             slot: q.slot,

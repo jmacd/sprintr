@@ -14,10 +14,37 @@ use otel_arrow_dfe_pdata::otlp::attributes::cbor::{
     SerializedAttributeScalarValue, SerializedValuePathElement, read_cbor_scalar,
 };
 use serde_json::Value;
-use std::{io, path::Path, sync::Arc};
+use std::{
+    collections::BTreeSet,
+    io,
+    path::{Path, PathBuf},
+    str::FromStr,
+    sync::Arc,
+};
+
+#[derive(Clone, Debug)]
+pub(super) struct Input {
+    pub name: String,
+    pub root: PathBuf,
+}
+
+impl FromStr for Input {
+    type Err = String;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let (name, path) = value.split_once('=').ok_or("expected NAME=DIRECTORY")?;
+        if name.trim().is_empty() || name.chars().any(char::is_control) || path.is_empty() {
+            return Err("expected a nonempty source name and directory".into());
+        }
+        Ok(Self {
+            name: name.to_owned(),
+            root: path.into(),
+        })
+    }
+}
 
 pub struct Recording {
     ctx: SessionContext,
+    pub(super) inputs: Vec<Input>,
     pub(super) symbols: super::symbols::SymbolCache,
     _scratch: tempfile::TempDir,
     pub total: i64,
@@ -30,6 +57,35 @@ fn err(e: impl std::fmt::Display) -> io::Error {
 
 impl Recording {
     pub async fn open(root: &Path, scratch: Option<&Path>, budget: usize) -> io::Result<Self> {
+        Self::open_inputs(
+            vec![Input {
+                name: "Recording".into(),
+                root: root.to_owned(),
+            }],
+            scratch,
+            budget,
+        )
+        .await
+    }
+
+    pub(super) async fn open_inputs(
+        mut inputs: Vec<Input>,
+        scratch: Option<&Path>,
+        budget: usize,
+    ) -> io::Result<Self> {
+        if inputs.is_empty() {
+            return Err(err("expected at least one recording"));
+        }
+        let mut names = BTreeSet::new();
+        for input in &mut inputs {
+            if !names.insert(input.name.clone()) {
+                return Err(err(format!("duplicate recording name {:?}", input.name)));
+            }
+            input.root = input
+                .root
+                .canonicalize()
+                .map_err(|e| err(format!("{}: {e}", input.root.display())))?;
+        }
         let tmp = match scratch {
             Some(path) => tempfile::tempdir_in(path)?,
             None => tempfile::tempdir()?,
@@ -174,27 +230,15 @@ impl Recording {
                 Ok(ColumnarValue::Array(Arc::new(out.finish())))
             }),
         ));
-        let root = root.canonicalize()?;
-        for table in ["logs", "log_attrs", "resource_attrs", "scope_attrs"] {
-            let path = root.join(table);
-            let opts = ParquetReadOptions::default()
-                .table_partition_cols(vec![("_part_id".into(), DataType::Utf8)]);
-            ctx.register_parquet(
-                table,
-                path.to_str()
-                    .ok_or_else(|| err("non-UTF8 recording path"))?,
-                opts,
-            )
-            .await
-            .map_err(|e| err(format!("{}: {e}", path.display())))?;
-        }
         let mut db = Self {
             ctx,
+            inputs,
             symbols: Default::default(),
             _scratch: tmp,
             total: 0,
             first_ns: 0,
         };
+        db.register_inputs().await?;
         db.index().await?;
         let stats = db
             .rows(
@@ -239,26 +283,64 @@ impl Recording {
             .map_err(err)
     }
 
-    async fn index(&self) -> io::Result<()> {
-        // The exporter identifies physical records by (_part_id,id). Record,
-        // resource and scope IDs inhabit different spaces; none is a graph address.
-        let attrs = self.ctx.table("log_attrs").await.map_err(err)?;
-        let optional = |name, ty| {
-            if attrs.schema().has_column_with_unqualified_name(name) {
-                format!("arrow_cast(\"{name}\",'{ty}')")
-            } else {
-                format!("arrow_cast(NULL,'{ty}')")
+    // Namespace the physical partition before any join, including resource and
+    // scope attribution. Normalize optional Arrow columns separately per root.
+    async fn register_inputs(&self) -> io::Result<()> {
+        for table in ["logs", "log_attrs", "resource_attrs", "scope_attrs"] {
+            let mut selects = Vec::new();
+            for (i, input) in self.inputs.iter().enumerate() {
+                let path = input.root.join(table);
+                let raw = format!("input_{i}_{table}");
+                let opts = ParquetReadOptions::default()
+                    .table_partition_cols(vec![("_part_id".into(), DataType::Utf8)]);
+                self.ctx
+                    .register_parquet(
+                        &raw,
+                        path.to_str()
+                            .ok_or_else(|| err("non-UTF8 recording path"))?,
+                        opts,
+                    )
+                    .await
+                    .map_err(|e| err(format!("{}: {e}", path.display())))?;
+                let source = self.ctx.table(&raw).await.map_err(err)?;
+                let optional = |name, ty| {
+                    if source.schema().has_column_with_unqualified_name(name) {
+                        format!("arrow_cast(\"{name}\",'{ty}')")
+                    } else {
+                        format!("arrow_cast(NULL,'{ty}')")
+                    }
+                };
+                let columns=match table{
+                    "logs"=>format!(
+                        "'{}' AS source_name,cast(id AS BIGINT) AS rid,cast(time_unix_nano AS BIGINT) AS ts,
+                         cast(get_field(resource,'id') AS BIGINT) AS resource_id,
+                         cast(get_field(scope,'id') AS BIGINT) AS scope_id,
+                         cast(get_field(scope,'name') AS VARCHAR) AS logger,
+                         encode({},'hex') AS trace_id,encode({},'hex') AS span_id,{} AS flags",
+                        input.name.replace('\'',"''"),optional("trace_id","Binary"),optional("span_id","Binary"),optional("flags","Int64")),
+                    "log_attrs"=>format!(
+                        "cast(parent_id AS BIGINT) AS rid,cast(key AS VARCHAR) AS key,cast(type AS BIGINT) AS type,
+                         {} AS textval,{} AS intval,{} AS raw",
+                        optional("str","Utf8"),optional("int","Int64"),optional("ser","Binary")),
+                    "resource_attrs"=>"cast(parent_id AS BIGINT) AS parent_id,cast(key AS VARCHAR) AS key,cast(str AS VARCHAR) AS guid".into(),
+                    "scope_attrs"=>"cast(parent_id AS BIGINT) AS parent_id,cast(key AS VARCHAR) AS key,cast(\"int\" AS BIGINT) AS tid".into(),
+                    _=>unreachable!(),
+                };
+                selects.push(format!("SELECT CASE WHEN _part_id IS NOT NULL THEN concat('{i}:',_part_id) END AS part,
+                    {columns} FROM {raw}"));
             }
-        };
-        self.ddl(&format!(
-            "CREATE VIEW attrs AS SELECT _part_id AS part, cast(parent_id AS BIGINT) AS rid,
-            cast(key AS VARCHAR) AS key, type, {} AS textval, {} AS intval, {} AS raw
-            FROM log_attrs",
-            optional("str", "Utf8"),
-            optional("int", "Int64"),
-            optional("ser", "Binary")
-        ))
-        .await?;
+            let view = if table == "log_attrs" { "attrs" } else { table };
+            self.ddl(&format!(
+                "CREATE VIEW {view} AS {}",
+                selects.join(" UNION ALL ")
+            ))
+            .await
+            .map_err(|e| err(format!("incompatible {table} inputs: {e}")))?;
+        }
+        Ok(())
+    }
+
+    async fn index(&self) -> io::Result<()> {
         for (table, key, dim) in [
             ("resource_attrs", "log.guid", "resource"),
             ("scope_attrs", "log.thread", "scope"),
@@ -266,9 +348,9 @@ impl Recording {
             let bad = self
                 .rows(
                     &format!(
-                        "SELECT _part_id FROM (
-                SELECT _part_id, parent_id AS id FROM {table} WHERE key='{key}'
-                EXCEPT SELECT _part_id, get_field({dim},'id') AS id FROM logs) orphan LIMIT 1"
+                        "SELECT part FROM (
+                SELECT part, parent_id AS id FROM {table} WHERE key='{key}'
+                EXCEPT SELECT part, {dim}_id AS id FROM logs) orphan LIMIT 1"
                     ),
                     vec![],
                 )
@@ -276,38 +358,21 @@ impl Recording {
             if !bad.is_empty() {
                 return Err(err(format!(
                     "unreferenced {key} in partition {}; cannot trust {dim} attribution (check DFE nested ID remapping)",
-                    bad[0]["_part_id"]
+                    bad[0]["part"]
                 )));
             }
         }
-        // DFE writes a stable Parquet schema. Plain Arrow recordings may omit
-        // all-null correlation columns.
-        let logs = self.ctx.table("logs").await.map_err(err)?;
-        let correlation = |field| {
-            if logs.schema().has_column_with_unqualified_name(field) {
-                format!("encode(arrow_cast(l.{field},'Binary'),'hex')")
-            } else {
-                "cast(NULL AS VARCHAR)".into()
-            }
-        };
-        let flags = if logs.schema().has_column_with_unqualified_name("flags") {
-            "cast(l.flags AS BIGINT)"
-        } else {
-            "cast(NULL AS BIGINT)"
-        };
-        self.materialize("records", &format!("WITH meta AS (
+        self.materialize("records", "WITH meta AS (
               SELECT part,rid,MAX(CASE WHEN key='log.record' THEN intval END) AS seq,
                 MAX(CASE WHEN key='log.statement' THEN intval END) AS stmt,count(*) AS n
               FROM attrs WHERE key IN ('log.record','log.statement') GROUP BY part,rid
             ), joined AS (
-              SELECT l._part_id AS part,cast(l.id AS BIGINT) AS rid, cast(l.time_unix_nano AS BIGINT) AS ts,
-                cast(r.str AS VARCHAR) AS guid,cast(t.\"int\" AS BIGINT) AS tid,
-                cast(get_field(l.scope,'name') AS VARCHAR) AS logger,a.seq,a.stmt,a.n,
-                {} AS trace_id, {} AS span_id, {flags} AS flags
-              FROM logs l LEFT JOIN meta a ON (l._part_id,l.id)=(a.part,a.rid)
-              LEFT JOIN resource_attrs r ON r._part_id=l._part_id AND r.parent_id=get_field(l.resource,'id') AND r.key='log.guid'
-              LEFT JOIN scope_attrs t ON t._part_id=l._part_id AND t.parent_id=get_field(l.scope,'id') AND t.key='log.thread')
-            SELECT *,concat('#/log.guid/',guid,'/log.thread/',cast(tid AS VARCHAR),'/log.record/',cast(seq AS VARCHAR)) AS address FROM joined ORDER BY ts,address",correlation("trace_id"),correlation("span_id"))).await?;
+              SELECT l.part,l.rid,l.ts,l.source_name,r.guid,t.tid,l.logger,a.seq,a.stmt,a.n,
+                l.trace_id,l.span_id,l.flags
+              FROM logs l LEFT JOIN meta a ON (l.part,l.rid)=(a.part,a.rid)
+              LEFT JOIN resource_attrs r ON r.part=l.part AND r.parent_id=l.resource_id AND r.key='log.guid'
+              LEFT JOIN scope_attrs t ON t.part=l.part AND t.parent_id=l.scope_id AND t.key='log.thread')
+            SELECT *,concat('#/log.guid/',guid,'/log.thread/',cast(tid AS VARCHAR),'/log.record/',cast(seq AS VARCHAR)) AS address FROM joined ORDER BY ts,address").await?;
         if !self.rows("SELECT part,rid FROM records WHERE part IS NULL OR rid IS NULL OR ts IS NULL OR guid IS NULL
             OR length(guid)<>32 OR translate(guid,'0123456789abcdef','')<>'' OR guid='00000000000000000000000000000000'
             OR ts<0 OR tid IS NULL OR tid<=0 OR seq IS NULL OR seq<0 OR stmt IS NULL OR stmt<=0 OR n<>2 LIMIT 1",vec![]).await?.is_empty() {
@@ -341,6 +406,28 @@ impl Recording {
         if !self.rows("SELECT guid,field FROM definitions WHERE starts_with(field,'defs.log.statement:') GROUP BY guid,field
             HAVING count(template)<>count(*) OR min(template)<>max(template) OR count(DISTINCT coalesce(kind,''))>1 LIMIT 1",vec![]).await?.is_empty() {
             return Err(err("invalid or conflicting format for a statement definition"));
+        }
+        if self.inputs.len() > 1 {
+            if let Some(bad) = self
+                .rows(
+                    "SELECT key FROM attrs WHERE starts_with(key,'defs.log.relation:')
+                 GROUP BY key HAVING count(DISTINCT sprintr_relation_shape(raw))>1 LIMIT 1",
+                    vec![],
+                )
+                .await?
+                .first()
+            {
+                return Err(err(format!(
+                    "incompatible recording schemas for {}",
+                    bad["key"]
+                )));
+            }
+            if let Some(bad)=self.rows(
+                "SELECT r.guid,a.key FROM attrs a JOIN records r ON r.part=a.part AND r.rid=a.rid
+                 WHERE starts_with(a.key,'defs.log.statement:') GROUP BY r.guid,a.key
+                 HAVING count(DISTINCT a.raw)>1 LIMIT 1",vec![]).await?.first(){
+                return Err(err(format!("conflicting statement {} for execution {}",bad["key"],bad["guid"])));
+            }
         }
         // Release sparse source batches before joining and sorting their links.
         // A small live payload can otherwise retain buffers from hundreds of files.
@@ -823,6 +910,7 @@ mod tests {
     async fn dense_trace_preserves_crossing_spans_and_off_page_selection() {
         let db = Recording {
             ctx: SessionContext::new(),
+            inputs: vec![],
             symbols: Default::default(),
             _scratch: tempfile::tempdir().unwrap(),
             total: 0,
@@ -884,6 +972,7 @@ mod tests {
     async fn positional_frequency_requires_the_owning_statement() {
         let db = Recording {
             ctx: SessionContext::new(),
+            inputs: vec![],
             symbols: Default::default(),
             _scratch: tempfile::tempdir().unwrap(),
             total: 3,

@@ -20,7 +20,7 @@ use axum::{
 };
 use clap::Parser;
 use queries::{Details, Selection};
-use recording::Recording;
+use recording::{Input, Recording};
 use serde_json::Value;
 use std::{io, net::Ipv4Addr, path::PathBuf, sync::Arc};
 use tokio::{net::TcpListener, sync::Semaphore};
@@ -28,7 +28,11 @@ use tokio::{net::TcpListener, sync::Semaphore};
 #[derive(Parser)]
 struct Options {
     /// Recording directory containing logs, log_attrs, resource_attrs and scope_attrs.
-    parquet: PathBuf,
+    #[arg(required_unless_present = "input", conflicts_with = "input")]
+    parquet: Option<PathBuf>,
+    /// Named recording directory; repeat to compare recordings.
+    #[arg(long, value_name = "NAME=DIRECTORY")]
+    input: Vec<Input>,
     /// DataFusion query memory pool in MiB (not an RSS limit).
     #[arg(long, default_value_t = 128)]
     memory_mib: usize,
@@ -137,13 +141,16 @@ async fn main() -> io::Result<()> {
         .checked_mul(1 << 20)
         .filter(|n| *n > 0)
         .ok_or_else(|| io::Error::other("invalid memory budget"))?;
-    let mut db = Recording::open(&o.parquet, o.scratch.as_deref(), budget).await?;
+    let mut db = match o.parquet {
+        Some(root) => Recording::open(&root, o.scratch.as_deref(), budget).await?,
+        None => Recording::open_inputs(o.input, o.scratch.as_deref(), budget).await?,
+    };
     if let Some(path) = o.export_spans {
         db.export_spans(&path).await?;
         println!("Derived spans: {}", path.display());
         return Ok(());
     }
-    db.load_symbols(&o.parquet, &o.symbols).await?;
+    db.load_symbols(&o.symbols).await?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, o.port)).await?;
     let address = listener.local_addr()?;
     println!("Recording browser: http://{address}/");

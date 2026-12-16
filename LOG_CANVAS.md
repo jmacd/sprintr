@@ -1,6 +1,6 @@
 # sprintr Log Canvas: design and implementation plan
 
-**Status:** Gate 5, [published entities in sentences](#gate-5-published-entities-in-sentences) for review. Source paths are relative to the sprintr repository root.
+**Status:** Gate 6, [named recordings and lane-relative time](#gate-6-named-recordings-and-lane-relative-time) for review. Source paths are relative to the sprintr repository root.
 
 **Goal:** Read a log chronologically, notice a relationship expressed by a sentence or its context, then compare the activities connected by that relationship without losing the explanation for it.
 
@@ -176,7 +176,7 @@ Load both closed recordings with visible source names. Group by source, then by 
         [decision]           [decision]
 ```
 
-**Success:** Distinct executions stay distinct even if anonymous IDs, statement numbers or displayed names agree. Compare compatible declarations or explicitly chosen statements, not local numeric IDs. The existing reader accepts one directory; support for two named inputs is a separate requirement from displaying multiple traces in one directory.
+**Success:** Distinct executions stay distinct even if anonymous IDs, statement numbers or displayed names agree. Compare compatible declarations or explicitly chosen statements, not local numeric IDs. Source lanes compare named recordings; trace lanes follow native trace IDs across the selected inputs.
 
 ### C. Explain repeated reads
 
@@ -348,3 +348,11 @@ The window query shares Gate 1 selection semantics. `subject` names the exact se
 The `--locks` example prints the lock in `waiting for {}` with `contested = &shared`. Request B is implicit in the active span. The same event carries `recording.contested` in context. Select either occurrence to inspect the same definition, filter by role, open the virtual log or find interacting traces. Highlight marks both occurrences; the counts from Gate 4 stay the same.
 
 On the next acquisition, `acquired {} after {}` has two different reference targets. The lock argument opens the entity actions. The release argument navigates directly to the predecessor record. The reader also accepts earlier context-only observations and unbound qualified record arguments.
+
+### Gate 6: named recordings and lane-relative time
+
+Use `sprintr-serve --input cold=DIR_A --input append=DIR_B`. The original `sprintr-serve DIR` still opens one recording. Input labels identify sources, while physical partitions are qualified by input before joining logs, attributes, resources and scopes. Execution GUIDs continue to qualify local identities, statement numbers and module maps. Duplicate logical addresses and incompatible declarations are errors.
+
+`group=source` includes sources with zero matches. `scope_source` restricts the inputs before matching. `relative=true` uses the first timestamp in each source, trace or role lane in that scope as zero. `time_ns` retains the absolute timestamp. `clock_ns` orders the displayed rows and defines the units of the half-open window and overview bins: absolute nanoseconds in shared mode and elapsed nanoseconds in relative mode. Switching clocks refits the window around the selected address.
+
+One record can occur at different elapsed offsets in different role lanes. The `focus_ns` coordinate distinguishes those placements during paging. The visible record count and rankings count the address once. `highlight_attr` marks occurrences of the same declared attribute across executions even when its values differ.

@@ -47,7 +47,7 @@
 .lc-row:hover,.lc-row:focus-within { background:var(--paper); }
 .lc-row.lc-selected { background:var(--tint); border-left-color:var(--accent); }
 .lc-row.lc-highlight { box-shadow:inset 3px 0 #da9a22; }
-.lc-mark,.lc-mark a { color:#513500; background:#ffe6a0; border-radius:.2rem; }
+.lc-mark,.lc-mark a,.lc-message .lc-mark { color:#513500; background:#ffe6a0; border-radius:.2rem; }
 .lc-grouped .lc-head,.lc-grouped .lc-instant {
   display:grid; grid-template-columns:repeat(var(--lanes),minmax(0,1fr));
   min-width:calc(var(--lanes) * 25rem); padding:0; gap:0; }

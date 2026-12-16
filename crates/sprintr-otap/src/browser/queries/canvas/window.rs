@@ -22,20 +22,31 @@ impl Recording {
             .map(str::parse::<GlobalRecordRef>)
             .transpose()
             .map_err(|_| invalid("invalid selected record"))?;
-        let window = format!("r.ts BETWEEN {lo} AND {}", end - 1);
+        let window = format!("r.clock_ns BETWEEN {lo} AND {}", end - 1);
         let population = self.canvas_lanes(&q, &window).await?;
         let sql = &population.sql;
         let mut bind = population.bind.clone();
         let mut stats = bind.clone();
         let address = stats.text(q.focus.as_deref().unwrap_or(""));
+        let at_clock = match q.focus_ns {
+            Some(ns) if focus.is_some() && ns < END => format!(" AND r.clock_ns={ns}"),
+            Some(_) => return Err(invalid("invalid selected time or missing record address")),
+            None => String::new(),
+        };
+        // A multi-valued role can put the same address at two different elapsed times.
+        let count_records = if q.relative && q.group.as_deref() == Some("role") {
+            "count(DISTINCT r.address)"
+        } else {
+            "count(*)"
+        };
         let counts = self
             .rows(
                 &format!(
-                    "{sql} SELECT count(*) AS n,min(r.ts) AS first_ns,max(r.ts) AS last_ns,
-             count(*) FILTER (WHERE matched) AS matched,
-             count(*) FILTER (WHERE {window}) AS visible,
+                    "{sql} SELECT {count_records} AS n,min(r.clock_ns) AS first_ns,max(r.clock_ns) AS last_ns,
+             {count_records} FILTER (WHERE matched) AS matched,
+             {count_records} FILTER (WHERE {window}) AS visible,
              coalesce(sum(placements) FILTER (WHERE {window}),0) AS placements,
-             min(r.ts) FILTER (WHERE r.address={address} AND {window}) AS selected_ns
+             min(r.clock_ns) FILTER (WHERE r.address={address} AND {window}{at_clock}) AS selected_ns
              FROM active r"
                 ),
                 stats.0.clone(),
@@ -48,7 +59,8 @@ impl Recording {
             "total":self.total.to_string(),"matched":integer(totals,"matched")?.to_string(),
             "displayed":integer(totals,"n")?.to_string(),"placements":integer(count,"placements")?.to_string(),
             "lanes":population.lanes,"lane_count":population.total,
-            "visible":integer(count,"visible")?.to_string(),"origin_ns":self.first_ns.to_string(),
+            "visible":integer(count,"visible")?.to_string(),"origin_ns":population.origin_ns.to_string(),
+            "sources":self.inputs.iter().map(|input|&input.name).collect::<Vec<_>>(),"relative":q.relative,
             "outside":focus.is_some() && selected.is_none(),"rows":[]
         });
         if count["visible"] == 0 {
@@ -58,22 +70,26 @@ impl Recording {
             data["summary"] = self.canvas_summary(&q, &population, &window).await?;
         }
         if let Some(n) = q.bins {
-            let start = q.from_ns.unwrap_or(integer(count, "first_ns")? as u64);
+            let start = q.from_ns.unwrap_or(if q.relative {
+                0
+            } else {
+                integer(count, "first_ns")? as u64
+            });
             let stop = q.to_ns.unwrap_or(integer(count, "last_ns")? as u64 + 1);
             let width = (stop - start).div_ceil(n as u64);
             // Integer remainder keeps a boundary exact even at Unix-epoch nanoseconds.
             let bucket = if width == END {
                 "cast(0 AS BIGINT)".to_owned()
             } else {
-                format!("r.ts - ((r.ts - {start}) % {width})")
+                format!("r.clock_ns - ((r.clock_ns - {start}) % {width})")
             };
             let bins = self
                 .rows(
                     &format!(
-                "{sql} SELECT cast({bucket} AS VARCHAR) AS start_ns,cast(count(*) AS VARCHAR) AS n,
-                 count(*) FILTER (WHERE r.address={address}) AS selected,
-                 cast(count(*) FILTER (WHERE uses>0 OR defined) AS VARCHAR) AS highlighted,
-                 cast(count(*) FILTER (WHERE matched) AS VARCHAR) AS matched
+                "{sql} SELECT cast({bucket} AS VARCHAR) AS start_ns,cast({count_records} AS VARCHAR) AS n,
+                 {count_records} FILTER (WHERE r.address={address}) AS selected,
+                 cast({count_records} FILTER (WHERE uses>0 OR defined) AS VARCHAR) AS highlighted,
+                 cast({count_records} FILTER (WHERE matched) AS VARCHAR) AS matched
                  FROM active r WHERE {window} GROUP BY {bucket} LIMIT {n}"),
                     stats.0,
                 )
@@ -93,24 +109,25 @@ impl Recording {
         });
         let page = |seek: String, order: &str, limit: usize| {
             format!(
-            "{sql} SELECT r.part,r.rid,r.address,r.guid,cast(r.ts AS VARCHAR) AS time_ns,r.ts>={lo} AS inside,
+            "{sql} SELECT r.part,r.rid,r.address,r.guid,r.source_name,cast(r.ts AS VARCHAR) AS time_ns,
+             cast(r.clock_ns AS VARCHAR) AS clock_ns,r.clock_ns>={lo} AS inside,
              r.matched,r.defined,r.uses,r.marked_fields,
              cast(r.tid AS VARCHAR) AS thread,cast(r.seq AS VARCHAR) AS seq,cast(r.stmt AS VARCHAR) AS stmt,
              r.logger,r.trace_id,r.span_id,s.kind,s.source_file,s.source_line,s.origin AS statement_origin,
              substr(s.template,1,4096) AS template,length(s.template)>4096 AS template_shortened,
              c.name AS span_name,c.parent,c.start_record,c.end_record,cast(c.duration_ns AS VARCHAR) AS duration_ns
              FROM (SELECT * FROM active r WHERE {seek}
-                   ORDER BY r.ts {order},r.address {order} LIMIT {limit}) r
+                   ORDER BY r.clock_ns {order},r.address {order} LIMIT {limit}) r
              LEFT JOIN statements s ON r.guid=s.guid AND s.field=concat('defs.log.statement:',cast(r.stmt AS VARCHAR))
              LEFT JOIN chart_endpoints c ON r.trace_id=c.trace_id AND r.span_id=c.span_id
-             ORDER BY r.ts {order},r.address {order}")
+             ORDER BY r.clock_ns {order},r.address {order}")
         };
         let mut rows = if selected.is_none() && lo == 0 {
             Vec::new()
         } else {
             self.rows(
                 &page(
-                    format!("r.ts<{pivot} OR (r.ts={pivot} AND r.address<{at})"),
+                    format!("r.clock_ns<{pivot} OR (r.clock_ns={pivot} AND r.address<{at})"),
                     "DESC",
                     PAGE / 2 + 1,
                 ),
@@ -121,6 +138,7 @@ impl Recording {
         let within = rows.iter().take_while(|r| r["inside"] == true).count();
         if within > PAGE / 2 {
             data["previous"] = rows[PAGE / 2]["address"].clone();
+            data["previous_clock_ns"] = rows[PAGE / 2]["clock_ns"].clone();
         }
         let keep = within.min(PAGE / 2);
         if let Some(earlier) = rows.get(keep) {
@@ -131,7 +149,7 @@ impl Recording {
         rows.extend(
             self.rows(
                 &page(
-                    format!("{window} AND (r.ts>{pivot} OR (r.ts={pivot} AND r.address>={at}))"),
+                    format!("{window} AND (r.clock_ns>{pivot} OR (r.clock_ns={pivot} AND r.address>={at}))"),
                     "ASC",
                     PAGE - keep + 1,
                 ),
@@ -141,6 +159,7 @@ impl Recording {
         );
         if rows.len() > PAGE {
             data["next"] = rows[PAGE]["address"].clone();
+            data["next_clock_ns"] = rows[PAGE]["clock_ns"].clone();
             rows.truncate(PAGE);
         }
         self.format_messages(&mut rows, true).await?;
@@ -163,7 +182,7 @@ impl Recording {
             }
             row["fields"] = json!([]);
             row["backlinks"] = json!([]);
-            page.insert(address, row);
+            page.entry(address).or_insert_with(Vec::new).push(row);
         }
         if page.is_empty() {
             return Ok(());
@@ -183,17 +202,19 @@ impl Recording {
                     OR starts_with(v.field,'args.'))
             ) f WHERE pos<=65 ORDER BY address,pos"),bind.0.clone()).await?;
         for mut field in fields {
-            let row = page
+            let records = page
                 .get_mut(text(&field, "address")?)
                 .expect("requested address");
-            if field["pos"] == 65 {
-                row["more_fields"] = json!(true);
-                continue;
-            }
             if let Some(raw) = field["declaration"].as_str() {
                 field["declaration"] = serde_json::from_str(raw).map_err(io::Error::other)?;
             }
-            row["fields"].as_array_mut().unwrap().push(field);
+            for row in records {
+                if field["pos"] == 65 {
+                    row["more_fields"] = json!(true);
+                } else {
+                    row["fields"].as_array_mut().unwrap().push(field.clone());
+                }
+            }
         }
         let incoming = self.rows(&format!(
             "SELECT * FROM (
@@ -203,13 +224,15 @@ impl Recording {
                 WHERE x.target IN ({slots})
             ) links WHERE pos<=17 ORDER BY target,pos"), bind.0).await?;
         for edge in incoming {
-            let row = page
+            let records = page
                 .get_mut(text(&edge, "target")?)
                 .expect("requested address");
-            if edge["pos"] == 17 {
-                row["more_backlinks"] = json!(true);
-            } else {
-                row["backlinks"].as_array_mut().unwrap().push(edge);
+            for row in records {
+                if edge["pos"] == 17 {
+                    row["more_backlinks"] = json!(true);
+                } else {
+                    row["backlinks"].as_array_mut().unwrap().push(edge.clone());
+                }
             }
         }
         Ok(())

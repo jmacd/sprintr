@@ -18,6 +18,9 @@ const INLINE_TEXT_CHARS: i64 = 512;
 #[derive(Default, Deserialize)]
 pub struct Selection {
     focus: Option<String>,
+    focus_ns: Option<u64>,
+    #[serde(default)]
+    relative: bool,
     from_ns: Option<u64>,
     to_ns: Option<u64>,
     bins: Option<usize>,
@@ -26,8 +29,10 @@ pub struct Selection {
     subject: Option<String>,
     scope_guid: Option<String>,
     scope_trace: Option<String>,
+    scope_source: Option<String>,
     role: Option<String>,
     highlight: Option<String>,
+    highlight_attr: Option<String>,
     group: Option<String>,
     by: Option<String>,
     lane_offset: Option<u32>,
@@ -37,6 +42,7 @@ pub struct Selection {
     summary_lane: Option<String>,
     builtins: Option<bool>,
     guid: Option<String>,
+    source: Option<String>,
     thread: Option<String>,
     statement: Option<String>,
     span: Option<String>,
@@ -107,6 +113,7 @@ impl Selection {
     fn record_filter(&self, b: &mut Bind) -> String {
         let mut clauses = vec!["true".to_owned()];
         for (expr, v) in [
+            ("r.source_name", &self.source),
             ("r.guid", &self.guid),
             ("r.trace_id", &self.trace),
             ("concat(r.trace_id, '/', r.span_id)", &self.span),
@@ -237,7 +244,7 @@ impl Recording {
             _ => return Err(invalid("incomplete timeline cursor")),
         }
         let mut rows=self.rows(&format!("SELECT r.part,r.rid,r.address,r.guid,cast(r.ts AS VARCHAR) AS time_ns,
-            cast(r.tid AS VARCHAR) AS thread,cast(r.seq AS VARCHAR) AS seq,cast(r.stmt AS VARCHAR) AS stmt,r.logger,
+            cast(r.tid AS VARCHAR) AS thread,cast(r.seq AS VARCHAR) AS seq,cast(r.stmt AS VARCHAR) AS stmt,r.logger,r.source_name,
             substr(s.template,1,4096) AS template,length(s.template)>4096 AS template_shortened,s.origin AS statement_origin
             FROM records r LEFT JOIN statements s ON r.guid=s.guid AND s.field=concat('defs.log.statement:',cast(r.stmt AS VARCHAR))
             WHERE {filter} ORDER BY r.ts,r.address LIMIT {}", PAGE+1), b.0).await?;
@@ -289,18 +296,17 @@ impl Recording {
                     return Err(malformed("duplicate argument slot"));
                 }
             }
+            let empty = BTreeMap::new();
             for r in rows {
                 let args = values
-                    .remove(&(text(r, "part")?.to_owned(), integer(r, "rid")?))
-                    .unwrap_or_default();
+                    .get(&(text(r, "part")?.to_owned(), integer(r, "rid")?))
+                    .unwrap_or(&empty);
                 let mut runs = Vec::new();
                 r["message"] = match r["template"].as_str() {
                     Some(fmt) if r["template_shortened"] == true => {
                         Value::String(format!("{}…", fmt.chars().take(512).collect::<String>()))
                     }
-                    Some(fmt) => {
-                        Value::String(render(fmt, &args, structured.then_some(&mut runs))?)
-                    }
+                    Some(fmt) => Value::String(render(fmt, args, structured.then_some(&mut runs))?),
                     None => json!(format!("[statement {} not present]", text(r, "stmt")?)),
                 };
                 if structured {
@@ -514,7 +520,7 @@ impl Recording {
             .parse::<GlobalRecordRef>()
             .map_err(|_| invalid("expected a qualified record address"))?
             .to_string();
-        let mut rows=self.rows("SELECT r.address,r.part,r.rid,r.guid,cast(r.ts AS VARCHAR) AS time_ns,r.logger,
+        let mut rows=self.rows("SELECT r.address,r.part,r.rid,r.guid,cast(r.ts AS VARCHAR) AS time_ns,r.logger,r.source_name,
             cast(r.tid AS VARCHAR) AS thread,cast(r.seq AS VARCHAR) AS seq,cast(r.stmt AS VARCHAR) AS stmt,
             r.trace_id,r.span_id,s.kind,i.start_record,i.end_record,cast(i.duration_ns AS VARCHAR) AS duration_ns,
             s.origin AS statement_origin,s.callsite,substr(s.template,1,4096) AS template,length(s.template)>4096 AS template_shortened

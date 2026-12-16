@@ -24,6 +24,34 @@ use std::{
 /// Read names from the statement, not from example data or from the position
 /// alone: args.0 may have a different role at every callsite.
 pub fn register(ctx: &SessionContext) {
+    ctx.register_udf(create_udf(
+        "sprintr_relation_shape",
+        vec![DataType::Binary],
+        DataType::Utf8,
+        Volatility::Immutable,
+        Arc::new(|args| {
+            let arrays = ColumnarValue::values_to_arrays(args)?;
+            let input = arrays[0]
+                .as_any()
+                .downcast_ref::<BinaryArray>()
+                .ok_or_else(|| DataFusionError::Execution("expected a CBOR relation".into()))?;
+            let mut out = StringBuilder::new();
+            for bytes in input {
+                let bytes = bytes.ok_or_else(|| {
+                    DataFusionError::Execution("missing relation declaration".into())
+                })?;
+                let mut def: RelationDefinition = serde_cbor::from_slice(bytes)
+                    .map_err(|e| DataFusionError::Execution(e.to_string()))?;
+                // Descriptions may differ without changing a role's type or identity layout.
+                def.desc.clear();
+                out.append_value(
+                    serde_json::to_string(&def)
+                        .map_err(|e| DataFusionError::Execution(e.to_string()))?,
+                );
+            }
+            Ok(ColumnarValue::Array(Arc::new(out.finish())))
+        }),
+    ));
     let strings = DataType::new_list(DataType::Utf8, true);
     ctx.register_udf(create_udf(
         "sprintr_global_types",

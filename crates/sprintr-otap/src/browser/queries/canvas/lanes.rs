@@ -14,12 +14,29 @@ pub(super) struct Population {
     pub lanes: Vec<Value>,
     pub total: u64,
     pub totals: Option<Value>,
+    pub origin_ns: i64,
 }
 
 impl Recording {
     pub(super) async fn canvas_lanes(&self, q: &Selection, window: &str) -> io::Result<Population> {
         let mut bind = Bind::default();
         let scope = q.canvas_scope_filter(&mut bind)?;
+        if q.relative && q.group.is_none() {
+            return Err(invalid("lane-relative time requires a grouping"));
+        }
+        let origin_ns = if q.relative {
+            0
+        } else if bind.0.is_empty() {
+            self.first_ns
+        } else {
+            let origin = self
+                .rows(
+                    &format!("SELECT min(ts) AS start_ns FROM records r WHERE {scope}"),
+                    bind.0.clone(),
+                )
+                .await?;
+            origin[0]["start_ns"].as_i64().unwrap_or(self.first_ns)
+        };
         let (mut sql, _) = self.canvas_population(q, &scope, &mut bind).await?;
         let totals = if q.group.is_some() {
             self.rows(&format!("{sql} SELECT count(*) AS n,count(*) FILTER (WHERE matched) AS matched FROM displayed"),bind.0.clone()).await?.pop()
@@ -28,24 +45,27 @@ impl Recording {
         };
         match q.group.as_deref() {
             None => {
-                sql.push_str(", active AS (SELECT *,1 AS placements FROM displayed)");
+                sql.push_str(", active AS (SELECT *,ts AS clock_ns,1 AS placements FROM displayed)");
                 return Ok(Population {
                     sql,
                     bind,
                     lanes: vec![],
                     total: 1,
                     totals,
+                    origin_ns,
                 });
             }
-            Some("trace") => sql.push_str(
+            Some("source")=>sql.push_str(&format!(
+                ", membership AS (SELECT r.address,r.ts,r.source_name AS lane,r.source_name AS label,
+                     cast(NULL AS VARCHAR) AS lane_target FROM records r WHERE {scope})")),
+            Some("trace") => sql.push_str(&format!(
                 ", roots AS (
                     SELECT trace_id,min(name) AS name FROM chart_endpoints
                     WHERE parent IS NULL AND starts=1 GROUP BY trace_id HAVING count(*)=1
-                 ), placed AS (SELECT d.*,coalesce(d.trace_id,'missing') AS lane,
-                   CASE WHEN roots.name IS NOT NULL THEN concat(roots.name,' · ',d.trace_id)
-                        ELSE coalesce(d.trace_id,'No trace') END AS label,cast(NULL AS VARCHAR) AS lane_target
-                 FROM displayed d LEFT JOIN roots ON roots.trace_id=d.trace_id)",
-            ),
+                 ), membership AS (SELECT r.address,r.ts,coalesce(r.trace_id,'missing') AS lane,
+                   CASE WHEN roots.name IS NOT NULL THEN concat(roots.name,' · ',r.trace_id)
+                        ELSE coalesce(r.trace_id,'No trace') END AS label,cast(NULL AS VARCHAR) AS lane_target
+                 FROM records r LEFT JOIN roots ON roots.trace_id=r.trace_id WHERE {scope})")),
             Some("role") => {
                 let role = bind.text(
                     q.by.as_deref()
@@ -66,32 +86,51 @@ impl Recording {
                         UNION ALL
                         SELECT address,value,CASE WHEN ty=1 THEN concat('\"',label,'\"') ELSE label END,NULL
                         FROM attribute_values WHERE name={role} AND slot_owner IS NULL AND ty<>5
-                    ), placed AS (
-                        SELECT d.*,coalesce(a.lane,'missing') AS lane,coalesce(a.label,'Missing') AS label,a.lane_target
-                        FROM displayed d LEFT JOIN (
+                    ), membership AS (
+                        SELECT r.address,r.ts,coalesce(a.lane,'missing') AS lane,coalesce(a.label,'Missing') AS label,a.lane_target
+                        FROM records r LEFT JOIN (
                             SELECT address,lane,min(label) AS label,min(lane_target) AS lane_target
                             FROM assignments GROUP BY address,lane
-                        ) a ON a.address=d.address
+                        ) a ON a.address=r.address WHERE {scope}
                     )"));
             }
-            _ => return Err(invalid("expected trace or role grouping")),
+            _ => return Err(invalid("expected source, trace or role grouping")),
         }
+        // A lane's zero belongs to the search scope, before predicates and expansion.
+        let clock = if q.relative {
+            "m.ts-o.first_ns"
+        } else {
+            "m.ts"
+        };
+        sql.push_str(&format!(
+            ", origins AS (SELECT lane,min(ts) AS first_ns FROM membership GROUP BY lane),
+             placed AS (SELECT d.*,m.lane,m.label,m.lane_target,o.first_ns AS origin_ns,{clock} AS clock_ns
+               FROM membership m JOIN origins o ON o.lane=m.lane
+               JOIN displayed d ON d.address=m.address)"));
+        let headings = if q.group.as_deref() == Some("source") {
+            "SELECT l.lane,l.lane AS label,cast(NULL AS VARCHAR) AS target,l.first_ns,
+                coalesce(c.records,'0') AS records,coalesce(c.visible,'0') AS visible
+             FROM origins l
+             LEFT JOIN counts c ON c.lane=l.lane"
+        } else {
+            "SELECT * FROM counts"
+        };
         let mut args = bind.clone();
         let pin = args.text(q.pin.as_deref().unwrap_or(""));
         let search = args.text(q.lane_search.as_deref().unwrap_or(""));
         let offset = q.lane_offset.unwrap_or_default();
         let mut lanes=self.rows(&format!(
             "{sql}, counts AS (
-                SELECT lane,min(label) AS label,min(lane_target) AS target,min(ts) AS first_ns,
+                SELECT lane,min(label) AS label,min(lane_target) AS target,min(origin_ns) AS first_ns,
                        cast(count(*) AS VARCHAR) AS records,
                        cast(count(*) FILTER (WHERE {window}) AS VARCHAR) AS visible
                 FROM placed r GROUP BY lane
-            ), ranked AS (
+            ), headings AS ({headings}), ranked AS (
                 SELECT *,lane={pin} AS pinned,count(*) OVER () AS total,
                     row_number() OVER (PARTITION BY lane={pin} ORDER BY first_ns,lane) AS pos
-                FROM counts WHERE lane={pin} OR {search}='' OR strpos(lower(label),lower({search}))>0
+                FROM headings WHERE lane={pin} OR {search}='' OR strpos(lower(label),lower({search}))>0
             )
-            SELECT lane,label,target,records,visible,pinned,total FROM ranked
+            SELECT lane,label,target,records,visible,pinned,total,cast(first_ns AS VARCHAR) AS origin_ns FROM ranked
             WHERE pinned OR pos>{offset} ORDER BY pinned DESC,pos LIMIT {LANES}"),args.0).await?;
         let total = lanes.first().and_then(|r| r["total"].as_u64()).unwrap_or(0);
         let mut keys = Vec::new();
@@ -107,13 +146,13 @@ impl Recording {
         sql.push_str(&format!(
             ", shown AS (SELECT * FROM placed WHERE {visible})"
         ));
-        if q.group.as_deref() == Some("trace") {
+        if q.group.as_deref() != Some("role") {
             sql.push_str(", active AS (SELECT *,1 AS placements FROM shown)");
         } else {
             sql.push_str(
                 ", active AS (SELECT * FROM (
-                SELECT *,count(*) OVER (PARTITION BY address) AS placements,
-                    row_number() OVER (PARTITION BY address ORDER BY lane) AS ordinal
+                SELECT *,count(*) OVER (PARTITION BY address,clock_ns) AS placements,
+                    row_number() OVER (PARTITION BY address,clock_ns ORDER BY lane) AS ordinal
                 FROM shown) members WHERE ordinal=1)",
             );
         }
@@ -123,6 +162,7 @@ impl Recording {
             lanes,
             total,
             totals,
+            origin_ns,
         })
     }
 
@@ -143,16 +183,19 @@ impl Recording {
         // The lag is over the full lane, before the page and the time brush.
         let positions=self.rows(&format!(
             "{}, timed AS (
-                SELECT address,lane,cast(lag(ts) OVER (PARTITION BY lane ORDER BY ts,address) AS VARCHAR) AS previous_ns
+                SELECT address,lane,cast(clock_ns AS VARCHAR) AS coordinate,
+                    cast(lag(ts) OVER (PARTITION BY lane ORDER BY ts,address) AS VARCHAR) AS previous_ns
                 FROM shown
-            ) SELECT address,lane,previous_ns FROM timed WHERE address IN ({}) LIMIT {}",
+            ) SELECT address,lane,coordinate,previous_ns FROM timed WHERE address IN ({}) LIMIT {}",
             population.sql,keys.join(","),rows.len()*LANES),args.0).await?;
         for p in positions {
-            let row = rows
+            // Another placement of this address may lie outside this reading page.
+            if let Some(row) = rows
                 .iter_mut()
-                .find(|r| r["address"] == p["address"])
-                .expect("requested address");
-            row["positions"].as_array_mut().unwrap().push(p);
+                .find(|r| r["address"] == p["address"] && r["clock_ns"] == p["coordinate"])
+            {
+                row["positions"].as_array_mut().unwrap().push(p);
+            }
         }
         if rows
             .iter()
@@ -181,7 +224,7 @@ impl Recording {
             format!("active r WHERE {window}")
         };
         let sql = format!(
-            "{}, population AS (SELECT address,guid,stmt FROM {source})",
+            "{}, population AS (SELECT DISTINCT address,guid,stmt FROM {source})",
             population.sql
         );
         let statements=self.rows(&format!(

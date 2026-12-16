@@ -563,6 +563,216 @@ async fn multiple_values_place_one_record_in_two_lanes_with_lane_local_deltas() 
     assert_eq!(slice["visible"], "1");
     assert_eq!(slice["placements"], "2");
     assert_eq!(slice["summary"]["statements"][0]["records"], "1");
+
+    let relative = canvas(
+        json!({"group":"role","by":"canvas.bytes","relative":true,"summary":true,
+        "focus":both,"focus_ns":2000,"from_ns":1,"to_ns":2001}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(relative["visible"], "1");
+    assert_eq!(relative["placements"], "2");
+    assert_eq!(relative["summary"]["statements"][0]["records"], "1");
+    let copies = relative["rows"].as_array().unwrap();
+    assert_eq!(copies.len(), 2);
+    for (copy, time) in copies.iter().zip(["1000", "2000"]) {
+        assert_eq!(copy["address"], both.to_string());
+        assert_eq!(copy["clock_ns"], time);
+        assert_eq!(copy["time_ns"], t.to_string());
+        assert_eq!(copy["message"], "from 7 to 9");
+        assert_eq!(copy["positions"].as_array().unwrap().len(), 1);
+        assert_eq!(copy["fields"], r["fields"]);
+    }
+}
+
+fn comparison_input(
+    name: &str,
+    guid: NonZeroU128,
+    start: i64,
+    count: u64,
+) -> (tempfile::TempDir, crate::recording::Input, GlobalRecordRef) {
+    let dir = tempfile::tempdir().unwrap();
+    create_tables(dir.path()).unwrap();
+    let budget = (1usize << 20).try_into().unwrap();
+    let sink = BatchSink::new(
+        guid,
+        name.into(),
+        64u16.try_into().unwrap(),
+        budget,
+        |batch| write_partition(dir.path(), batch),
+    )
+    .unwrap();
+    let mut logger = Logger::new(
+        Clock {
+            sink,
+            now: start,
+            step: 1000,
+        },
+        budget,
+    );
+    logger.start().unwrap();
+    let record = logger
+        .with_default(|| span!("request").in_scope(|| context!("{} bytes", bytes = count)))
+        .origin()
+        .unwrap();
+    logger.flush().unwrap();
+    drop(logger);
+    // Emulate two exporters that allocated identical physical partitions and IDs.
+    for table in ["logs", "log_attrs", "resource_attrs", "scope_attrs"] {
+        let table = dir.path().join(table);
+        let part = std::fs::read_dir(&table).unwrap().next().unwrap().unwrap();
+        std::fs::rename(part.path(), table.join("_part_id=same")).unwrap();
+    }
+    let module = json!({"modules":[{"path":name,"debug_id":"aa",
+        "segments":[{"loaded":4096,"linked":256,"size":64}]}]});
+    std::fs::write(
+        dir.path().join(format!("modules-{guid:032x}.json")),
+        module.to_string(),
+    )
+    .unwrap();
+    let input = format!("{name}={}", dir.path().display()).parse().unwrap();
+    (dir, input, GlobalRecordRef { guid, record })
+}
+
+#[tokio::test]
+async fn named_sources_separate_physical_ids_and_keep_unfiltered_lane_origins() {
+    let cold_start = 1_700_000_000_000_000_001i64;
+    let append_start = cold_start + 4_000_000_000;
+    let (_first, cold, a) = comparison_input("cold", GUID, cold_start, 7);
+    let (_second, append, b) =
+        comparison_input("append", 18u128.try_into().unwrap(), append_start, 9);
+    let mut db = Recording::open_inputs(vec![cold, append], None, 32 << 20)
+        .await
+        .unwrap();
+    db.load_symbols(&[]).await.unwrap();
+    let canvas = |params| db.canvas_window(serde_json::from_value(params).unwrap());
+    let shared = canvas(json!({"group":"source","attr":"canvas.bytes"}))
+        .await
+        .unwrap();
+    assert_eq!(shared["sources"], json!(["cold", "append"]));
+    assert_eq!(shared["visible"], "2");
+    let highlighted = canvas(json!({"group":"source","relative":true,
+        "highlight_attr":"canvas.bytes"}))
+    .await
+    .unwrap();
+    assert_eq!(highlighted["visible"], db.total.to_string());
+    let marked: Vec<_> = highlighted["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["uses"] == 1)
+        .collect();
+    assert_eq!(marked.len(), 2);
+    assert!(
+        marked
+            .iter()
+            .all(|r| r["marked_fields"] == json!(["args.0"]))
+    );
+    let relative = canvas(
+        json!({"group":"source","relative":true,"attr":"canvas.bytes",
+        "from_ns":2000,"to_ns":2001,"focus":b}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(relative["outside"], false);
+    assert_eq!(relative["visible"], "2");
+    assert_eq!(relative["origin_ns"], "0");
+    let rows = relative["rows"].as_array().unwrap();
+    assert_eq!(rows[0]["stmt"], rows[1]["stmt"]);
+    for (i, (name, start, record, message)) in [
+        ("cold", cold_start, a, "7 bytes"),
+        ("append", append_start, b, "9 bytes"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(relative["lanes"][i]["origin_ns"], start.to_string());
+        assert_eq!(shared["rows"][i]["clock_ns"], (start + 2000).to_string());
+        let row = &rows[i];
+        assert_eq!(row["source_name"], name);
+        assert_eq!(row["address"], record.to_string());
+        assert_eq!(row["message"], message);
+        assert_eq!(row["time_ns"], (start + 2000).to_string());
+        assert_eq!(row["clock_ns"], "2000");
+        assert_eq!(row["positions"][0]["lane"], name);
+        let frame = json!(db.symbols.describe(row["guid"].as_str().unwrap(), 4097));
+        assert!(frame["full"].as_str().unwrap().contains(name));
+        let stmt = format!(
+            "{}:{}",
+            row["guid"].as_str().unwrap(),
+            row["stmt"].as_str().unwrap()
+        );
+        let sparse = canvas(json!({"group":"source","relative":true,"statement":stmt}))
+            .await
+            .unwrap();
+        assert_eq!(sparse["lanes"][1 - i]["visible"], "0");
+        assert_eq!(sparse["rows"][0]["clock_ns"], "2000");
+        let published = GlobalEntityRef {
+            origin: record,
+            key: format!("log.statement:{}", row["stmt"].as_str().unwrap()),
+        };
+        let members = db
+            .canvas_records(
+                serde_json::from_value(json!({
+                    "target":published.to_string(),"mode":"virtual"
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(addresses(&members), BTreeSet::from([record]));
+    }
+    let traces = canvas(json!({"group":"trace","relative":true,"attr":"canvas.bytes"}))
+        .await
+        .unwrap();
+    assert_eq!(traces["lane_count"], 2);
+    assert!(
+        traces["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["clock_ns"] == "1000")
+    );
+    let fit = canvas(json!({"group":"source","relative":true,"attr":"canvas.bytes","bins":2}))
+        .await
+        .unwrap();
+    assert_eq!(fit["overview"]["from_ns"], "0");
+    assert_eq!(fit["overview"]["bins"][0]["n"], "2");
+    let scoped = canvas(json!({"group":"source","scope_source":"append","attr":"canvas.bytes"}))
+        .await
+        .unwrap();
+    assert_eq!(scoped["origin_ns"], append_start.to_string());
+    assert_eq!(addresses(&scoped), BTreeSet::from([b]));
+}
+
+#[tokio::test]
+async fn disjoint_parts_of_one_execution_must_agree_on_its_module_map() {
+    let (_first, a, _) = comparison_input("before", GUID, 1000, 1);
+    let (_second, b, _) = comparison_input("after", GUID, 10000, 2);
+    let mut db = Recording::open_inputs(vec![a, b], None, 32 << 20)
+        .await
+        .unwrap();
+    let err = db.load_symbols(&[]).await.unwrap_err();
+    assert!(err.to_string().contains("conflicting module maps"), "{err}");
+}
+
+#[tokio::test]
+async fn source_labels_cannot_disambiguate_duplicate_addresses() {
+    let (_dir, original, _) = comparison_input("cold", GUID, 1_700_000_000_000_000_001, 7);
+    let duplicate = crate::recording::Input {
+        name: "copy".into(),
+        ..original.clone()
+    };
+    let error = Recording::open_inputs(vec![original, duplicate], None, 32 << 20)
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        error
+            .to_string()
+            .contains("duplicate logical record address"),
+        "{error}"
+    );
 }
 
 #[tokio::test]

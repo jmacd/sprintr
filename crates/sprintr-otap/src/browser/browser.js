@@ -10,7 +10,7 @@ function el(tag, text, cls) {
   if (cls) node.className = cls;
   return node;
 }
-const filterKeys = ["guid","thread","statement","trace","span","target","definition","attr","slot","val"];
+const filterKeys = ["source","guid","thread","statement","trace","span","target","definition","attr","slot","val"];
 const cursor = {after_time:null,after_address:null,after_count:null,after_value:null,after_span:null};
 function href(s, updates) {
   const next = new URLSearchParams(s);
@@ -37,7 +37,7 @@ function pivot(s,key,value) {
 }
 const mapState={pick:null,mark:null,x0:null,x1:null,y0:null,y1:null,layout:null,gz:null,gx:null,gy:null,entity:null,wt0:null,wt1:null,wl0:null,wl1:null,wr0:null,wr1:null};
 const switchView = view => ({...cursor,...mapState,view,chart:null,focus:null,after:null,prefix:null,
-  from_ns:null,to_ns:null,bins:null,panel:null,mode:null,role:null,subject:null,highlight:null,
+  from_ns:null,to_ns:null,relative:null,focus_ns:null,bins:null,panel:null,mode:null,role:null,subject:null,highlight:null,highlight_attr:null,
   group:null,by:null,lane_offset:null,lane_search:null,pin:null,summary_lane:null,builtins:null,field:null});
 const clearArg = {slot:null,slot_label:null,val:null};
 const slotName=(slot,label)=>label?`${label} (args.${slot})`:`args.${slot}`;
@@ -46,7 +46,8 @@ function timeline(s,data) {
   for (const r of data.rows) {
     const node=el("div",undefined,"entry");
     if (r.address===s.get("focus")) node.dataset.selected="";
-    node.append(el("span",`${r.logger} · thread ${r.thread} · record ${r.seq} · ${ts(r.time_ns)}`,"meta"),
+    const source=r.source_name==="Recording"?"":`${r.source_name} · `;
+    node.append(el("span",`${source}${r.logger} · thread ${r.thread} · record ${r.seq} · ${ts(r.time_ns)}`,"meta"),
       recordLink(r.message,s,r.address));
     $("rows").append(node);
   }
@@ -229,6 +230,7 @@ function details(s,d) {
   panel.replaceChildren(el("strong",`${r.logger} · record ${r.seq}`),el("p",ts(r.time_ns),"meta"),
     el("p",r.message,"message"),el("p",r.address,"address"));
   const item=(k,value)=>{const dd=el("dd");dd.append(value);kv.append(el("dt",k),dd);};
+  if(r.source_name!=="Recording")item("Source",link(r.source_name,s,pivot(s,"source",r.source_name)));
   item("log.guid",link(r.guid,s,pivot(s,"guid",r.guid)));
   item("log.thread",link(r.thread,s,pivot(s,"thread",`${r.guid}:${r.thread}`)));
   item("Statement definition",r.statement_origin?recordLink(r.template||"(empty format)",s,r.statement_origin):"Not present");
@@ -287,6 +289,7 @@ async function draw() {
   for(const k of filterKeys) if(s.has(k)){
     const remove={...cursor,[k]:null};
     if(view==="canvas")Object.assign(remove,{lane_offset:null,summary_lane:null});
+    if(view==="canvas" && (k==="source"||k==="guid"))Object.assign(remove,{focus_ns:null,from_ns:null,to_ns:null});
     if(k==="attr"||k==="slot"||(k==="statement"&&s.has("slot"))){
       Object.assign(remove,clearArg,{facet:"attribute",prefix:null});
     }

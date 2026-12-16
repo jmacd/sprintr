@@ -282,6 +282,22 @@ lanes and the full time range in view, including records beyond the reading
 page. Choose a statement to filter to that callsite. A record in two lanes
 counts as one visible record and two placements.
 
+To compare closed recordings, supply a name for each directory instead of
+the single positional directory:
+
+```sh
+"$bin/sprintr-serve" --input cold=target/cold-0001 --input append=target/append-0001
+```
+
+In **Log Canvas**, choose **By source** and **Lane-relative**. Each lane
+starts at its first record in scope, before filtering. Choose a declared
+argument, then **Highlight** its name **across lanes** to compare different
+values. Switch to **By trace** to align each trace at its own first record,
+or **Shared time** to compare recorded timestamps. The source selector
+limits the search, including any expansion to surrounding trace records.
+The reader rejects duplicate logical record addresses, incompatible
+declarations and conflicting module maps for the same execution.
+
 The generator takes a **new directory**, sample count, payload bytes per
 sample and maximum rows per batch. Each sample's `text` argument contains
 varying printable filler so repeated values don't compress the demo down to
