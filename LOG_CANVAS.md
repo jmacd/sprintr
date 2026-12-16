@@ -1,0 +1,304 @@
+# sprintr Log Canvas: design and implementation plan
+
+**Status:** Proposal for review, 2026-12-15. This is a design study, not a change to the viewer or the recording format. Source paths are relative to the sprintr repository root.
+
+**Goal:** Read a log chronologically, notice a relationship expressed by a sentence or its context, then compare the activities connected by that relationship without losing the explanation for it.
+
+**First demonstration:** A reader selects a lock mentioned by a waiting request and brings two complete requests side by side. The reader can see what the holder did while the other request waited. No lock-specific renderer, guessed handoff, or permanent web of edges is needed.
+
+Keep Timeline, Frequency, the horizontal waterfall and the entity graph available during the experiment. Introduce **Log Canvas** as a visible peer of Timeline, with a way back from every detail view. Evaluate replacement only after the four investigations below work.
+
+**Starting in sprintr alone:** Use the [native recording examples](README.md#browse-a-recording-larger-than-the-query-memory-budget) for paging and volume, the [span example](README.md#measure-span-duration-from-logs) for intervals, and the [two-request example](#d-explain-contention-across-traces) below for relationships. The Watertown recordings are external case studies. The design and first prototype should work without a Watertown checkout.
+
+## 1. Selection semantics
+
+### The unit of navigation
+
+A record has one address and may have many associations. The same record may define an entity, mention it twice in a sentence, and carry it in context. Preserve every occurrence and its role, but count the record once in that entity's virtual log.
+
+| Concept | Identity or rule |
+| --- | --- |
+| Record | Execution GUID, thread and record sequence. Physical Parquet row IDs are internal join keys only. |
+| Statement | Execution-qualified statement identity. Identical wording is not proof of the same callsite. |
+| Attribute | Resolved declaration and compatible type. An undeclared placeholder belongs to its statement and slot. |
+| Occurrence | Record, source (argument, context, static association, native correlation or definition), slot/path, role and typed value or reference. Preserve repeated roles. |
+| Entity | Declared identity including enclosing scope. Qualify local IDs by the originating execution. Keep the exact definition address separately. |
+| Trace and span | Native trace ID and `(trace ID, span ID)` respectively. A thread is not a request. |
+
+Use [Graph navigation](ARCHITECTURE.md#graph-navigation) and [`Renderer::entity_memberships`](crates/sprintr-message/src/membership.rs) as the semantic reference. Reuse the identity rules rather than defining equivalence in JavaScript. A reference to a record and a reference to an entity defined there must remain different targets. An unresolved reference retains its exact target and an explicit unresolved state. Never substitute a definition with the right display name.
+
+**Explicit and contextual roles have equal query power.** An argument appears in the sentence; a propagated role is present on the event even when omitted from the sentence. Both are direct evidence. A property displayed by walking an ancestor chain is explanatory information, not evidence that the child itself mentioned the property. Keep schema dependencies and enclosing identities available for inspection without counting them as direct application mentions.
+
+### Four actions that must stay distinct
+
+| Action on entity E | What remains on the canvas | What changes |
+| --- | --- | --- |
+| Highlight | Current records and lanes | Emphasize E's occurrences; no change to counts, camera or filters. |
+| Filter by role = E | Records carrying E in that role | Reduce the population. The same entity in a different role alone does not match. |
+| Open virtual log | Direct mentions of E in any role, plus its definition records | Deduplicate by record address. Show which roles matched and which records define E. |
+| Show interacting traces | All records of traces containing qualifying mentions of E, inside the chosen search scope | Group by trace, highlight the original mentions and retain surrounding work. |
+
+For **Show interacting traces**, find traces by direct use, not merely by publication of a definition. A third trace that only registered the lock should not appear as a participant. A direct mention without a trace remains accessible under **No trace**; it must not bring in every unrelated untraced record.
+
+### Query model
+
+Keep a durable distinction between **search scope**, **matches**, **displayed records** and **visible records**:
+
+```text
+B = records from the chosen sources within any explicit scope restrictions
+M = distinct records in B satisfying the user's match predicates
+T = distinct non-null trace IDs of M
+D = M                                              (matches only)
+  | {r in B : r.trace in T} union untraced(M)      (expand to traces)
+V = distinct records in D placed in a visible lane and time window
+```
+
+For **Show interacting traces**, propose a fresh seed query **Traces mentioning [L] in any role**. Show which existing predicates this replaces before applying it. In contrast, **Expand current matches** keeps the predicates, for example **Traces containing [contested_lock = L]**. The latter finds waiters and can miss the holder. Expansion deliberately relaxes the seed predicates for surrounding records, never the source restrictions. An action launched from a single trace must offer **Search loaded traces** explicitly, rather than accidentally restricting discovery to the current trace. A time brush can be a match predicate or an explicit scope limit; label the distinction. Panning changes V only.
+
+Within a predicate, multiple selected values are alternatives. Separate predicates intersect by record address. A role and its requested value must match the same occurrence. Keep exact typed comparisons (`1` differs from `"1"`), and keep formatted text search separate from structural filters. Grouping alone never removes records.
+
+**Decision checkpoint:** Given a selected sentence, a reviewer should be able to predict what will disappear, what will be highlighted and what the panel will count before pressing a control.
+
+## 2. Spatial design
+
+```text
+ Timeline   Frequency   [Log Canvas]      Group: Trace    Time: Shared
+ Scope: All loaded    Traces containing: [lock L x]    [Matches only] [Fit]
+ +--------------------+-----------------------------------------------+
+ | +0 ms              | Request A             | Request B             |
+ |                    | + handle request      |                       |
+ | +2 ms              | | acquired [L]        |                       |
+ |                    | | + run query         | + handle request      |
+ | +8 ms              | | | read metadata     | | + waiting for [L]   |
+ |                    | | | fetch column      | | |                   |
+ | +42 ms             | | released [L]        | | |                   |
+ | +43 ms             | |                     | | acquired [L]        |
+ |                    | + complete            | | process result      |
+ +--------------------+-----------------------------------------------+
+```
+
+**Y is time, increasing downward.** **X is the chosen grouping dimension.** Start with one lane, including records outside spans. With a single lane there is no horizontal encoding of thread, depth or entity type. A narrow gutter shows span starts, ends, ancestry and overlap inside a lane. Event position is determined by timestamp, not indentation.
+
+**Lane membership.** Offer trace, span, thread, statement, declared attribute and entity role. A record appears once per distinct matching value; multiple roles or repeated arguments with the same value in that dimension produce one placement. Two different values may place the same record in two lanes; selecting either selects both. Show **Missing** separately from empty strings, zero and unresolved references. Label the missing-trace lane **No trace**.
+
+Order lanes by first occurrence, then stable identity. Keep lane order, widths and origins stable when panning, zooming or highlighting. Filters hide records without silently resetting elapsed time. Offer an explicit refit. Pin and reorder lanes for comparisons. Page high-cardinality dimensions horizontally with searchable lane headers and a visible total, not thousands of squeezed columns. Keep the selected record under the pointer or in view when regrouping, or show **Outside current selection** with a route back.
+
+**Rulers.** Let `t` be an integer timestamp. A lane uses `y = (t - origin - window_start) * pixels_per_ns`. Subtract integer timestamps before converting the difference to a display coordinate. Show the elapsed offset at the top of each visible ruler, elapsed ticks down the lane and absolute time on inspection.
+
+| Mode | Origin | Scale and meaning |
+| --- | --- | --- |
+| Shared elapsed (default) | One common origin, initially earliest event in scope | One scale and scroll position. A horizontal line means the same recorded time. |
+| Lane-relative | First event of each lane in the source scope, before match filters | One scale and scroll position. A horizontal line means equal elapsed time, not simultaneity. |
+| Independent (study later) | Per lane | Separate rulers, scales and scroll positions, with an obvious unlocked indicator and relink action. No cross-lane time guide. |
+
+Keep shared or lane-relative origins fixed until an explicit rebase. A future **Align on this statement** could use a selected occurrence as zero, with negative time above it. Require an explicit choice for repeated or missing anchors. Relative clocks remove leading gaps; they do not remove idle periods inside a lane. Shared wall clocks across machines may be skewed. Neither ruler nor display order proves causality.
+
+**Intervals.** Reconstruct spans from the complete recording, not the currently filtered endpoints. Draw only intersections relevant to a visible lane; distinguish an enclosing span from a record that matched. Clip long spans at the viewport with continuation marks. An unmatched, ambiguous or inverted endpoint has no inferred duration. An equal start and end is a valid point. Follow recorded parents, not containment or worker identity. For a grouping that changes during a span, use an enclosing-context guide at the associated events, not a continuous claim that the span held that value.
+
+### Resolve the conflict between a readable log and a faithful clock
+
+Keep the recorded time anchors at every zoom. Compare two treatments of congested text before choosing one:
+
+1. **Time rail plus reading panel** (recommended first). Give each event a mark at its exact time. Show formatted text only where it fits. A dense run has a count and time extent; selecting it opens its records in chronological order in the left panel. Zoom into its interval without moving the time anchor.
+2. **Shared reading lens.** Temporarily expand a selected interval in every lane by the same monotone time transform. Mark the altered scale on all rulers. Compare the benefit of reading in place with the risk of losing duration comparisons.
+
+At overview scale preserve the footprints of real events and spans, including empty gaps. A dense mark is a set, never a representative event. Include matching counts for highlighted entities even when only one occurrence is present. Use readable text at 12 CSS pixels or more, with a stable text size while zoom reveals more rows. When timestamps coincide, zoom cannot separate them: offer a keyboard-navigable list ordered by `(timestamp, qualified address)`. The tie-breaker is for display, not execution order.
+
+**Worked zoom sketch.** In the captured append log, pixel 711 of an 800-pixel fit contains 55 events. Here is the same burst at three resolutions. Times are elapsed from the first record, rounded to microseconds. Brackets indicate interactive arguments; the count labels at fit appear on focus.
+
+```text
+Fit                 Inspect: 250 us bins       Read: individual events
+                    +2431.000 ms   13          +2431.052  physical plan root: [SortPreservingMergeExec] at [0]
+                    +2431.250       8          +2431.068  [SortExec] at [0.0], child of [record ...]
+row 711  |#| 55 ->  +2431.500      11      ->  +2431.083  [ProjectionExec] at [0.0.0], child of [record ...]
+                    +2431.750       9          +2431.094  [ProjectionExec] at [0.0.0.0], child of [record ...]
+                    +2432.000       9          ...
+                    +2432.250       5
+```
+
+All six bins sum to 55. The reader can either drill into the first 13 or open the ordered list of all 55 without changing the time scale. A selected record stays highlighted as the view moves from text back to an aggregate. The aggregate carries its selected-member count, not its caption.
+
+**Decision checkpoint:** Can the reader recover every event in a burst, compare the two lanes at the same instant and return to the original window without losing the selection?
+
+## 3. Interactive sentences
+
+Render a sentence from the recorded template, formatting operations and ordered argument slots. Never parse the final prose to recover structure.
+
+```text
+read [81] bytes from [pond/.../2.parquet] at [4] of [364]
+      |               |                      |      |
+      bytes_read      object (string)        offset size
+
+Recorded context:  target = [object:184]  provider = [provider:258]
+                   request = [range GET]  operation = [Recompute hot window]
+```
+
+The file path is a declared string; the target is an entity reference. Offer the same filter/group gestures, but keep their identities and menus honest. Short captions retain full typed values and exact targets. Hover or keyboard focus shows the declaration, type, description, role, source and owner. Preserve escaped literals, repeated fields, format specifiers, long-value expansion and unresolved markers.
+
+| Target | Primary action | Further actions |
+| --- | --- | --- |
+| Row or time tick | Inspect record and current span | Open original timeline, waterfall or stack; anchor time |
+| Literal text | Inspect the statement template and source | Highlight or filter this exact statement |
+| Argument or context attribute | Inspect role and typed value | Filter on value; group by declaration or statement-local slot |
+| Entity reference | Highlight occurrences across lanes | Pin, open definition, virtual log, interacting traces |
+| Span guide | Inspect span and parent chain | Show its own records or explicitly expand its subtree |
+
+The application supplies the semantics. In `waiting for [L]` the waiter may be implicit in the active request span. Do not require the message to repeat it. Draw a directional connector only for a recorded, resolvable reference, on demand. Label it with the declared role. A common entity can justify highlighting; inferring a release-to-acquire handoff requires additional evidence.
+
+**OTAP prerequisite.** The current scalar writer supports strings, unsigned integers and qualified record arguments. Published entity references work in context. A path in a sentence is not yet a positional reference to the storage object. First show the real distinction. Then add a focused SDK/reader change for declared positional references to already published entities. Defer arbitrary local handles and nested structured arguments. Preserve accepted-definition ordering, type checks, bounded staging and old recordings. The reader must distinguish record versus definition targets from the reference itself, not merely `args.*` versus `context.*`.
+
+## 4. Four investigations to design against
+
+### A. Read one execution
+
+Open **Log Canvas** without a filter. Start in a readable window at the first record; **Fit** shows the full log. Select `pond cat`, examine its command arguments in the panel, then step through chronological records. On a storage return, inspect a numeric argument, the originating statement, the contextual object and the submitting operation. Return to the same row after opening its stack.
+
+**Success:** The startup record remains reachable even though it has no trace. Reading a child explains its ancestors without assigning it their properties. A selected event retains its address across zoom, grouping and Back.
+
+### B. Compare cold and append
+
+Load both closed recordings with visible source names. Group by source, then by trace, and choose lane-relative elapsed time. Identify where the operations diverge. Highlight the rollup decision, compare the requested file versions, and inspect the nearest active operation in each lane. Switch to shared time to see when the processes actually ran.
+
+```text
+   Cold                 Append
+   +0   pond cat        +0   pond cat
+    :   ...              :   ...
+        roll up source       roll up source
+        [decision]           [decision]
+```
+
+**Success:** Distinct executions stay distinct even if anonymous IDs, statement numbers or displayed names agree. Compare compatible declarations or explicitly chosen statements, not local numeric IDs. The existing reader accepts one directory; support for two named inputs is a separate requirement from displaying multiple traces in one directory.
+
+### C. Explain repeated reads
+
+Group the append recording by `watertown.io.target`. Keep **Missing** visible. Pin `2.parquet`, inspect the most frequent associated statements, then filter to the byte-return statement. Select the final partial read: the batch requested `[4,45)` and `[45,85)` and the store returned `[4,85)`, 81 bytes once. Clear that filter, retain the highlight, and compare the corresponding metadata-cache observations **by path** within the same execution.
+
+```text
+                 1.parquet              2.parquet              Missing
+ Role uses       551                    799                    1,753
+ Request IDs      15                     21
+ Byte returns      6                      8
+ Logical bytes  1,300                  2,023
+```
+
+**Success:** `2.parquet` has 799 role uses, 800 records including its definition, and eight byte returns. The old graph's 801 connections also include a schema edge. None of those counts should be presented as interchangeable. HEAD and batch wrappers contribute no returned bytes. The 13 cache observations for that path include four puts reporting stale previous metadata. They carry a matching path but no object role. A path comparison is a deliberate change in query, never an inferred entity edge.
+
+### D. Explain contention across traces
+
+Create a small deterministic fixture with independent request traces A and B, one shared lock L, a same-caption but different lock, and a registration outside both requests. Record the waiter's identity through span context. Include work inside A that does not directly mention L.
+
+```text
+  time      A                                B
+  +2 ms     acquired [L]
+  +3 ms     + holding                           .
+  +8 ms     | + query                        + waiting for [L]
+ +20 ms     | | read metadata                |
+ +40 ms     | + done                         |
+ +42 ms     released [L]                     |
+ +43 ms                                      acquired [L]
+ +48 ms                                      released [L]
+```
+
+Select L from B. **Highlight** retains the whole view. **Open virtual log** shows definitions and mentions, excluding the unrelated query. **Show interacting traces** brings back the query and puts A beside B. Inspect the overlap on the shared ruler. In a second variant, add an explicit reference from the acquisition to a release record; only that variant can display the recorded link. Include a missing-target case.
+
+Use this small membership example as the query specification. The names below identify records, not span boundaries. Only the five lock observations carry a role for L; do not propagate L into the query in this fixture.
+
+```text
+P0 defines L                 C0 mentions another lock with the same caption
+A1 acquired L               B1 waiting for L
+A2 read metadata            B2 acquired L
+A3 released L               B3 released L
+```
+
+| Starting from B1 | Records returned in this eight-record example |
+| --- | --- |
+| Highlight L | All eight stay visible; five uses and one publication marked differently |
+| Filter `contested_lock = L` | B1 |
+| Expand that filter to complete traces | B1, B2, B3 |
+| Virtual log of L | P0, A1, A3, B1, B2, B3 |
+| Show interacting traces for L | A1, A2, A3, B1, B2, B3 |
+
+The actual fixture will also have span lifecycle records. Count those by the same rules. In a variant that propagates L to A2, A2 joins the virtual log too. If B1 both carries and prints L, the inspector must show both occurrences and count one member.
+
+**Success:** The two lanes explain the wait without embedding lock semantics in the viewer. Neither the unrelated lock nor registration-only work becomes a participant. A role carried in context and a declared positional role lead to the same entity.
+
+## 5. Left panel and navigation
+
+Use the existing left-attached, light, translucent panel language and main pager font. Preserve the `key = value` table with one row per attribute. Keep the panel out of pointer handling until pinned; **A** pins, **Esc** dismisses. The pinned panel can reserve room so the first lane stays readable. The toolbar and an **Add view** control make important actions discoverable without shortcuts.
+
+```text
+ [Scope: Visible]                 [+ Add view]
+ Records  800       Placements  812     Lanes  3
+ Top entities                       [Records]
+   Metadata lock L                       37
+   Session cache                         21
+ Selected: L                        [Pinned]
+   Role             = contested_lock
+   Source           = argument 0
+   Active request   = B
+ [Highlight] [Virtual log] [Interacting traces]
+```
+
+The sketch is illustrative. Each panel card labels its population and measure. Start with **Visible records**, **Top entities**, **Top statements** and **Selected record / ancestors**. Offer recording, selection, visible window, one lane or pinned entity as explicit scopes. Later cards can show associated roles, distinct requests, numeric distributions and object byte ranges over time.
+
+Default top-K ranks application entities by distinct directly associated record addresses. Expose definitions separately; let the reader include built-in entities such as spans. Count the whole visible population, not the fetched detail page, the number of pixels, or the sum of lane counts. Show placements separately when records belong to several lanes. Break ties by stable identity. Highlight and hover must not change the ranking population. Pinning a subject keeps it visible even when it falls out of the top K.
+
+Persist source selection, predicates, expansion, grouping, alignment, lane keys, time windows, selected addresses and panel configuration in shareable state. Preserve logical coordinates rather than desktop pixel positions. Push history for intentional pivots, replace for camera movement, and restore the previous view on Back. Never silently choose another event if the saved target is unavailable.
+
+## 6. Query and rendering architecture
+
+Keep DataFusion and the existing temporary Parquet indexes. Use one query model for the canvas, population counts and summaries. Do not load the complete graph or all stacks on open.
+
+| Existing code | Reuse | Required change |
+| --- | --- | --- |
+| `crates/sprintr-message/src/membership.rs` | Scope, role, definition and direct-mention rules | Verify parity on the subset supported by native OTAP. |
+| `crates/sprintr-otap/src/browser/recording.rs` | `records`, `definitions`, `refs`, `bindings`, `attribute_values`, span indexes | Preserve occurrence source and slot through indexing; keep identity and exact origin separately. |
+| `pivots.rs`, `attribute_values.sql`, `queries.rs` in that directory | Statement bindings, typed values, distinct counts, keyset cursors | Share a parameterized selection between endpoints; retain all roles instead of a single display label. |
+| `queries.rs` message rendering | Existing parser, format operations and bounded field previews | Produce ordered literal/argument runs with typed handles alongside the plain message. |
+| `span_intervals.sql`, `span_attributes.sql`, `telescope.js` | Endpoint validity, recorded parents and owner-local attributes | Traverse only the selected ancestry; do not propagate every ancestor into every event row. |
+| `trace_map.rs`, `waterfall-regions.js` | Viewport queries, compact interval rendering and pointer anchoring | Query recording-wide event lanes, not a full single-trace span layout. |
+
+### Requests and limits
+
+1. **Selection and lanes:** return distinct record count, time extent, available dimensions and a page of lane keys, labels, origins and counts. Resolve typed identities server-side. A selector can search all lane values without first fetching them.
+2. **Window:** send visible lane keys, half-open time intervals, display height and selected highlights. Return exact events where legible and time bins for dense runs, plus clipped span guides. Use a common grid in shared mode. Identify a bin by its query and interval; never invent an event address for it.
+3. **Read detail:** page records by `(timestamp_ns, address)`. Batch formatted runs, fetch definitions once per identity/origin, and request stacks or extended values on demand. Keep integer nanoseconds exact across the wire.
+4. **Summaries:** use the same distinct-address selection and window as the marks, before pagination or binning. Return counts and scope with the result. Cap K per request and page the rest.
+
+Tie all responses to the same source and selection revision. Cancel obsolete requests and discard late responses. During a drag, reuse nearby geometry, then refresh detail and summaries after settling. Keep the existing reader's concurrency and spill limits. Surface partial, missing and failed data distinctly. Bound rendered work by **visible lanes times display height plus a bounded detail page**; a dense window must not allocate one SVG element per underlying record or association.
+
+For multiple roots, namespace every physical `(_part_id, id)` join by input, including resource and scope lookups. Preserve global record addresses unchanged. Reject ambiguous duplicate addresses; do not manufacture a different execution to hide a conflict. Check schema compatibility and symbol provenance per execution. Neither source label nor a file path creates cross-execution identity.
+
+### Measured baseline
+
+Observations from Watertown's `rollup-0009` cold and append recordings, not fixed performance targets. These local Parquet recordings are not included in sprintr.
+
+| Measure | Cold | Append |
+| --- | ---: | ---: |
+| Records / spans | 2,550 / 472 | 3,103 / 576 |
+| Traces / untraced records | 1 / 1 | 1 / 1 |
+| Elapsed across the log | 2.214 s | 2.735 s |
+| Storage objects / distinct request references | 1 / 21 | 2 / 36 |
+| Whole + partial returns | 5 + 3 | 8 + 6 |
+| Logical bytes | 2,030 | 3,323 |
+| TinyFS path cache observations / stale replacements | 13 / 4 | 22 / 6 |
+
+At 800 time pixels, 661 append rows contain more than one event, with up to 55 in one pixel. Grouping by operator context yields 318 distinct values. These two facts motivate vertical detail on demand and horizontal lane paging independently. The two recordings cannot demonstrate interacting traces; use the lock fixture for that.
+
+## 7. Delivery and review gates
+
+Each increment should be independently reviewable. The first implementation is a narrow experiment, not the whole roadmap.
+
+| Order | Deliverable | Gate before proceeding |
+| --- | --- | --- |
+| 1 | Specify occurrence, membership and expansion queries against the real recording and a hand-worked two-trace fixture. | Reconcile 799/800/8, repeated roles, same-caption identities, untraced records and the distinction between direct and ancestor context. |
+| 2 | Sketch the same burst at fit, intermediate and reading scales. Compare the time rail with the reading lens. | Pick a density treatment that preserves alignment, reveals ties and keeps the selected time stable. |
+| 3 | Prototype a visible Log Canvas tab with one time lane, bounded window queries, structured sentences, inspector and Back. | Complete A without a deep link or loading the graph. Existing views and exports remain usable. |
+| 4 | Add grouping by trace and declared role, filtering, highlight, trace expansion and visible top-K. | Complete C and D using recorded context; verify counts against exact underlying records, including off-page members. |
+| 5 | Add qualified positional entity arguments through the SDK, native indexing and rendering. | Repeat D using an explicit lock argument and an implicit waiter. Verify identical identity and navigation, correct declaration checking and older recording compatibility. |
+| 6 | Add named multi-recording inputs and lane-relative rulers. | Complete B, including colliding physical partitions, independent local identities, sparse lanes and stable origins after filtering. |
+| 7 | Evaluate independent scales, statement anchors, optional summaries and whether to retire any older view. | Adopt each only when a concrete investigation is better than with the simpler controls. |
+
+**First prototype stops after 3.** Before writing it, review the lock walkthrough and the density sketches. Use the existing native browser fixtures for CI coverage: exact references, repeated role occurrences, malformed or missing targets, incomplete intervals, tied timestamps, empty windows, paging boundaries and equality of exact versus aggregated counts. Check small and spill-limited recordings. Review keyboard access, rapid zoom, resize and saved-state recovery using a strictly headless browser. Leave execution of tests and benchmarks to CI.
+
+**Recommended decisions for review:** Start in reading mode with shared elapsed time; use a time rail and an ordered burst reader; show missing values explicitly; count distinct records by default; keep trace expansion separate from filtering; defer unlocked scales. The key design question is whether a reader can move from a sentence to a relationship and back to its surrounding work without having to understand the underlying graph layout.
