@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::{Span, SpanOwner};
+use crate::{EntityContext, Span, SpanOwner};
 use pin_project_lite::pin_project;
 use std::{
     future::Future,
@@ -28,8 +28,22 @@ impl Activate for SpanOwner {
     }
 }
 
-/// Run a future in a span on any executor. Use `span.into_owner()` to allow
-/// a `Send` future to migrate without transferring thread-local baggage.
+impl private::Sealed for EntityContext {}
+impl Activate for EntityContext {
+    fn activate<R>(&self, f: impl FnOnce() -> R) -> R {
+        self.in_scope(f)
+    }
+}
+
+impl private::Sealed for crate::Context {}
+impl Activate for crate::Context {
+    fn activate<R>(&self, f: impl FnOnce() -> R) -> R {
+        self.in_scope(f)
+    }
+}
+
+/// Scope every poll and cancellation to a span, context snapshot or role binding. Passing a
+/// `Span` carries its captured context; `SpanOwner` uses the worker's baggage.
 pub trait Instrument: Future + Sized {
     fn instrument<O: Activate>(self, owner: O) -> Instrumented<Self, O> {
         Instrumented {
@@ -41,8 +55,8 @@ pub trait Instrument: Future + Sized {
 impl<F: Future> Instrument for F {}
 
 pin_project! {
-    /// The span is active only during polling and destruction of the inner
-    /// future. Completion and cancellation both release the sole close right.
+    /// Activate the supplied context only while polling and dropping the
+    /// inner future. A snapshot borrows no close right from the span owner.
     #[must_use = "futures do nothing unless polled"]
     pub struct Instrumented<F, O: Activate> {
         #[pin]

@@ -25,7 +25,18 @@ pub struct Selection {
     attr: Option<String>,
     slot: Option<usize>,
     val: Option<String>,
-    chart: Option<String>,
+    pub(super) chart: Option<String>,
+    pub(super) pick: Option<String>,
+    pub(super) mark: Option<String>,
+    #[serde(default)]
+    pub(super) canvas: bool,
+    #[serde(default)]
+    pub(super) regional: bool,
+    x0: Option<i64>,
+    x1: Option<i64>,
+    y0: Option<i64>,
+    y1: Option<i64>,
+    label_role: Option<String>,
     after_span: Option<String>,
     prefix: Option<String>,
     after_time: Option<i64>,
@@ -63,6 +74,15 @@ impl Bind {
 }
 
 impl Selection {
+    pub(super) fn viewport(&self) -> super::trace_map::Viewport {
+        super::trace_map::Viewport {
+            x0: self.x0,
+            x1: self.x1,
+            y0: self.y0,
+            y1: self.y1,
+        }
+    }
+
     fn record_filter(&self, b: &mut Bind) -> String {
         let mut clauses = vec!["true".to_owned()];
         for (expr, v) in [
@@ -82,7 +102,8 @@ impl Selection {
         if let Some(v) = &self.target {
             let v = b.text(v);
             clauses.push(format!(
-                "(r.address={v} OR r.address IN (SELECT source FROM refs WHERE target={v}))"
+                "(r.address={v} OR r.address IN (SELECT source FROM refs WHERE target={v})
+                 OR r.address IN (SELECT target_record FROM refs WHERE target={v}))"
             ));
         }
         if let Some(v) = &self.definition {
@@ -207,7 +228,7 @@ impl Recording {
         )
     }
 
-    async fn add_messages(&self, rows: &mut [Value]) -> io::Result<()> {
+    pub(super) async fn add_messages(&self, rows: &mut [Value]) -> io::Result<()> {
         if !rows.is_empty() {
             let mut bind = Bind::default();
             let mut tests = Vec::new();
@@ -305,7 +326,7 @@ impl Recording {
             "trace" => ("r.trace_id", ""),
             "span" => ("concat(r.trace_id, '/', r.span_id)", ""),
             "thread" => ("concat(r.guid,':',cast(r.tid AS VARCHAR))", ""),
-            "statement" => (
+            "statement" | "callsite" => (
                 "concat(r.guid,':',cast(r.stmt AS VARCHAR))",
                 "LEFT JOIN statements s ON s.guid=r.guid AND s.field=concat('defs.log.statement:',cast(r.stmt AS VARCHAR))",
             ),
@@ -315,12 +336,13 @@ impl Recording {
             ),
             "reference" => (
                 "x.target",
-                "JOIN (SELECT source,target FROM refs UNION ALL SELECT DISTINCT target AS source,target FROM refs) x ON r.address=x.source",
+                "JOIN (SELECT source,target FROM refs UNION ALL SELECT DISTINCT target_record AS source,target FROM refs) x ON r.address=x.source",
             ),
             _ => return Err(invalid("unknown frequency class")),
         };
         let seek = rank_cursor(&q, &mut b)?;
         let eligible = match facet {
+            "callsite" => " AND s.target IS NOT NULL",
             "span" | "trace" => " AND r.trace_id IS NOT NULL AND r.span_id IS NOT NULL",
             "attribute" if q.statement.is_none() => " AND v.slot_owner IS NULL",
             _ => "",
@@ -330,7 +352,10 @@ impl Recording {
                 ",min(v.name) AS name,min(v.arg_label) AS label",
                 "ranked.name AS value,ranked.value AS cursor,starts_with(ranked.value,'slot:') AS positional,label",
             ),
-            "statement" => (",min(substr(s.template,1,256)) AS label", "value,label"),
+            "statement" | "callsite" => (
+                ",min(coalesce(s.callsite,substr(s.template,1,256))) AS label",
+                "value,label",
+            ),
             _ => ("", "value"),
         };
         let mut rows=self.rows(&format!("WITH ranked AS (SELECT {expr} AS value{extra},count(DISTINCT r.address) AS n
@@ -363,28 +388,56 @@ impl Recording {
         )
     }
 
-    pub async fn waterfall(&self, q: Selection) -> io::Result<Value> {
-        let trace = q
-            .chart
-            .as_deref()
-            .filter(|s| {
-                s.len() == 32
-                    && s.bytes()
-                        .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-            })
-            .ok_or_else(|| invalid("waterfall requires a trace ID"))?;
-        // Compute the scale from the whole trace, not just the matches or the current page.
-        let extent = self
-            .rows(
-                "SELECT cast(min(least(t0,t1)) AS VARCHAR) AS lo,
-            cast(max(greatest(t0,t1)) AS VARCHAR) AS hi,cast(count(*) AS VARCHAR) AS spans
-            FROM chart_spans WHERE trace_id=$1",
-                vec![trace.to_owned().into()],
+    pub(super) async fn map_bars(
+        &self,
+        trace: &str,
+        q: &Selection,
+        window: super::trace_map::Window,
+        limit: usize,
+    ) -> io::Result<Vec<Value>> {
+        let mut b = Bind::default();
+        let id = b.text(trace);
+        let filter = q.filter(&mut b)?;
+        let (matches, hit) = if b.0.len() > 1 {
+            (
+                format!(
+                    "LEFT JOIN (SELECT DISTINCT r.span_id FROM records r WHERE r.trace_id={id} AND {filter}) m ON m.span_id=p.span_id"
+                ),
+                "m.span_id IS NOT NULL",
             )
-            .await?;
-        if extent[0]["spans"] == "0" {
-            return Err(io::Error::new(io::ErrorKind::NotFound, "trace not present"));
-        }
+        } else {
+            (String::new(), "false")
+        };
+        let (labels, label) = if let Some(role) = &q.label_role {
+            let role = b.text(role);
+            (
+                format!(
+                    "LEFT JOIN chart_labels l ON l.trace_id=p.trace_id AND l.span_id=p.span_id AND l.role={role}"
+                ),
+                "l.label",
+            )
+        } else {
+            (String::new(), "cast(NULL AS VARCHAR)")
+        };
+        self.rows(&format!("SELECT span_id,lo,hi,lane,timed,name,parent,start_record,end_record,context_label,matched FROM (
+            SELECT p.lane AS ordinal,p.span_id,cast(p.x0 AS VARCHAR) AS lo,cast(p.x1 AS VARCHAR) AS hi,
+            cast(p.lane AS VARCHAR) AS lane,p.timed,c.name,c.parent,c.start_record,c.end_record,{label} AS context_label,{hit} AS matched
+            FROM (SELECT * FROM chart_positions p WHERE p.trace_id={id} AND {} ORDER BY lane LIMIT {limit}) p
+            JOIN chart_spans c ON c.trace_id=p.trace_id AND c.span_id=p.span_id
+            {matches} {labels}) bars ORDER BY ordinal",window.predicate()),b.0).await
+    }
+
+    pub async fn waterfall(&self, q: Selection) -> io::Result<Value> {
+        let trace = super::trace_map::trace_id(q.chart.as_deref().unwrap_or(""))?;
+        let world = self.map_extent(trace).await?;
+        let window = q.viewport().resolve(world)?;
+        let (positions, visible) = match window {
+            Some(w) => (
+                "JOIN chart_positions p ON c.trace_id=p.trace_id AND c.span_id=p.span_id",
+                format!("AND {}", w.predicate()),
+            ),
+            None => ("", "".into()),
+        };
         let mut b = Bind::default();
         let id = b.text(trace);
         let filter = q.filter(&mut b)?;
@@ -400,14 +453,28 @@ impl Recording {
             _ => return Err(invalid("incomplete waterfall cursor")),
         };
         const CHART_PAGE: usize = 128;
+        let roles = self.chart_roles(trace).await?;
+        let (label, labels_join) = if let Some(role) = q.label_role.as_deref() {
+            let role = b.text(role);
+            (
+                "l.label",
+                format!(
+                    "LEFT JOIN chart_labels l ON l.trace_id=c.trace_id AND l.span_id=c.span_id AND l.role={role}"
+                ),
+            )
+        } else {
+            ("cast(NULL AS VARCHAR)", String::new())
+        };
         let mut rows=self.rows(&format!("WITH matches AS (
             SELECT r.span_id,count(*) AS n FROM records r WHERE r.trace_id={id} AND {filter} GROUP BY r.span_id)
-            SELECT {SPAN_FIELDS} FROM chart_spans c LEFT JOIN matches m ON c.span_id=m.span_id
-            WHERE c.trace_id={id} {seek} ORDER BY coalesce(c.t0,c.t1,9223372036854775807),c.span_id
+            SELECT {SPAN_FIELDS},{label} AS context_label FROM chart_spans c {positions} LEFT JOIN matches m ON c.span_id=m.span_id {labels_join}
+            WHERE c.trace_id={id} {visible} {seek} ORDER BY coalesce(c.t0,c.t1,9223372036854775807),c.span_id
             LIMIT {}",CHART_PAGE+1),b.0).await?;
         let more = rows.len() > CHART_PAGE;
         rows.truncate(CHART_PAGE);
-        Ok(json!({"rows":rows,"more":more,"extent":extent[0],"trace":trace}))
+        Ok(
+            json!({"rows":rows,"more":more,"extent":world.extent(),"trace":trace,"label_roles":roles,"window":window.unwrap_or(world).json()}),
+        )
     }
 
     pub async fn detail(&self, q: Details) -> io::Result<Value> {
@@ -419,7 +486,7 @@ impl Recording {
         let mut rows=self.rows("SELECT r.address,r.part,r.rid,r.guid,cast(r.ts AS VARCHAR) AS time_ns,r.logger,
             cast(r.tid AS VARCHAR) AS thread,cast(r.seq AS VARCHAR) AS seq,cast(r.stmt AS VARCHAR) AS stmt,
             r.trace_id,r.span_id,s.kind,i.start_record,i.end_record,cast(i.duration_ns AS VARCHAR) AS duration_ns,
-            s.origin AS statement_origin,substr(s.template,1,4096) AS template,length(s.template)>4096 AS template_shortened
+            s.origin AS statement_origin,s.callsite,substr(s.template,1,4096) AS template,length(s.template)>4096 AS template_shortened
             FROM records r LEFT JOIN statements s ON r.guid=s.guid AND s.field=concat('defs.log.statement:',cast(r.stmt AS VARCHAR))
             LEFT JOIN span_intervals i ON i.trace_id=r.trace_id AND i.span_id=r.span_id
             WHERE r.address=$1 LIMIT 1",vec![addr.clone().into()]).await?;
@@ -433,12 +500,13 @@ impl Recording {
         let mut fields=self.rows(&format!("SELECT key,type,b.name AS binding,b.arg_label,substr(textval,1,16384) AS txt,length(textval)>16384 AS shortened,
             CASE WHEN length(textval)>{INLINE_TEXT_CHARS} THEN length(textval) END AS long_chars,
             cast(intval AS VARCHAR) AS num, sprintr_json(raw) AS object,
-            CASE WHEN starts_with(key,'args.') AND type=5 THEN sprintr_ref(raw) END AS target
+            x.target,x.target_record,x.target_name
             FROM attrs LEFT JOIN (SELECT slot,min(name) AS name,min(arg_label) AS arg_label FROM bindings
               WHERE guid=$4 AND field=$5 AND slot IS NOT NULL GROUP BY slot) b ON key=b.slot
+            LEFT JOIN named_refs x ON x.source=$6 AND x.field=key
             WHERE part=$1 AND rid=$2 AND key>$3 ORDER BY key LIMIT {}",PAGE+1),
             vec![text(r,"part")?.to_owned().into(),integer(r,"rid")?.into(),q.after.into(),
-                text(r,"guid")?.to_owned().into(),format!("defs.log.statement:{}",text(r,"stmt")?).into()]).await?;
+                text(r,"guid")?.to_owned().into(),format!("defs.log.statement:{}",text(r,"stmt")?).into(),addr.clone().into()]).await?;
         let more = fields.len() > PAGE;
         fields.truncate(PAGE);
         for f in &mut fields {
@@ -458,7 +526,8 @@ impl Recording {
                     f["label"] = f["binding"].clone();
                 }
             } else {
-                f["pivot_name"] = f["key"].clone();
+                let key = text(f, "key")?;
+                f["pivot_name"] = json!(key.strip_prefix("context.").unwrap_or(key));
             }
         }
         let sources = self

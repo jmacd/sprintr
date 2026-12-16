@@ -85,6 +85,10 @@ crate::entities! {
     /// Logging level
     #[named(global)]
     pub log_level = "log.level" {
+        /// Fine-grained tracing event
+        TRACE,
+        /// Diagnostic event
+        DEBUG,
         /// Informational event
         INFO,
         /// Warning condition
@@ -118,7 +122,7 @@ crate::attributes! {
 }
 
 /// Resolution order for sprintr's own declarations; not a reservation.
-pub(crate) static DECLARATIONS: [Declaration; 34] = [
+pub(crate) static DECLARATIONS: [Declaration; 36] = [
     Declaration::Relation(trace.__meta()),
     Declaration::Relation(span.__meta()),
     Declaration::Relation(symbol_bundle.__meta()),
@@ -147,6 +151,8 @@ pub(crate) static DECLARATIONS: [Declaration; 34] = [
     Declaration::Relation(log_thread.__meta()),
     Declaration::Relation(log_record.__meta()),
     Declaration::Relation(log_level.__meta()),
+    Declaration::Named(&log_level::TRACE),
+    Declaration::Named(&log_level::DEBUG),
     Declaration::Named(&log_level::INFO),
     Declaration::Named(&log_level::WARN),
     Declaration::Named(&log_level::ERROR),

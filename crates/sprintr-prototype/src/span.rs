@@ -98,6 +98,7 @@ impl SpanRef {
 }
 
 pub(crate) struct Start {
+    pub(crate) attribute_schema: Vec<usize>,
     span: NonZeroU64,
     trace: NonZeroU128,
     parent: Option<Anchors>,
@@ -152,7 +153,10 @@ impl Start {
         self.propagation.flags
     }
 
-    pub(crate) fn new(base: &Context) -> io::Result<Self> {
+    pub(crate) fn new<const N: usize>(
+        base: &Context,
+        attributes: [crate::SpanAttribute; N],
+    ) -> io::Result<Self> {
         let parent = base.span();
         let (trace, span) = loop {
             let ids = observation_ids(parent.map(SpanRef::trace_id))?;
@@ -169,6 +173,23 @@ impl Start {
         };
         let propagation = base.propagation().clone();
         let mut fields = serde_json::json!({"trace.flags": format!("{:02x}", propagation.flags)});
+        let mut attribute_schema = Vec::with_capacity(N);
+        if N != 0 {
+            let rt = crate::runtime::runtime();
+            let mut values = serde_json::Map::new();
+            for crate::SpanAttribute(meta, value) in attributes {
+                let i = rt.relation(meta).map_err(io::Error::other)?;
+                let name = &rt.definitions[i].name;
+                if values.insert(name.clone(), value).is_some() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("duplicate span attribute: {name}"),
+                    ));
+                }
+                attribute_schema.push(i);
+            }
+            fields["attributes"] = values.into();
+        }
         if let Some(state) = &propagation.tracestate {
             fields["tracestate"] = state.as_str().into();
         }
@@ -179,6 +200,7 @@ impl Start {
             .within(trace_entity.entity())
             .named(format!("{span:016x}"), &fields)?;
         Ok(Self {
+            attribute_schema,
             span,
             trace,
             parent: parent.map(|p| p.0.anchors),

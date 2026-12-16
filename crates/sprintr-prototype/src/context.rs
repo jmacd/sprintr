@@ -6,7 +6,7 @@ use crate::{
     json_error,
 };
 use std::io;
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// A context association can refer to an application handle or a declared named entity.
 pub enum ContextEntity<'a> {
@@ -35,13 +35,15 @@ impl<'a> From<&'static Named> for ContextEntity<'a> {
 
 /// An owned, pre-encoded role binding. Clones share its immutable data.
 #[derive(Clone)]
-pub struct EntityContext(Rc<Binding>);
+pub struct EntityContext(Arc<Binding>);
 
 pub(crate) struct Binding {
     pub(crate) attribute: usize,
     pub(crate) relation: usize,
     pub(crate) definition: ContextDefinition,
     pub(crate) member: Box<[u8]>,
+    #[cfg(feature = "otap")]
+    pub(crate) otap: Option<(String, Vec<u8>)>,
 }
 
 pub(crate) enum ContextDefinition {
@@ -108,11 +110,17 @@ impl Attribute<EntityHandle> {
         member.extend_from_slice(b":{\"$ref\":");
         serde_json::to_writer(&mut member, key).map_err(json_error)?;
         member.push(b'}');
-        Ok(EntityContext(Rc::new(Binding {
+        #[cfg(feature = "otap")]
+        let otap = matches!(definition, ContextDefinition::External(_))
+            .then(|| crate::otap::encode_role(&rt.definitions[attribute].name, key))
+            .transpose()?;
+        Ok(EntityContext(Arc::new(Binding {
             attribute,
             relation,
             definition,
             member: member.into(),
+            #[cfg(feature = "otap")]
+            otap,
         })))
     }
 }
@@ -145,22 +153,17 @@ enum Bindings {
     #[default]
     Empty,
     One(EntityContext),
-    Many(Rc<Vec<EntityContext>>),
+    Many(Arc<Vec<EntityContext>>),
 }
 
-/// An owned, thread-local snapshot. Editing a clone or [`Self::current`]
-/// changes only that snapshot; [`Self::in_scope`] explicitly activates it.
-///
-/// ```compile_fail
-/// let context = sprintr_prototype::Context::root();
-/// std::thread::spawn(move || context.in_scope(|| {}));
-/// ```
+/// An owned, transferable snapshot. Editing a clone changes only that snapshot.
+/// Activation is scoped to the calling thread and does not transfer a logger.
 #[derive(Clone, Default)]
 pub struct Context {
     bindings: Bindings,
     origin: Option<RecordAddress>,
     span: Option<SpanRef>,
-    unparented_propagation: Option<Rc<TracePropagation>>,
+    unparented_propagation: Option<Arc<TracePropagation>>,
     pub(crate) trace_entity: Option<crate::Trace>,
 }
 
@@ -211,7 +214,7 @@ impl Context {
         if let Some(span) = &mut self.span {
             span.set_propagation(state);
         } else {
-            self.unparented_propagation = Some(Rc::new(state));
+            self.unparented_propagation = Some(Arc::new(state));
         }
     }
 
@@ -252,10 +255,10 @@ impl Context {
             Bindings::Empty => self.bindings = Bindings::One(binding),
             Bindings::One(old) if old.0.attribute == role => *old = binding,
             Bindings::One(old) => {
-                self.bindings = Bindings::Many(Rc::new(vec![old.clone(), binding]))
+                self.bindings = Bindings::Many(Arc::new(vec![old.clone(), binding]))
             }
             Bindings::Many(bindings) => {
-                let entries = Rc::make_mut(bindings);
+                let entries = Arc::make_mut(bindings);
                 if let Some(old) = entries.iter_mut().find(|e| e.0.attribute == role) {
                     *old = binding;
                 } else {
@@ -283,7 +286,7 @@ impl Context {
                 self.bindings = Bindings::One(entries[1 - i].clone());
             }
             Bindings::Many(entries) => {
-                Rc::make_mut(entries).remove(i);
+                Arc::make_mut(entries).remove(i);
             }
             Bindings::One(_) => self.bindings = Bindings::Empty,
             Bindings::Empty => unreachable!("found role"),

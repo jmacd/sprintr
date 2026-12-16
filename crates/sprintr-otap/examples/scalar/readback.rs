@@ -111,6 +111,8 @@ pub(super) fn inspect(
                 for (key, value) in a {
                     if let Some(def) = key.strip_prefix("defs.") {
                         defs.insert(def.to_owned(), value);
+                    } else if let Some(role) = key.strip_prefix("context.") {
+                        attrs.insert(role.to_owned(), value);
                     } else {
                         attrs.insert(key, value);
                     }

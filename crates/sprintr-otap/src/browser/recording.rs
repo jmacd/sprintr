@@ -2,7 +2,7 @@
 
 use datafusion::{
     arrow::{
-        array::{Array, BinaryArray, StringBuilder},
+        array::{Array, BinaryArray, StringArray, StringBuilder},
         datatypes::DataType,
     },
     common::{DataFusionError, ScalarValue},
@@ -18,6 +18,7 @@ use std::{io, path::Path, sync::Arc};
 
 pub struct Recording {
     ctx: SessionContext,
+    pub(super) symbols: super::symbols::SymbolCache,
     _scratch: tempfile::TempDir,
     pub total: i64,
 }
@@ -53,10 +54,41 @@ impl Recording {
         let ctx = SessionContext::new_with_config_rt(config, env);
         super::span_query::register(&ctx);
         super::pivots::register(&ctx);
+        ctx.register_udf(create_udf(
+            "sprintr_entity_field",
+            vec![DataType::Utf8],
+            DataType::Utf8,
+            Volatility::Immutable,
+            Arc::new(|args| {
+                let arrays = ColumnarValue::values_to_arrays(args)?;
+                let input = arrays[0]
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .ok_or_else(|| {
+                        DataFusionError::Execution("expected a qualified entity reference".into())
+                    })?;
+                let mut out = StringBuilder::new();
+                for value in input {
+                    if let Some(value) = value {
+                        let entity = value
+                            .parse::<sprintr_prototype::GlobalEntityRef>()
+                            .map_err(|e| DataFusionError::Execution(e.to_string()))?;
+                        out.append_value(format!("defs.{}", entity.key));
+                    } else {
+                        out.append_null();
+                    }
+                }
+                Ok(ColumnarValue::Array(Arc::new(out.finish())))
+            }),
+        ));
         for (name, fields) in [
             ("sprintr_ref", &["$ref"][..]),
             ("sprintr_format", &["msg"]),
             ("sprintr_kind", &["attrs", "log.kind"]),
+            ("sprintr_target", &["source", "target"]),
+            ("sprintr_level", &["attrs", "log.level"]),
+            ("sprintr_source_file", &["source", "file"]),
+            ("sprintr_source_line", &["source", "line"]),
             ("sprintr_parent", &["parent.span_id"]),
             ("sprintr_tracestate", &["tracestate"]),
         ] {
@@ -84,6 +116,11 @@ impl Recording {
                             .flatten()
                         {
                             Some(SerializedAttributeScalarValue::Text(s)) => out.append_value(s),
+                            Some(SerializedAttributeScalarValue::Integer(n))
+                                if name == "sprintr_source_line" =>
+                            {
+                                out.append_value(n.to_string())
+                            }
                             None => out.append_null(),
                             _ => {
                                 return Err(DataFusionError::Execution(
@@ -143,6 +180,7 @@ impl Recording {
         }
         let mut db = Self {
             ctx,
+            symbols: Default::default(),
             _scratch: tmp,
             total: 0,
         };
@@ -270,23 +308,39 @@ impl Recording {
         }
         self.materialize("definitions", "SELECT r.guid,a.key AS field,r.address AS origin,
             CASE WHEN starts_with(a.key,'defs.log.statement:') THEN sprintr_format(a.raw) END AS template,
-            CASE WHEN starts_with(a.key,'defs.log.statement:') THEN sprintr_kind(a.raw) END AS kind
+            CASE WHEN starts_with(a.key,'defs.log.statement:') THEN sprintr_kind(a.raw) END AS kind,
+            CASE WHEN starts_with(a.key,'defs.log.statement:') THEN sprintr_target(a.raw) END AS target,
+            CASE WHEN starts_with(a.key,'defs.log.statement:') AND sprintr_target(a.raw) IS NOT NULL
+              THEN concat(sprintr_level(a.raw),' ',sprintr_target(a.raw),' (',sprintr_source_file(a.raw),':',sprintr_source_line(a.raw),')') END AS callsite
             FROM attrs a JOIN records r ON a.part=r.part AND a.rid=r.rid WHERE starts_with(a.key,'defs.')").await?;
-        self.materialize("statements", "SELECT guid,field,min(origin) AS origin,min(template) AS template,min(kind) AS kind
+        self.materialize("statements", "SELECT guid,field,min(origin) AS origin,min(template) AS template,min(kind) AS kind,min(target) AS target,min(callsite) AS callsite
             FROM definitions WHERE starts_with(field,'defs.log.statement:') GROUP BY guid,field ORDER BY guid,field").await?;
         if !self.rows("SELECT guid,field FROM definitions WHERE starts_with(field,'defs.log.statement:') GROUP BY guid,field
             HAVING count(template)<>count(*) OR min(template)<>max(template) OR count(DISTINCT coalesce(kind,''))>1 LIMIT 1",vec![]).await?.is_empty() {
             return Err(err("invalid or conflicting format for a statement definition"));
         }
+        // Release sparse source batches before joining and sorting their links.
+        // A small live payload can otherwise retain buffers from hundreds of files.
         self.materialize(
-            "refs",
-            "SELECT * FROM (
-              SELECT r.address AS source,a.key AS field,sprintr_ref(a.raw) AS target
-              FROM attrs a JOIN records r ON a.part=r.part AND a.rid=r.rid
-              WHERE starts_with(a.key,'args.') AND a.type=5
-            ) links WHERE target IS NOT NULL ORDER BY target,source",
+            "ref_rows",
+            "SELECT part,rid,key AS field,sprintr_ref(raw) AS target,
+            starts_with(key,'context.') AS entity FROM attrs WHERE
+            (starts_with(key,'args.') OR starts_with(key,'context.')) AND type=5",
         )
         .await?;
+        self.materialize(
+            "refs",
+            "SELECT r.address AS source,x.field,x.target,
+                CASE WHEN x.entity THEN d.origin ELSE x.target END AS target_record
+              FROM ref_rows x JOIN records r ON x.part=r.part AND x.rid=r.rid
+              LEFT JOIN definitions d
+                ON d.origin=split_part(x.target,'/defs/',1)
+                AND d.field=sprintr_entity_field(CASE WHEN x.entity THEN x.target END)
+              WHERE x.target IS NOT NULL ORDER BY x.target,r.address",
+        )
+        .await?;
+        self.ctx.deregister_table("ref_rows").map_err(err)?;
+        std::fs::remove_file(self._scratch.path().join("ref_rows.parquet"))?;
         self.materialize("span_events", "SELECT r.part,r.rid,r.ts,r.address,r.trace_id,r.span_id,r.flags,s.kind,s.template FROM records r JOIN statements s
             ON r.guid=s.guid AND s.field=concat('defs.log.statement:',cast(r.stmt AS VARCHAR))
             WHERE s.kind IN ('SPAN_START','SPAN_END')").await?;
@@ -313,6 +367,8 @@ impl Recording {
         .await?;
         self.materialize("attr_occurrences", include_str!("attribute_values.sql"))
             .await?;
+        self.materialize("span_attributes", include_str!("span_attributes.sql"))
+            .await?;
         // Assign equal long values a single exact token in a spillable sort.
         // Interactive aggregates need only the short token, never the bulk text.
         self.materialize("attribute_values", "SELECT address,name,slot_owner,arg_label,ty,
@@ -335,6 +391,31 @@ impl Recording {
             SELECT DISTINCT r.trace_id,r.span_id,NULL,NULL,NULL,NULL,NULL,NULL,NULL,0 AS starts,0 AS ends
             FROM records r LEFT ANTI JOIN span_intervals i ON i.trace_id=r.trace_id AND i.span_id=r.span_id
             WHERE r.trace_id IS NOT NULL AND r.span_id IS NOT NULL").await?;
+        self.materialize("chart_positions", include_str!("chart_positions.sql"))
+            .await?;
+        // A start record can define more than one entity. Only its actual span
+        // definition can supply that span's name as the label for a role.
+        self.ddl(
+            r#"CREATE VIEW named_refs AS SELECT x.*,t.name AS target_name FROM refs x
+            LEFT JOIN chart_endpoints t ON t.start_record=x.target_record AND
+            (NOT starts_with(x.field,'context.') OR
+             sprintr_entity_field(CASE WHEN starts_with(x.field,'context.') THEN x.target END)
+                = concat('defs.span:[["',t.trace_id,'"],["',t.span_id,'"]]'))"#,
+        )
+        .await?;
+        self.materialize(
+            "chart_labels",
+            "SELECT s.trace_id,s.span_id,substr(x.field,9) AS role,x.target_name AS label
+            FROM chart_endpoints s JOIN named_refs x ON x.source=s.start_record
+            WHERE starts_with(x.field,'context.') AND x.target_name IS NOT NULL",
+        )
+        .await?;
+        self.materialize("graph_stack_ids","SELECT guid,raw,first_seen,cast(row_number() OVER (PARTITION BY guid ORDER BY encode(raw,'hex') ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS BIGINT) AS id
+            FROM (SELECT r.guid,a.raw,min(r.ts) AS first_seen FROM attrs a JOIN records r ON a.part=r.part AND a.rid=r.rid
+                WHERE a.key='log.stack' GROUP BY r.guid,a.raw)").await?;
+        self.materialize("graph_events","SELECT r.part,r.rid,r.trace_id,r.span_id,r.address,r.ts,r.guid,r.tid,r.seq,r.stmt,s.id AS stack_id
+            FROM records r LEFT JOIN attrs a ON a.part=r.part AND a.rid=r.rid AND a.key='log.stack'
+            LEFT JOIN graph_stack_ids s ON s.guid=r.guid AND s.raw=a.raw WHERE r.trace_id IS NOT NULL").await?;
         Ok(())
     }
 
@@ -388,10 +469,364 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[cfg(feature = "recording")]
+    #[tokio::test]
+    async fn published_provider_has_one_definition_and_exact_cross_thread_links() {
+        use sprintr_otap::{
+            BatchSink, Logger,
+            recording::{create_tables, write_partition},
+        };
+        use sprintr_prototype::{attributes, entities, info, span};
+        entities! {
+            /// Table in the native publication fixture
+            #[anonymous]
+            fixture_table = "test.table";
+        }
+        attributes! {
+            /// Actual table used by the operation
+            uses: entity(fixture_table) = "test.uses_table";
+            /// Number of rows read
+            row_count: u64 = "test.rows";
+        }
+        let dir = tempfile::tempdir().unwrap();
+        create_tables(dir.path()).unwrap();
+        let dest = dir.path().to_owned();
+        let guid = 17u128.try_into().unwrap();
+        let budget = 65536usize.try_into().unwrap();
+        let sink = BatchSink::new(
+            guid,
+            "table".into(),
+            1u16.try_into().unwrap(),
+            budget,
+            move |b| write_partition(&dest, b),
+        )
+        .unwrap();
+        let mut logger = Logger::new(sink, budget);
+        logger.start().unwrap();
+        let (target, role) = logger.with_default(|| {
+            let target = fixture_table
+                .publish(guid, json!({"columns":["temp"]}))
+                .unwrap();
+            let role = uses.context(&target).unwrap();
+            role.in_scope(|| info!("registered source"));
+            (target, role)
+        });
+        std::thread::spawn(move || {
+            logger.with_default(|| {
+                span!("scan").in_scope(|| {
+                    role.in_scope(|| info!("read {} rows", row_count = 17_u64));
+                    info!("read {} rows", row_count = 99_u64);
+                });
+            });
+            logger.flush().unwrap();
+        })
+        .join()
+        .unwrap();
+        let db = Recording::open(dir.path(), None, 128 << 20).await.unwrap();
+        let rows=db.rows("SELECT d.origin,sprintr_json(a.raw) AS body FROM definitions d
+            JOIN records r ON r.address=d.origin JOIN attrs a ON a.part=r.part AND a.rid=r.rid AND a.key=d.field WHERE d.field=$1",
+            vec![format!("defs.{}",target.key).into()]).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["body"], r#"{"columns":["temp"]}"#);
+        let origins=db.rows("SELECT DISTINCT r.tid,x.target_record FROM refs x JOIN records r ON r.address=x.source
+            WHERE field='context.test.uses_table' AND target=$1",vec![target.to_string().into()]).await.unwrap();
+        assert_eq!(origins.len(), 2);
+        assert!(
+            origins
+                .iter()
+                .all(|r| r["target_record"] == target.origin.to_string())
+        );
+        let trace = db
+            .rows("SELECT trace_id FROM chart_endpoints", vec![])
+            .await
+            .unwrap();
+        let data = db
+            .entity_graph(
+                serde_json::from_value(json!({
+                    "chart":trace[0]["trace_id"],"layer":"measurements","target":target.to_string()
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(data["rows"].as_array().unwrap().len(), 1);
+        assert_eq!(data["rows"][0]["field"], "test.rows");
+        assert_eq!(data["rows"][0]["number"], "17");
+    }
+
+    #[cfg(feature = "recording")]
+    #[tokio::test]
+    async fn interleaved_tasks_link_only_to_their_own_published_definition() {
+        use sprintr_otap::{
+            BatchSink, Logger,
+            recording::{create_tables, write_partition},
+        };
+        use sprintr_prototype::{GlobalEntityRef, Instrument, attributes, info, span};
+        use std::{
+            future::poll_fn,
+            task::{Context, Poll, Waker},
+        };
+
+        attributes! {
+            /// Work that submitted this task
+            requester: entity(sprintr_prototype::schema::span) = "test.requested_by";
+            /// Argument tokens recorded on the requester
+            test_args: [String] = "test.command_args";
+        }
+        let dir = tempfile::tempdir().unwrap();
+        create_tables(dir.path()).unwrap();
+        let guid = 17u128.try_into().unwrap();
+        let out = dir.path().to_owned();
+        let sink = BatchSink::new(
+            guid,
+            "worker".into(),
+            2u16.try_into().unwrap(),
+            (1usize << 20).try_into().unwrap(),
+            move |batch| write_partition(&out, batch),
+        )
+        .unwrap();
+        let mut logger = Logger::new(sink, (64usize << 10).try_into().unwrap());
+        logger.start().unwrap();
+        let make = |n: u32| {
+            let request = span!(
+                attributes = [test_args.bind(&["lookup".into(), format!("input {n}")])],
+                "lookup {n:x}"
+            );
+            let reference = request.export(guid).unwrap();
+            let task = request.in_scope(|| {
+                requester
+                    .context(&reference)
+                    .unwrap()
+                    .in_scope(|| span!("work"))
+            });
+            let id = format!("{:016x}", task.reference().unwrap().span_id());
+            let future = poll_fn(|_| {
+                info!("polled");
+                Poll::<()>::Pending
+            })
+            .instrument(task);
+            (reference, id, Box::pin(future))
+        };
+        let ((a, id_a, mut first), (b, id_b, mut second)) =
+            logger.with_default(|| (make(1), make(2)));
+        let wrong = GlobalEntityRef {
+            origin: a.origin,
+            key: b.key.clone(),
+        };
+        let missing = wrong.to_string();
+        std::thread::spawn(move || {
+            logger.with_default(|| {
+                let mut cx = Context::from_waker(Waker::noop());
+                assert!(first.as_mut().poll(&mut cx).is_pending());
+                assert!(second.as_mut().poll(&mut cx).is_pending());
+                drop(first);
+                info!("outside both tasks");
+                drop(second);
+                requester
+                    .context(&wrong)
+                    .unwrap()
+                    .in_scope(|| info!("unresolved definition"));
+            });
+            logger.flush().unwrap();
+        })
+        .join()
+        .unwrap();
+
+        let db = Recording::open(dir.path(), None, 128 << 20).await.unwrap();
+        let links = db
+            .rows(
+                "SELECT r.span_id,x.target,x.target_record,count(*) AS n FROM refs x JOIN records r
+                 ON r.address=x.source GROUP BY r.span_id,x.target,x.target_record",
+                vec![],
+            )
+            .await
+            .unwrap();
+        assert_eq!(links.len(), 3);
+        for (n, (reference, id)) in [(a, id_a), (b, id_b)].into_iter().enumerate() {
+            let row = links
+                .iter()
+                .find(|r| r["target"] == reference.to_string())
+                .unwrap();
+            assert_eq!(row["target_record"], reference.origin.to_string());
+            assert_eq!(row["span_id"], id);
+            assert_eq!(row["n"], 3); // Start on submitter, poll and cancellation on worker.
+            let trace = db
+                .rows(
+                    "SELECT trace_id FROM chart_endpoints WHERE start_record=$1",
+                    vec![reference.origin.to_string().into()],
+                )
+                .await
+                .unwrap();
+            let chart = &trace[0]["trace_id"];
+            let facts =
+                |layer: &str| serde_json::from_value(json!({"chart":chart,"layer":layer})).unwrap();
+            let definitions = db.entity_graph(facts("definitions")).await.unwrap();
+            let published = definitions["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| {
+                    r["field"] == format!("defs.{}", reference.key)
+                        && r["address"] == reference.origin.to_string()
+                })
+                .unwrap();
+            let events = db.entity_graph(facts("events")).await.unwrap();
+            let origin = events["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["address"] == reference.origin.to_string())
+                .unwrap();
+            assert_eq!(published["time_ns"], origin["time_ns"]);
+            let stacks = db.entity_graph(facts("stacks")).await.unwrap();
+            for event in events["rows"].as_array().unwrap() {
+                let stack = stacks["rows"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|r| r["guid"] == event["guid"] && r["stack"] == event["stack"])
+                    .unwrap();
+                assert!(
+                    stack["time_ns"].as_str().unwrap().parse::<i64>().unwrap()
+                        <= event["time_ns"].as_str().unwrap().parse::<i64>().unwrap()
+                );
+            }
+            let waterfall = db
+                .waterfall(
+                    serde_json::from_value(json!({"chart":chart,"label_role":"test.requested_by"}))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(waterfall["extent"]["spans"], "2");
+            let bars = waterfall["rows"].as_array().unwrap();
+            assert_eq!(bars.len(), 2);
+            let worker = bars.iter().find(|r| r["span_id"] == id).unwrap();
+            assert_eq!(worker["name"], "work");
+            let parent = worker["parent"].as_str().unwrap();
+            let scoped = db
+                .entity_graph(
+                    serde_json::from_value(json!({
+                        "chart":chart,"layer":"span-attributes","spans":format!("{parent},{id}")
+                    }))
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            let args: Vec<_> = scoped["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|r| r["name"] == "test.command_args")
+                .collect();
+            assert_eq!(args.len(), 1);
+            assert_eq!(args[0]["span_id"], parent);
+            assert_eq!(args[0]["type"], "[string]");
+            assert_eq!(
+                args[0]["value"],
+                json!(["lookup", format!("input {}", n + 1)]).to_string()
+            );
+            assert_eq!(worker["context_label"], format!("lookup {}", n + 1));
+            let start = &worker["start_record"];
+            let capture = db
+                .record_stack(
+                    serde_json::from_value(json!({"chart":chart,"address":start})).unwrap(),
+                )
+                .await
+                .unwrap();
+            let event = events["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["address"] == *start)
+                .unwrap();
+            let callers = stacks["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["guid"] == event["guid"] && r["stack"] == event["stack"])
+                .unwrap();
+            assert_eq!(capture["span_id"], id);
+            assert_eq!(capture["frames"], callers["frames"]);
+            assert_eq!(capture["source"]["file"], file!());
+            assert!(capture["source"]["line"].as_u64().unwrap() > 0);
+            assert!(
+                bars.iter()
+                    .find(|r| r["start_record"] == reference.origin.to_string())
+                    .unwrap()["context_label"]
+                    .is_null()
+            );
+        }
+        let unresolved = links.iter().find(|r| r["target"] == missing).unwrap();
+        assert!(unresolved["target_record"].is_null());
+        assert_eq!(unresolved["n"], 1);
+    }
+
+    #[tokio::test]
+    async fn dense_trace_preserves_crossing_spans_and_off_page_selection() {
+        let db = Recording {
+            ctx: SessionContext::new(),
+            symbols: Default::default(),
+            _scratch: tempfile::tempdir().unwrap(),
+            total: 0,
+        };
+        let trace = "abababababababababababababababab";
+        let span = "0000000000001025";
+        db.ddl(&format!(
+            "CREATE VIEW chart_positions AS SELECT '{trace}' AS trace_id,
+            lpad(cast(value AS VARCHAR),16,'0') AS span_id,value AS x0,cast(2000 AS BIGINT) AS x1,
+            value AS lane,true AS timed,value AS first_seen,cast(2000 AS BIGINT) AS last_seen
+            FROM range(1026)"
+        ))
+        .await
+        .unwrap();
+        db.ddl("CREATE VIEW chart_spans AS SELECT trace_id,span_id,'work' AS name,
+            CASE WHEN lane>1 THEN '0000000000000001' END AS parent,
+            cast(NULL AS VARCHAR) AS start_record,cast(NULL AS VARCHAR) AS end_record FROM chart_positions").await.unwrap();
+        let map = |params| db.trace_map(serde_json::from_value(params).unwrap());
+        let full = map(json!({"chart":trace,"pick":span})).await.unwrap();
+        assert_eq!(full["picked"]["lane"], "1025");
+        let bands = full["geometry"]["density"].as_array().unwrap();
+        assert_eq!(bands.len(), 48);
+        let page = map(json!({"chart":trace,"regional":true})).await.unwrap();
+        assert_eq!(page["geometry"]["more"], true);
+        assert_eq!(page["geometry"]["bars"].as_array().unwrap().len(), 1024);
+        let tail = map(json!({"chart":trace,"regional":true,"x0":0,"x1":2000,"y0":1024,"y1":1026}))
+            .await
+            .unwrap();
+        assert_eq!(tail["geometry"]["more"], false);
+        assert_eq!(tail["geometry"]["bars"][1]["span_id"], span);
+        assert_eq!(tail["geometry"]["bars"][1]["parent"], "0000000000000001");
+        // Every span runs across the final column, including the selected one.
+        assert_eq!(
+            bands.iter().map(|b| b[127].as_i64().unwrap()).sum::<i64>(),
+            1026
+        );
+        let zoom = map(json!({"chart":trace,"pick":span,"x0":1500,"x1":1700,"y0":1020,"y1":1026}))
+            .await
+            .unwrap();
+        let bars = zoom["geometry"]["bars"].as_array().unwrap();
+        assert_eq!(bars.len(), 6);
+        assert_eq!(bars[5]["span_id"], span);
+        assert_eq!(bars[0]["name"], "work");
+        assert_eq!(bars[0]["matched"], false);
+        db.ddl(&format!("CREATE VIEW records AS SELECT '{trace}' AS trace_id,'{span}' AS span_id,'worker' AS guid")).await.unwrap();
+        let selected =
+            map(json!({"chart":trace,"guid":"worker","x0":1500,"x1":1700,"y0":1020,"y1":1026}))
+                .await
+                .unwrap();
+        let selected = selected["geometry"]["bars"].as_array().unwrap();
+        assert_eq!(selected.len(), 6);
+        assert_eq!(selected.iter().filter(|b| b["matched"] == true).count(), 1);
+        assert_eq!(selected[5]["matched"], true);
+        assert!(map(json!({"chart":trace,"x1":1700})).await.is_err());
+    }
+
     #[tokio::test]
     async fn positional_frequency_requires_the_owning_statement() {
         let db = Recording {
             ctx: SessionContext::new(),
+            symbols: Default::default(),
             _scratch: tempfile::tempdir().unwrap(),
             total: 3,
         };

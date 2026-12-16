@@ -142,6 +142,18 @@ pub struct Attribute<T: ?Sized> {
     value_type: PhantomData<fn(&T)>,
 }
 
+/// One typed binding owned by a span start, distinct from a positional argument.
+pub struct SpanAttribute(
+    pub(crate) &'static RelationMeta,
+    pub(crate) serde_json::Value,
+);
+
+impl Attribute<[String]> {
+    pub fn bind(&'static self, value: &[String]) -> SpanAttribute {
+        SpanAttribute(&self.meta, serde_json::json!(value))
+    }
+}
+
 impl<T: ?Sized> Attribute<T> {
     #[doc(hidden)]
     pub const fn __new(meta: RelationMeta, label: &'static [u8], reference: &'static [u8]) -> Self {
@@ -179,6 +191,10 @@ impl<T: ?Sized> Attribute<T> {
 }
 
 impl Attribute<str> {
+    pub fn bind(&'static self, value: impl Into<String>) -> SpanAttribute {
+        SpanAttribute(&self.meta, serde_json::Value::String(value.into()))
+    }
+
     #[doc(hidden)]
     pub const fn __id_key(&'static self) -> &'static RelationMeta {
         self.__meta()
@@ -196,6 +212,10 @@ impl Attribute<str> {
 }
 
 impl Attribute<u64> {
+    pub fn bind(&'static self, value: u64) -> SpanAttribute {
+        SpanAttribute(&self.meta, value.into())
+    }
+
     #[doc(hidden)]
     pub const fn __id_key(&'static self) -> &'static RelationMeta {
         self.__meta()

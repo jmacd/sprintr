@@ -15,23 +15,12 @@
 //! Example dependencies: the pinned `otel-arrow-dfe-core-nodes` (`parquet`
 //! feature only) and `parquet` 59.3 (`arrow` feature).
 
-use arrow::{
-    array::RecordBatch,
-    compute::cast,
-    datatypes::{DataType, Schema},
-};
-use otel_arrow_dfe_core_nodes::exporters::parquet_exporter::{
-    idgen::{PARTITION_METADATA_KEY, PartitionSequenceIdGenerator},
-    records::OtapParquetRecords,
-    schema::transform_to_known_schema,
-};
-use otel_arrow_dfe_pdata::{
-    encode::producer::Producer, otap::OtapArrowRecords,
-    proto::opentelemetry::arrow::v1::ArrowPayloadType as Payload, schema::get_schema_metadata,
-};
-use parquet::arrow::{ArrowWriter, arrow_writer::ArrowWriterOptions};
+use otel_arrow_dfe_pdata::encode::producer::Producer;
 use prost::Message as _;
-use sprintr_otap::{BatchSink, Logger, Logs};
+use sprintr_otap::{
+    BatchSink, Logger,
+    recording::{create_tables, write_partition},
+};
 use sprintr_prototype::{
     GlobalRecordRef, attributes, context, info,
     otap::{LogRow, Sink},
@@ -49,12 +38,6 @@ attributes! {
     requested_by: entity(sprintr_prototype::schema::log_record) = "recording.requested_by";
 }
 
-const TABLES: [Payload; 4] = [
-    Payload::Logs,
-    Payload::LogAttrs,
-    Payload::ResourceAttrs,
-    Payload::ScopeAttrs,
-];
 const BATCH_BYTES: usize = 8 << 20;
 const METADATA_ALLOWANCE: usize = 64 << 10;
 
@@ -129,71 +112,6 @@ fn options() -> io::Result<Options> {
     })
 }
 
-fn write_partition(root: &Path, logs: &Logs) -> io::Result<()> {
-    // RecordBatch clones share Arrow buffers. Only this sealed batch is live.
-    let mut batch = OtapArrowRecords::from(logs.clone());
-    batch
-        .decode_transport_optimized_ids()
-        .map_err(io::Error::other)?;
-    let mut batch = OtapParquetRecords::from(batch);
-    PartitionSequenceIdGenerator::new()
-        .generate_unique_ids(&mut batch)
-        .map_err(io::Error::other)?;
-    transform_to_known_schema(&mut batch).map_err(io::Error::other)?;
-    let part_id = batch
-        .get(Payload::Logs)
-        .and_then(|rb| get_schema_metadata(rb.schema_ref(), PARTITION_METADATA_KEY))
-        .filter(|s| s.len() == 36 && s.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-'))
-        .ok_or_else(|| io::Error::other("missing or invalid DFE partition UUID"))?;
-    let partition = format!("{PARTITION_METADATA_KEY}={part_id}");
-    for ty in TABLES {
-        let rb = batch
-            .get(ty)
-            .ok_or_else(|| io::Error::other(format!("missing {ty:?}")))?;
-        let dir = root
-            .join(ty.as_str_name().to_ascii_lowercase())
-            .join(&partition);
-        fs::create_dir(&dir)?;
-        let file = fs::File::create_new(dir.join("part.parquet"))?;
-        // The padded logical columns are stable but their in-memory Arrow
-        // dictionary types can change (including a plain all-null column).
-        // Don't force readers merging files to reconcile those IPC schemas.
-        // The DFE partition UUID is explicit in the Hive directory name.
-        let options = ArrowWriterOptions::new().with_skip_arrow_metadata(true);
-        // parquet-rs 59 can encode dictionary<fixed binary> values as if
-        // they had length prefixes. Keep the actual 16/8-byte ID values.
-        let rb = if ty == Payload::Logs {
-            plain_ids(rb)?
-        } else {
-            rb.clone()
-        };
-        let mut writer = ArrowWriter::try_new_with_options(file, rb.schema(), options)
-            .map_err(io::Error::other)?;
-        writer.write(&rb).map_err(io::Error::other)?;
-        writer.close().map_err(io::Error::other)?;
-    }
-    Ok(())
-}
-
-fn plain_ids(rb: &RecordBatch) -> io::Result<RecordBatch> {
-    let schema = rb.schema();
-    let mut fields = schema.fields().to_vec();
-    let mut columns = rb.columns().to_vec();
-    for (name, width) in [("trace_id", 16), ("span_id", 8)] {
-        let i = schema.index_of(name).map_err(io::Error::other)?;
-        let ty = DataType::FixedSizeBinary(width);
-        if columns[i].data_type() != &ty {
-            columns[i] = cast(&columns[i], &ty).map_err(io::Error::other)?;
-            fields[i] = std::sync::Arc::new(fields[i].as_ref().clone().with_data_type(ty));
-        }
-    }
-    RecordBatch::try_new(
-        std::sync::Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone())),
-        columns,
-    )
-    .map_err(io::Error::other)
-}
-
 // info! intentionally returns (). Observe acceptance, not merely an attempt;
 // abort rather than publishing a recording with silently missing samples.
 struct CountAccepted<'a, S>(&'a Cell<u64>, S);
@@ -261,9 +179,7 @@ fn span_workload(count: u64) -> io::Result<()> {
 }
 
 fn generate(root: &Path, opts: &Options, guid: NonZeroU128) -> io::Result<(u64, u64)> {
-    for ty in TABLES {
-        fs::create_dir(root.join(ty.as_str_name().to_ascii_lowercase()))?;
-    }
+    create_tables(root)?;
     let wire_dir = root.join("wire");
     if opts.wire {
         fs::create_dir(&wire_dir)?;

@@ -34,7 +34,7 @@ use statement::Statement;
 use stream::StreamState;
 
 pub use context::{Context, ContextEntity, EntityContext};
-pub use declare::{Attribute, Entity, Named};
+pub use declare::{Attribute, Entity, Named, SpanAttribute};
 pub use entity::BorrowedArgument as Value;
 pub use entity::{EntityHandle, EntityIdentity, IdentityScopeRef, IdentityValues, Within};
 pub use exception::{ExceptionRef, StructuredError};
@@ -52,6 +52,9 @@ pub use sprintr_message::{
 pub use structured::{StructuredValue, ValueWriter};
 
 pub use stack::{DEFAULT_STACK_DEPTH, MAX_STACK_DEPTH, set_stack_limit};
+
+#[cfg(feature = "log-bridge")]
+pub mod log_bridge;
 
 #[doc(hidden)]
 pub use sprintr_prototype_macros::{
@@ -293,7 +296,7 @@ macro_rules! context {
     (otel = $encoding:expr, $($input:tt)*) => {
         $crate::__private::created_context(
             $crate::Context::current(),
-            $crate::__record!([$encoding] $crate; [$crate::schema::log_kind::CONTEXT_START]; $($input)*)
+            $crate::__record!([$crate::__private::RecordAttachment::Encoding($encoding)] $crate; [$crate::schema::log_kind::CONTEXT_START]; $($input)*)
         )
     };
     ($($input:tt)*) => {
@@ -306,8 +309,13 @@ macro_rules! context {
 
 /// Record a span start and return its sole close owner. Entering the span is
 /// explicit, using [`Span::in_scope`]; closing records a separate end statement.
+/// `span!(attributes = [path.bind("/input")], "open")` stores declared values
+/// on the span definition once, independently of its display name.
 #[macro_export]
 macro_rules! span {
+    (attributes = $attributes:expr, $($input:tt)*) => {
+        $crate::__span!([$attributes] $crate; [$crate::schema::log_kind::SPAN_START]; $($input)*)
+    };
     ($($input:tt)*) => { $crate::__span!($crate; [$crate::schema::log_kind::SPAN_START]; $($input)*) };
 }
 
@@ -327,6 +335,7 @@ struct EventArgs<'a> {
 #[derive(Clone, Copy)]
 enum EventKind<'a> {
     Ordinary,
+    Definition(&'a EntityHandle),
     Encoded(&'a OtelEncoding),
     SpanStart(&'a span::Start),
     Exception(exception::Occurrence),
@@ -379,7 +388,7 @@ impl<W: Write, B: RecordBuffer> Logger<W, B> {
 
     fn write_compiled(
         &mut self,
-        statement: &'static Statement,
+        statement: &Statement,
         stack: io::Result<&[u64]>,
         arguments: EventArgs<'_>,
     ) -> io::Result<Option<RecordAddress>> {
@@ -436,10 +445,7 @@ fn startup_result(result: &io::Result<()>) -> io::Result<()> {
         .map_err(|e| io::Error::new(e.kind(), e.to_string()))
 }
 
-fn unstarted(
-    statement: &'static Statement,
-    args: EventArgs<'_>,
-) -> io::Result<Option<RecordAddress>> {
+fn unstarted(statement: &Statement, args: EventArgs<'_>) -> io::Result<Option<RecordAddress>> {
     use std::cell::RefCell;
     thread_local! { static FALLBACK: RefCell<()> = const { RefCell::new(()) }; }
     FALLBACK
@@ -471,7 +477,7 @@ fn unstarted(
         .map_err(|_| io::Error::other("pre-start logging unavailable"))?
 }
 
-type Dispatch<'scope> = dyn Fn(&'static Statement, io::Result<&[u64]>, EventArgs<'_>) -> io::Result<Option<RecordAddress>>
+type Dispatch<'scope> = dyn Fn(&Statement, io::Result<&[u64]>, EventArgs<'_>) -> io::Result<Option<RecordAddress>>
     + 'scope;
 scoped_tls_hkt::scoped_thread_local!(static CURRENT: for<'a> &'a Dispatch<'a>);
 
@@ -648,29 +654,39 @@ pub mod __private {
         }))
     }
 
+    pub enum RecordAttachment<'a> {
+        Encoding(&'a crate::OtelEncoding),
+        Definition(&'a crate::EntityHandle),
+    }
+
     pub fn write_event(
-        statement: &'static Statement,
+        statement: &Statement,
         stack: io::Result<&[u64]>,
         arguments: &[BorrowedArgument<'_>],
-        encoding: Option<&crate::OtelEncoding>,
+        attachment: Option<RecordAttachment<'_>>,
     ) -> io::Result<Option<RecordAddress>> {
         dispatch(
             statement,
             stack,
             super::EventArgs {
                 values: arguments,
-                kind: encoding.map_or(super::EventKind::Ordinary, super::EventKind::Encoded),
+                kind: match attachment {
+                    None => super::EventKind::Ordinary,
+                    Some(RecordAttachment::Encoding(e)) => super::EventKind::Encoded(e),
+                    Some(RecordAttachment::Definition(e)) => super::EventKind::Definition(e),
+                },
             },
         )
     }
 
-    pub fn start_span(
+    pub fn start_span<const N: usize>(
         statement: &'static Statement,
         stack: io::Result<&[u64]>,
         arguments: &[BorrowedArgument<'_>],
+        attributes: [crate::SpanAttribute; N],
     ) -> crate::Span {
         let base = Context::current();
-        let start = super::span::Start::new(&base);
+        let start = super::span::Start::new(&base, attributes);
         let (reference, entities) = match start {
             Ok(start) => {
                 let reference = accepted_address(dispatch(
@@ -693,12 +709,16 @@ pub mod __private {
     }
 
     pub(super) fn dispatch(
-        statement: &'static Statement,
+        statement: &Statement,
         stack: io::Result<&[u64]>,
         arguments: super::EventArgs<'_>,
     ) -> io::Result<Option<RecordAddress>> {
         if super::CURRENT.is_set() {
             return super::CURRENT.with(|dispatch| dispatch(statement, stack, arguments));
+        }
+        #[cfg(feature = "otap")]
+        if let Some(output) = crate::otap::process_output() {
+            return output.write(statement, stack, arguments);
         }
         if STDOUT_START.get().is_none() {
             return unstarted(statement, arguments);

@@ -9,16 +9,16 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 use std::cell::Cell;
 use std::io;
-use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// A thread-local identity for an immutable application object. Clones retain
+/// A shared identity for an immutable application object. Clones retain
 /// the same identity and encoded payload without copying the object.
 #[derive(Clone)]
 pub struct EntityHandle {
     pub(crate) id: u64,
     pub(crate) relation: usize,
-    pub(crate) payload: Rc<EntityPayload>,
+    pub(crate) payload: Arc<EntityPayload>,
 }
 
 pub(crate) struct EntityPayload {
@@ -26,7 +26,7 @@ pub(crate) struct EntityPayload {
     pub(crate) fragment: String,
     pub(crate) member: Box<[u8]>,
     body_offset: usize,
-    identity: Rc<EntityIdentity>,
+    identity: Arc<EntityIdentity>,
 }
 
 /// One concrete level of an identity. A handle owns the typed keys of its
@@ -35,7 +35,7 @@ pub(crate) struct EntityPayload {
 pub struct EntityIdentity {
     relation: usize,
     values: Box<[IdentityValue]>,
-    within: Option<Rc<Self>>,
+    within: Option<Arc<Self>>,
 }
 
 impl EntityIdentity {
@@ -74,7 +74,7 @@ impl EntityIdentity {
 
 pub(crate) fn next_uid() -> io::Result<u64> {
     static NEXT: AtomicU64 = AtomicU64::new(1);
-    NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+    NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
         .map_err(|_| io::Error::other("entity identity space exhausted"))
 }
 
@@ -114,6 +114,25 @@ fn object(value: impl Serialize) -> io::Result<Map<String, Value>> {
 }
 
 impl Entity<true> {
+    /// Publish one fresh immutable entity and return its exact, transferable
+    /// definition reference. A rejected record never produces a usable reference.
+    #[allow(unsafe_code)] // linkme callsite registration
+    pub fn publish(
+        &'static self,
+        guid: std::num::NonZeroU128,
+        value: impl Serialize,
+    ) -> io::Result<crate::GlobalEntityRef> {
+        let entity = self.new(value)?;
+        let kind = entity.identity().entity_type();
+        let record = crate::__record!([crate::__private::RecordAttachment::Definition(&entity)]
+            crate; [crate::schema::log_level::INFO]; "defined {kind:s}")?
+        .ok_or_else(|| io::Error::other("entity publication requires a started output"))?;
+        Ok(crate::GlobalEntityRef {
+            origin: crate::GlobalRecordRef { guid, record },
+            key: entity.payload.key.clone(),
+        })
+    }
+
     /// Give a serializable object a new process-local identity. No record is written yet.
     #[allow(clippy::new_ret_no_self, clippy::wrong_self_convention)]
     pub fn new(&'static self, value: impl Serialize) -> io::Result<EntityHandle> {
@@ -227,7 +246,7 @@ fn named_handle(
                         .relation(n.relation().__meta())
                         .map_err(io::Error::other)?;
                     let index = rt.named(n).map_err(io::Error::other)?;
-                    Rc::new(EntityIdentity {
+                    Arc::new(EntityIdentity {
                         relation,
                         values: Box::new([IdentityValue::String(
                             rt.definitions[index].name.clone(),
@@ -243,12 +262,12 @@ fn named_handle(
                         values: Box::new([format!("{:032x}", span.trace_id()).into()]),
                         within: None,
                     };
-                    Rc::new(EntityIdentity {
+                    Arc::new(EntityIdentity {
                         relation: rt
                             .relation(schema::span_start.__meta())
                             .map_err(io::Error::other)?,
                         values: Box::new([format!("{:016x}", span.span_id()).into()]),
-                        within: Some(Rc::new(trace)),
+                        within: Some(Arc::new(trace)),
                     })
                 }
             };
@@ -336,8 +355,8 @@ impl EntityHandle {
         Ok(Self {
             id,
             relation: identity.relation,
-            payload: Rc::new(EntityPayload {
-                identity: Rc::new(identity),
+            payload: Arc::new(EntityPayload {
+                identity: Arc::new(identity),
                 fragment: sprintr_message::definition_fragment(&key),
                 key,
                 member: member.into(),

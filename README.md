@@ -153,15 +153,24 @@ enum wrapping a structured cause, a warning that refers to it, and
 
 ## Direct OTAP logs (scalar prototype)
 
+The optional `sprintr-prototype/log-bridge` feature provides `LogBridge::record`
+for applications that already own the Rust `log` facade. Filter before calling
+it. A statement definition stores the original level, target, module, file and
+line once per observed callsite; occurrences store the formatted message and
+the active sprintr context. DEBUG and TRACE retain their native OTAP severity.
+In the native viewer, **Frequency → callsite** groups these records by source
+and opens the individual occurrences. No global logger is installed by the SDK.
+
 The existing logging macros can write directly into the four OTAP **logs**
 tables. The first implementation accepts unscoped strings, unsigned
 integers (through `i64::MAX`), and qualified references to accepted records.
 It captures the native call stack and publishes statement and schema
 definitions on first accepted use. `span!` starts and ends are log records;
 ordinary records inside a span carry its native trace/span IDs and flags.
-General structured arguments, additional entity context bindings and exceptions are not yet
-supported on this output; they report errors rather than emitting partial
-records. The JSON Lines output is unchanged.
+An entity-valued context role bound to an exported `GlobalEntityRef` becomes
+a `context.<role>` map with a `$ref` to the exact definition. The native browser
+resolves both its record address and entity key. Unrecorded local handles,
+general structured arguments and exceptions still report errors on this output.
 
 ```sh
 git submodule update --init -- tools/otel-arrow
@@ -195,6 +204,15 @@ need Arrow, DataFusion or a submodule checkout. `BatchSink` takes an execution
 GUID, scope name, record-count and payload-byte budgets, and a callback that
 accepts or rejects a sealed batch as a unit. Call `flush()` to observe delivery
 errors; after a callback rejection the same batch is available for retry.
+
+An application with worker threads can call `Logger::start_process()` instead
+of installing a scoped logger on each worker. The threads share one OTAP
+output and its first-use definitions. Instrument spawned futures with
+`future.instrument(span)` to carry their span identity and entity bindings; selecting
+an output does not select a parent span. After joining the workers, call the
+returned handle's `finish()` to flush and report rejected records. For local
+Parquet output, the `recording` feature exposes `recording::create_tables` and
+`recording::write_partition`; publish the staging directory after `finish()`.
 
 ### Browse a recording larger than the query memory budget
 
@@ -293,11 +311,89 @@ statements, independent of slot. For an unbound argument, choose **Frequency
 statement. Removing the statement filter clears its argument filter.
 String `"1"` and integer `1` are separate values.
 
-Choose **Trace waterfall** on a result to see its parent and siblings on the
-same time scale, with matching spans highlighted. Click a bar to see that
-span's full record timeline; Back restores the attribute selection. Large
-traces page on a shared time axis; an incomplete or ambiguous span has no
-duration bar.
+**Trace waterfall** fills the window with one SVG. Time runs left to right:
+each filled block starts and ends at its recorded times. Read down the canvas
+from parent to children; each sibling subtree appears in start order. A child
+can extend beyond its parent. A span with no measured duration is a point.
+
+Scroll to zoom at the pointer, drag to pan, or click a block to focus it.
+As each block gains room, it shows its name, then duration, start offset and
+parent, then event messages at their recorded times. This works without a
+selection, even in a large trace. Zoom closer to see **Start stack** inside
+the box, even if the span started to the left of the visible time window.
+Frame `#0` is the recorded statement source; subsequent lines are callers,
+innermost first. For recordings with an execution-specific
+`modules-<32-digit-log-guid>.json` (`symbols::ModuleMap`), provide the exact
+local executable or debug object with `sprintr-serve RECORDING --symbols FILE`.
+Repeat the flag for additional images. The reader matches each artifact's
+Mach-O UUID or ELF build ID, relocates return PCs using that execution's map,
+and shows demangled functions and available source lines. Hover a frame for
+its full name, inline chain and original PC. Without coverage it shows the
+recorded image and linked address, or the raw PC if no map is available.
+Zoom in to reveal more frames in order, down each column. The heading shows
+how many fit until the whole stack is visible. Opening the waterfall from a log
+record shows that record's **Event stack** in its span instead.
+Span lettering below 12 CSS pixels is omitted. Click an event dot for its exact
+record, or press **T** for the selected span's timeline. **Home** or a
+double-click on empty space fits the trace. The arrow keys pan; **+** and
+**-** zoom. Press **G** for the entity graph or **L** for the span list.
+
+Hover or keyboard-focus a span to see its **scope** in the translucent panel
+anchored to the left edge of the canvas. The
+overlay walks recorded parent IDs from the root to that span, including
+off-screen parents. Each group names the span that supplied its `key = value`
+rows. Pin the panel and hover a key for its declared type or a value for its
+unclipped preview. Rebinding a name stays visible
+under its own span; an unchanged propagated entity role is shown once.
+Press **A** to pin the overlay for scrolling. Click an entity-valued binding
+to open its target in the graph; **Esc** dismisses the overlay.
+
+The overview is a miniature of the same waterfall: long horizontal marks are
+long spans, and blank space is time with no recorded span on those rows.
+The translucent **Color by depth** key lists the depths in view and an example
+span name for each color. The five colors repeat by ancestry depth. Collapse
+the key to see beneath it. Click a band of miniature spans to drill in.
+When several rows fit in one pixel, the overview paints occupied pixels with
+the most common contributing color; zooming separates the individual spans.
+
+In the **Entity graph**, time runs down the
+left waterfall; on the right each entity appears once, grouped by its recorded type.
+Event markers and definitions recorded at the same time share a vertical
+coordinate. Simultaneous definitions spread horizontally within their type.
+Use **Application entities** to find recorded instances by type without
+hunting for a dot. An entity's **Related records** opens its definition and
+uses in the selected trace when they share one exact definition reference.
+
+For `object_store.object` selections, the inspector plots returned byte
+intervals over time. It reads declared integer `watertown.io.offset`,
+`watertown.io.bytes_read` and `watertown.io.size` arguments on the same
+record as the `watertown.io.target` reference. Follow a rectangle or the
+interval list to the exact event in the waterfall. The vertical axis starts
+at byte zero and increases downward; teal covers a whole object, amber a
+partial range. Each streamed chunk ends at its delivery event.
+
+The line at zero marks the recorded root start, or the first trace event if
+the root definition is missing. Earlier definitions appear above it in a
+separately scaled time band. Definition time is the earliest publication in
+this recording, not necessarily creation time. A stack uses its first capture;
+unresolved targets without a timestamp occupy an explicitly undated band.
+
+Opening from a log centers that event at detail scale. **Selection details**
+shows its message, arguments and context; **Show stack** goes straight to
+all captured caller PCs in order. **Statement** opens the source definition.
+Click a node in the overview to zoom straight to its details. At detail
+scale, clicking inspects a node without moving the canvas. **Follow a
+connection** navigates either direction and reveals
+the target at detail scale. Drag to pan. Scroll or pinch to zoom at the
+pointer, or use the zoom slider. **Whole trace** returns to the overview;
+**Zoom to selection** finds the selected node again. A saved URL restores
+its selected identity and camera.
+
+**Span lanes** and **Span list** retain the earlier bounded waterfall views,
+with filters and alternate role labels. The entity canvas pages the trace's
+graph facts into the browser; it retains the graph for local navigation.
+Use span lanes to explore a recording too large to hold that graph in browser
+memory.
 
 ## An RPC exchange as OTAP Parquet
 

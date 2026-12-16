@@ -754,9 +754,10 @@ selects an immutable entity by its key in the stream's definitions; it does
 not encode a definition location. Named and anonymous context entities follow
 the same rule. `log.level` remains a static association on the statement.
 Different attribute keys coexist; the innermost binding of one key wins until
-scope exit. Context follows the thread across logger scopes, not spawned tasks.
+scope exit. Across a spawn, `future.instrument(span)` explicitly carries the
+submitting snapshot and installs it only while polling or dropping the work.
 
-`Context::current()` detaches a storable, thread-local snapshot. Editing the
+`Context::current()` detaches a storable, transferable snapshot. Editing the
 snapshot leaves the installed bag and other stored copies unchanged. Activating
 a `Context` replaces the whole bag, including when the replacement is an empty
 root. The one-binding scope instead overlays a role on a snapshot of the current
@@ -864,9 +865,9 @@ by its reader.
 
 1. **Own the bag; scope only its activation (implemented).** See
    [`context.rs`](crates/sprintr-prototype/src/context.rs). The owned, mutable,
-   `!Send` `Context` has an empty
+   `Send + Sync` `Context` has an empty
    root, typed lookup, insert/replace, and remove. Own the local handles
-   (using `Rc` where ownership is shared) and prepare bindings when the bag
+   (using `Arc` where ownership is shared) and prepare bindings when the bag
    changes. Allow a context to be stored in a struct, accessed as current,
    installed as a whole, detached, and re-entered. Preserve the existing
    one-binding scope as a convenience. **Done when:** entering an empty root

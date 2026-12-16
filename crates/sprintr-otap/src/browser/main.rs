@@ -2,10 +2,13 @@
 
 //! Loopback browser for a finished, partitioned sprintr OTAP logs recording.
 
+mod entity_graph;
 mod pivots;
 mod queries;
 mod recording;
 mod span_query;
+mod symbols;
+mod trace_map;
 
 use axum::{
     Json, Router,
@@ -32,6 +35,9 @@ struct Options {
     /// Existing directory for temporary Parquet indexes and query spill.
     #[arg(long)]
     scratch: Option<PathBuf>,
+    /// Trusted local executable or debug object (repeat per image); must match a recorded build ID.
+    #[arg(long, value_name = "FILE", conflicts_with = "export_spans")]
+    symbols: Vec<PathBuf>,
     /// Loopback port; zero picks an available port.
     #[arg(long, default_value_t = 0)]
     port: u16,
@@ -48,12 +54,20 @@ struct App {
 
 type Reply = Result<Json<Value>, (StatusCode, String)>;
 async fn run(app: App, request: impl Future<Output = io::Result<Value>>) -> Reply {
-    let _permit = app.requests.try_acquire().map_err(|_| {
-        (
-            StatusCode::TOO_MANY_REQUESTS,
-            "Query in progress; retry shortly".into(),
-        )
-    })?;
+    let _permit = tokio::time::timeout(std::time::Duration::from_secs(5), app.requests.acquire())
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                "Query in progress; retry shortly".into(),
+            )
+        })?
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Reader is shutting down".into(),
+            )
+        })?;
     request.await.map(Json).map_err(|e| {
         (
             match e.kind() {
@@ -84,6 +98,18 @@ async fn waterfall(State(app): State<App>, Query(q): Query<Selection>) -> Reply 
     run(app.clone(), app.recording.waterfall(q)).await
 }
 
+async fn trace_map(State(app): State<App>, Query(q): Query<Selection>) -> Reply {
+    run(app.clone(), app.recording.trace_map(q)).await
+}
+
+async fn entity_graph(State(app): State<App>, Query(q): Query<entity_graph::GraphQuery>) -> Reply {
+    run(app.clone(), app.recording.entity_graph(q)).await
+}
+
+async fn record_stack(State(app): State<App>, Query(q): Query<entity_graph::StackQuery>) -> Reply {
+    run(app.clone(), app.recording.record_stack(q)).await
+}
+
 #[tokio::main]
 async fn main() -> io::Result<()> {
     let o = Options::parse();
@@ -92,12 +118,13 @@ async fn main() -> io::Result<()> {
         .checked_mul(1 << 20)
         .filter(|n| *n > 0)
         .ok_or_else(|| io::Error::other("invalid memory budget"))?;
-    let db = Recording::open(&o.parquet, o.scratch.as_deref(), budget).await?;
+    let mut db = Recording::open(&o.parquet, o.scratch.as_deref(), budget).await?;
     if let Some(path) = o.export_spans {
         db.export_spans(&path).await?;
         println!("Derived spans: {}", path.display());
         return Ok(());
     }
+    db.load_symbols(&o.parquet, &o.symbols).await?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, o.port)).await?;
     let address = listener.local_addr()?;
     println!("Recording browser: http://{address}/");
@@ -122,7 +149,11 @@ async fn main() -> io::Result<()> {
             get(|| async {
                 (
                     [("content-type", "text/css")],
-                    include_str!("../../../sprintr-cli/browser/style.css"),
+                    concat!(
+                        include_str!("../../../sprintr-cli/browser/style.css"),
+                        "\n",
+                        include_str!("trace-map.css")
+                    ),
                 )
                     .into_response()
             }),
@@ -131,6 +162,48 @@ async fn main() -> io::Result<()> {
         .route("/api/frequency", get(frequency))
         .route("/api/spans", get(spans))
         .route("/api/waterfall", get(waterfall))
+        .route("/api/trace-map", get(trace_map))
+        .route("/api/entity-graph", get(entity_graph))
+        .route("/api/record-stack", get(record_stack))
+        .route(
+            "/telescope.js",
+            get(|| async {
+                (
+                    [("content-type", "text/javascript")],
+                    include_str!("telescope.js"),
+                )
+            }),
+        )
+        .route(
+            "/waterfall-regions.js",
+            get(|| async {
+                (
+                    [("content-type", "text/javascript")],
+                    include_str!("waterfall-regions.js"),
+                )
+                    .into_response()
+            }),
+        )
+        .route(
+            "/entity-graph.js",
+            get(|| async {
+                (
+                    [("content-type", "text/javascript")],
+                    include_str!("entity-graph.js"),
+                )
+                    .into_response()
+            }),
+        )
+        .route(
+            "/trace-map.js",
+            get(|| async {
+                (
+                    [("content-type", "text/javascript")],
+                    include_str!("trace-map.js"),
+                )
+                    .into_response()
+            }),
+        )
         .route("/api/record", get(detail))
         .with_state(app)
         .layer(middleware::from_fn(

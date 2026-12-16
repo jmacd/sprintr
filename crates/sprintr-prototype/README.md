@@ -320,7 +320,7 @@ to inspect a role and `context.remove(&active_session)?` to remove it.
 unwinds; `Context::root().in_scope(f)` therefore clears all inherited roles.
 For a one-role overlay, `active_session.context(&login)?.in_scope(f)` retains
 the other current roles. Neither operation changes the selected logger.
-Contexts can be stored and re-entered on their owning thread.
+Snapshots can be stored, moved to a worker, and re-entered there.
 
 ### Recording a context's origin
 
@@ -427,10 +427,12 @@ process().instrument(span!("process batch")).await;
 
 The wrapper owns the span. It installs its context during each poll and during
 destruction of the inner future, restores the caller's context on yield, and
-closes once on completion or cancellation. A local `Span` keeps the future
-thread-bound. For migratable work use `future.instrument(span.into_owner())`;
-the wrapper is `Send` when the future is `Send`, and each worker supplies its
-own baggage and logger. The SDK adapter is executor-independent.
+closes once on completion or cancellation. `future.instrument(span)` carries
+the submitting context's entity bindings across workers; each worker still
+selects its own output. To use the destination's baggage instead, explicitly
+pass `span.into_owner()`. `future.instrument(role_binding)` overlays one role
+for polls and cancellation without creating a span. These wrappers are `Send`
+when the future is `Send`, independently of the executor.
 
 An application span and an observation encoded using OTLP's span format
 are distinct. `Logger::enable_otel_encoding()` before `start()` opts that
@@ -542,6 +544,12 @@ assert_eq!(environment::STAGING.description(), "Pre-production testing");
 
 Each doc comment is the recorded description and is required. Attribute values
 are `str`, `u64`, or an entity of a relation declared with `entity(relation)`.
+Span starts also accept declared properties independently of the span's name:
+`span!(attributes = [account_name.bind("Ada"), retry_count.bind(2)], "request")`.
+Use `[String]` for an ordered string-list property such as an argument vector.
+The span entity stores the values once under `attributes`, with the same
+recorded relation names and schemas used by the rest of the SDK. Children
+refer to their parent; they do not copy its properties.
 Entity relations hold object values; statically named values
 such as `log.level:INFO` are the unusual case.
 `#[anonymous]` marks a relation whose values have no names, such as
@@ -643,8 +651,15 @@ Both events have `"args":[{"$ref":"1#/defs/session:1"}]`. The number before
 `#` selects record 1 **on the event's thread**; the fragment selects that
 record's definition. Playback displays the resolved object, not the pointer.
 Another output on the same thread defines the object on first use there.
-Local handles share immutable bytes through `Rc`; a transferable origin
-reference is planned separately.
+Handles share immutable bytes through `Arc`. Transferring a handle within a
+process is distinct from exporting a reference to a particular recorded definition.
+
+For cross-thread observation in native OTAP or JSON Lines, use
+`session.publish(execution_guid, object)?` on a started output. This assigns
+a fresh identity and returns a `GlobalEntityRef` only after the definition
+record is accepted. Bind that reference to a declared `entity(session)` role
+with `role.context(&reference)?`. Records in that scope carry the reference,
+including on another worker; the object's payload is not repeated.
 
 ### Collisions
 

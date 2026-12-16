@@ -14,11 +14,63 @@ use sprintr_prototype::{
     format::{self, Part},
     otap::otap_arg_key,
 };
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 /// Read names from the statement, not from example data or from the position
 /// alone: args.0 may have a different role at every callsite.
 pub fn register(ctx: &SessionContext) {
+    let properties = Fields::from(vec![
+        Field::new("name", DataType::Utf8, false),
+        Field::new("value", DataType::Utf8, false),
+    ]);
+    ctx.register_udf(create_udf(
+        "sprintr_span_properties",
+        vec![DataType::Binary],
+        DataType::new_list(DataType::Struct(properties.clone()), true),
+        Volatility::Immutable,
+        Arc::new(move |args| {
+            #[derive(serde::Deserialize)]
+            struct SpanDefinition {
+                #[serde(default)]
+                attributes: BTreeMap<String, serde_json::Value>,
+            }
+            let arrays = ColumnarValue::values_to_arrays(args)?;
+            let input = arrays[0]
+                .as_any()
+                .downcast_ref::<BinaryArray>()
+                .ok_or_else(|| {
+                    DataFusionError::Execution("expected a CBOR span definition".into())
+                })?;
+            let mut out =
+                ListBuilder::new(StructBuilder::from_fields(properties.clone(), input.len()));
+            for bytes in input {
+                if let Some(bytes) = bytes {
+                    let span: SpanDefinition = serde_cbor::from_slice(bytes).map_err(|e| {
+                        DataFusionError::Execution(format!("invalid span definition: {e}"))
+                    })?;
+                    for (name, value) in span.attributes {
+                        let b = out.values();
+                        b.field_builder::<StringBuilder>(0)
+                            .expect("name")
+                            .append_value(name);
+                        let value = match value {
+                            serde_json::Value::String(s) => s,
+                            other => other.to_string(),
+                        };
+                        b.field_builder::<StringBuilder>(1)
+                            .expect("value")
+                            .append_value(value);
+                        b.append(true);
+                    }
+                }
+                out.append(bytes.is_some());
+            }
+            Ok(ColumnarValue::Array(Arc::new(out.finish())))
+        }),
+    ));
     let fields = Fields::from(vec![
         Field::new("name", DataType::Utf8, false),
         Field::new("slot", DataType::Utf8, true),

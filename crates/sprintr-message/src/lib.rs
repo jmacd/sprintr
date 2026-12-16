@@ -77,6 +77,8 @@ pub enum RelationKind {
 #[serde(rename_all = "lowercase")]
 pub enum RelationType {
     String,
+    #[serde(rename = "[string]")]
+    StringArray,
     U64,
     #[serde(rename = "[u64]")]
     U64Array,
@@ -132,6 +134,7 @@ impl RelationDefinition {
                     && matches!(
                         self.value_type,
                         RelationType::String
+                            | RelationType::StringArray
                             | RelationType::U64
                             | RelationType::U64Array
                             | RelationType::Entity(_)
@@ -223,6 +226,9 @@ pub struct StatementTemplate {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StatementSource {
+    /// Original facade target, when a statement was imported from another logger.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
     #[serde(rename = "mod")]
     pub module: String,
     pub file: String,

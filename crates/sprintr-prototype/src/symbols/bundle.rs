@@ -51,7 +51,7 @@ struct Bundle {
     packs: BTreeMap<String, String>,
 }
 
-fn normalize_map(map: &mut ModuleMap) -> io::Result<()> {
+pub(super) fn normalize_map(map: &mut ModuleMap) -> io::Result<()> {
     let mut ranges = Vec::new();
     for m in &mut map.modules {
         if let Some(id) = &mut m.debug_id {

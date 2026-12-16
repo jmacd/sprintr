@@ -2,6 +2,8 @@
 
 //! Direct SDK output using the pinned OTAP logs record builders.
 
+#[cfg(feature = "recording")]
+pub mod recording;
 pub mod schema;
 
 pub use otel_arrow_dfe_pdata::otap::Logs;
@@ -73,6 +75,8 @@ impl Columns {
         self.logs.scope.append_name(Some(scope.as_bytes()));
         self.logs.scope.append_dropped_attributes_count(0);
         let severity = row.severity.map(|s| match s {
+            Severity::Trace => (1, "TRACE"),
+            Severity::Debug => (5, "DEBUG"),
             Severity::Info => (9, "INFO"),
             Severity::Warn => (13, "WARN"),
             Severity::Error => (17, "ERROR"),
@@ -82,7 +86,7 @@ impl Columns {
             .append_severity_text(severity.map(|s| s.1.as_bytes()));
         self.attrs.append_parent_id_n(
             &id,
-            KEYS.len() + row.args.iter().len() + row.defs.iter().len(),
+            KEYS.len() + row.args.iter().len() + row.defs.iter().len() + row.context.iter().len(),
         );
         self.attrs.append_known_key(record);
         self.attrs.any_values_builder.append_int(seq);
@@ -98,7 +102,7 @@ impl Columns {
                 Scalar::Kvlist(map) => self.attrs.any_values_builder.append_map(map),
             }
         }
-        for (key, value) in row.defs.iter() {
+        for (key, value) in row.defs.iter().chain(row.context.iter()) {
             self.attrs.append_key(key);
             self.attrs.any_values_builder.append_map(value);
         }

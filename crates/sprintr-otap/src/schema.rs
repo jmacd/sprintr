@@ -6,7 +6,7 @@
 /// (Recorded key, Weaver attribute type, description).
 pub type Field = (&'static str, &'static str, &'static str);
 
-pub const LOG: [Field; 4] = [
+pub const LOG: [Field; 5] = [
     ("log.record", "int", "Sequence on the emitting thread."),
     ("log.statement", "int", "Recorded statement number."),
     (
@@ -19,6 +19,11 @@ pub const LOG: [Field; 4] = [
         "template[any]",
         "One definition first published by this record; the suffix is its key.",
     ),
+    (
+        sprintr_prototype::otap::CONTEXT_NAMESPACE,
+        "template[any]",
+        "One entity reference in the active context; the suffix is the declared role.",
+    ),
 ];
 pub const RESOURCE: Field = (
     "log.guid",
@@ -28,7 +33,7 @@ pub const RESOURCE: Field = (
 pub const SCOPE: Field = ("log.thread", "int", "Native thread identifier.");
 
 pub(crate) const KEYS: [&str; 3] = {
-    let [record, statement, stack, _template] = LOG;
+    let [record, statement, stack, _, _] = LOG;
     [record.0, statement.0, stack.0]
 };
 

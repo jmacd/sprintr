@@ -118,7 +118,7 @@ fn main() -> io::Result<()> {
             .iter()
             .map(|(key, _, _)| {
                 json!({
-                    "ref":key,"requirement_level":if *key == "defs" { "opt_in" } else { "required" }
+                    "ref":key,"requirement_level":if matches!(*key, "defs" | "context") { "opt_in" } else { "required" }
                 })
             })
             .collect();
