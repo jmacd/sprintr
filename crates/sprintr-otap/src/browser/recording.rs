@@ -21,6 +21,7 @@ pub struct Recording {
     pub(super) symbols: super::symbols::SymbolCache,
     _scratch: tempfile::TempDir,
     pub total: i64,
+    pub first_ns: i64,
 }
 
 fn err(e: impl std::fmt::Display) -> io::Error {
@@ -189,14 +190,23 @@ impl Recording {
             symbols: Default::default(),
             _scratch: tmp,
             total: 0,
+            first_ns: 0,
         };
         db.index().await?;
-        db.total = db
-            .rows("SELECT count(*) AS n FROM records", vec![])
+        let stats = db
+            .rows(
+                "SELECT count(*) AS n,coalesce(min(ts),0) AS first_ns FROM records",
+                vec![],
+            )
             .await?
-            .first()
-            .and_then(|r| r["n"].as_i64())
+            .pop()
+            .ok_or_else(|| err("missing recording statistics"))?;
+        db.total = stats["n"]
+            .as_i64()
             .ok_or_else(|| err("missing recording count"))?;
+        db.first_ns = stats["first_ns"]
+            .as_i64()
+            .ok_or_else(|| err("missing recording origin"))?;
         Ok(db)
     }
 
@@ -316,10 +326,13 @@ impl Recording {
             CASE WHEN starts_with(a.key,'defs.log.statement:') THEN sprintr_format(a.raw) END AS template,
             CASE WHEN starts_with(a.key,'defs.log.statement:') THEN sprintr_kind(a.raw) END AS kind,
             CASE WHEN starts_with(a.key,'defs.log.statement:') THEN sprintr_target(a.raw) END AS target,
+            CASE WHEN starts_with(a.key,'defs.log.statement:') THEN sprintr_source_file(a.raw) END AS source_file,
+            CASE WHEN starts_with(a.key,'defs.log.statement:') THEN sprintr_source_line(a.raw) END AS source_line,
             CASE WHEN starts_with(a.key,'defs.log.statement:') AND sprintr_target(a.raw) IS NOT NULL
               THEN concat(sprintr_level(a.raw),' ',sprintr_target(a.raw),' (',sprintr_source_file(a.raw),':',sprintr_source_line(a.raw),')') END AS callsite
             FROM attrs a JOIN records r ON a.part=r.part AND a.rid=r.rid WHERE starts_with(a.key,'defs.')").await?;
-        self.materialize("statements", "SELECT guid,field,min(origin) AS origin,min(template) AS template,min(kind) AS kind,min(target) AS target,min(callsite) AS callsite
+        self.materialize("statements", "SELECT guid,field,min(origin) AS origin,min(template) AS template,min(kind) AS kind,min(target) AS target,min(callsite) AS callsite,
+            min(source_file) AS source_file,min(source_line) AS source_line
             FROM definitions WHERE starts_with(field,'defs.log.statement:') GROUP BY guid,field ORDER BY guid,field").await?;
         if !self.rows("SELECT guid,field FROM definitions WHERE starts_with(field,'defs.log.statement:') GROUP BY guid,field
             HAVING count(template)<>count(*) OR min(template)<>max(template) OR count(DISTINCT coalesce(kind,''))>1 LIMIT 1",vec![]).await?.is_empty() {
@@ -373,6 +386,14 @@ impl Recording {
         .await?;
         self.materialize("attr_occurrences", include_str!("attribute_values.sql"))
             .await?;
+        self.materialize(
+            "declarations",
+            "SELECT DISTINCT r.guid,substr(a.key,length('defs.log.relation:')+1) AS name,
+                    sprintr_json(a.raw) AS declaration
+             FROM attrs a JOIN records r ON a.part=r.part AND a.rid=r.rid
+             WHERE starts_with(a.key,'defs.log.relation:')",
+        )
+        .await?;
         self.materialize("span_attributes", include_str!("span_attributes.sql"))
             .await?;
         // Assign equal long values a single exact token in a spillable sort.
@@ -785,6 +806,7 @@ mod tests {
             symbols: Default::default(),
             _scratch: tempfile::tempdir().unwrap(),
             total: 0,
+            first_ns: 0,
         };
         let trace = "abababababababababababababababab";
         let span = "0000000000001025";
@@ -845,6 +867,7 @@ mod tests {
             symbols: Default::default(),
             _scratch: tempfile::tempdir().unwrap(),
             total: 3,
+            first_ns: 0,
         };
         db.ddl(
             "CREATE VIEW records AS SELECT * FROM (VALUES

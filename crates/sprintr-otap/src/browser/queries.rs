@@ -17,6 +17,10 @@ const INLINE_TEXT_CHARS: i64 = 512;
 
 #[derive(Default, Deserialize)]
 pub struct Selection {
+    focus: Option<String>,
+    from_ns: Option<u64>,
+    to_ns: Option<u64>,
+    bins: Option<usize>,
     guid: Option<String>,
     thread: Option<String>,
     statement: Option<String>,
@@ -62,7 +66,7 @@ fn malformed(s: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, s)
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Bind(Vec<ScalarValue>);
 impl Bind {
     fn text(&mut self, s: &str) -> String {
@@ -231,6 +235,10 @@ impl Recording {
     }
 
     pub(super) async fn add_messages(&self, rows: &mut [Value]) -> io::Result<()> {
+        self.format_messages(rows, false).await
+    }
+
+    async fn format_messages(&self, rows: &mut [Value], structured: bool) -> io::Result<()> {
         if !rows.is_empty() {
             let mut bind = Bind::default();
             let mut tests = Vec::new();
@@ -270,13 +278,19 @@ impl Recording {
                 let args = values
                     .remove(&(text(r, "part")?.to_owned(), integer(r, "rid")?))
                     .unwrap_or_default();
+                let mut runs = Vec::new();
                 r["message"] = match r["template"].as_str() {
                     Some(fmt) if r["template_shortened"] == true => {
                         Value::String(format!("{}…", fmt.chars().take(512).collect::<String>()))
                     }
-                    Some(fmt) => Value::String(render(fmt, &args)?),
+                    Some(fmt) => {
+                        Value::String(render(fmt, &args, structured.then_some(&mut runs))?)
+                    }
                     None => json!(format!("[statement {} not present]", text(r, "stmt")?)),
                 };
+                if structured {
+                    r["runs"] = Value::Array(runs);
+                }
             }
         }
         Ok(())
@@ -544,20 +558,34 @@ impl Recording {
     }
 }
 
-fn render(template: &str, args: &BTreeMap<usize, Value>) -> io::Result<String> {
+fn render(
+    template: &str,
+    args: &BTreeMap<usize, Value>,
+    mut runs: Option<&mut Vec<Value>>,
+) -> io::Result<String> {
     let mut out = String::new();
     let mut i = 0;
     for part in format::parse(template).map_err(|e| malformed(&e.to_string()))? {
+        let start = out.len();
+        let mut run = Value::Null;
         match part {
             Part::Literal(s) => out.push_str(&s),
             Part::Field(field) => {
                 if i >= 32 {
                     out.push_str("...");
+                    if let Some(runs) = runs {
+                        runs.push(json!({"text":"...","shortened":true}));
+                    }
                     break;
                 }
                 let a = args
                     .get(&i)
                     .ok_or_else(|| malformed("missing recorded argument"))?;
+                if runs.is_some() {
+                    run = json!({"slot":i,"name":field.name,"format":field.format,
+                        "type":a["type"],"chars":a["chars"],"target":a["target"],
+                        "value":if a["type"]==2 { &a["num"] } else { &a["txt"] }});
+                }
                 i += 1;
                 match (field.spec, integer(a, "type")?) {
                     (Spec::String, 1) => {
@@ -593,10 +621,20 @@ fn render(template: &str, args: &BTreeMap<usize, Value>) -> io::Result<String> {
                 }
             }
         }
-        if out.len() > 1024 {
+        let shortened = out.len() > 1024;
+        if shortened {
             let cut = out.floor_char_boundary(1024);
             out.truncate(cut);
             out.push_str("...");
+        }
+        if let Some(runs) = runs.as_deref_mut() {
+            run["text"] = json!(&out[start..]);
+            if shortened {
+                run["shortened"] = json!(true);
+            }
+            runs.push(run);
+        }
+        if shortened {
             break;
         }
     }

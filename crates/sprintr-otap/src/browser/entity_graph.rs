@@ -22,8 +22,8 @@ pub(super) struct GraphQuery {
 
 #[derive(Deserialize)]
 pub(super) struct StackQuery {
-    chart: String,
-    address: String,
+    chart: Option<String>,
+    address: sprintr_prototype::GlobalRecordRef,
 }
 
 impl Recording {
@@ -41,24 +41,34 @@ impl Recording {
             .unzip())
     }
     pub(super) async fn record_stack(&self, q: StackQuery) -> io::Result<Value> {
-        let trace = trace_id(&q.chart)?;
-        let address = q
-            .address
-            .parse::<sprintr_prototype::GlobalRecordRef>()
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        let rows = self.rows("SELECT e.address,e.span_id,e.guid,cast(e.stack_id AS VARCHAR) AS stack,
-            encode(k.raw,'hex') AS callers,encode(a.raw,'hex') AS statement FROM graph_events e
-            LEFT JOIN graph_stack_ids k ON k.guid=e.guid AND k.id=e.stack_id
+        let mut params = vec![q.address.to_string().into()];
+        let (stack, events, filter) = if let Some(chart) = q.chart.as_deref() {
+            params.push(trace_id(chart)?.into());
+            (
+                "e.stack_id",
+                "graph_events e LEFT JOIN graph_stack_ids k ON k.guid=e.guid AND k.id=e.stack_id",
+                "AND e.trace_id=$2",
+            )
+        } else {
+            // Untraced startup records have no row in the trace graph.
+            (
+                "NULL",
+                "records e LEFT JOIN attrs k ON k.part=e.part AND k.rid=e.rid AND k.key='log.stack'",
+                "",
+            )
+        };
+        let rows = self.rows(&format!("SELECT e.address,e.span_id,e.guid,cast({stack} AS VARCHAR) AS stack,
+            encode(k.raw,'hex') AS callers,encode(a.raw,'hex') AS statement FROM {events}
             LEFT JOIN statements s ON s.guid=e.guid AND s.field=concat('defs.log.statement:',cast(e.stmt AS VARCHAR))
             LEFT JOIN records o ON o.address=s.origin
             LEFT JOIN attrs a ON a.part=o.part AND a.rid=o.rid AND a.key=s.field
-            WHERE e.trace_id=$1 AND e.address=$2 LIMIT 2",vec![trace.into(),address.to_string().into()]).await?;
+            WHERE e.address=$1 {filter} LIMIT 2"),params).await?;
         let row = match rows.as_slice() {
             [row] => row,
             [] => {
                 return Err(io::Error::new(
                     io::ErrorKind::NotFound,
-                    "record not present in trace",
+                    "record not present in selection",
                 ));
             }
             _ => {
@@ -80,7 +90,7 @@ impl Recording {
         } else {
             None
         };
-        let (frames, symbols) = if row["stack"].is_null() {
+        let (frames, symbols) = if row["callers"].is_null() && row["stack"].is_null() {
             (Vec::new(), Vec::new())
         } else {
             self.caller_frames(&row["guid"], &row["callers"])?

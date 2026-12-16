@@ -239,6 +239,20 @@ another partition. **Frequency** groups by process, thread, statement,
 definition or referenced record; selecting a value opens its timeline.
 Counts are distinct matching records. URLs and Back preserve the selection.
 
+**Log Canvas** reads the same recording one event at a time, including
+untraced startup records. The first line colors arguments and links record
+references. The second shows recorded associations and the callsite.
+Hover or focus a value for details. The right-hand increment measures time
+since the previous matching record; text determines row height.
+
+Use **Up/Down** to step through records, **Left/Right** to follow the first
+record reference or backlink, or choose a specific link in the header.
+**Inspect** (**A**) shows the statement, direct fields and the attributes
+owned by each recorded ancestor. **Stack** loads the selected event's
+callers. **Esc** closes the panel. **Fit** groups the full selection into
+time bins; choose a count to read its records or **Zoom** to subdivide it.
+Use browser Back to return to the previous selection.
+
 The generator takes a **new directory**, sample count, payload bytes per
 sample and maximum rows per batch. Each sample's `text` argument contains
 varying printable filler so repeated values don't compress the demo down to

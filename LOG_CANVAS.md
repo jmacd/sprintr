@@ -1,6 +1,6 @@
 # sprintr Log Canvas: design and implementation plan
 
-**Status:** Gate 2, [shared reading lens](#gate-2-shared-reading-lens) for review. The viewer and recording format are unchanged. Source paths are relative to the sprintr repository root.
+**Status:** Gate 3, [one-lane native prototype](#gate-3-one-lane-native-prototype) for review. Source paths are relative to the sprintr repository root.
 
 **Goal:** Read a log chronologically, notice a relationship expressed by a sentence or its context, then compare the activities connected by that relationship without losing the explanation for it.
 
@@ -328,5 +328,11 @@ The [reader](crates/sprintr-otap/src/browser/queries/canvas.rs) exposes two GET 
 `scope_guid`, `scope_trace` and the half-open absolute nanosecond range `[from_ns,to_ns)` restrict discovery and display together. Other predicates use Timeline's execution-qualified `statement`, `attr` or statement-local `slot`, and optional typed `val`. `interacting` requires clearing these predicates explicitly. A definition outside the search scope can still resolve a target inside it.
 
 For the append case, take `target` from a `watertown.io.target` occurrence for `2.parquet`. Compare `mode=uses&role=watertown.io.target` (799), `mode=virtual` (800) and `mode=uses&role=watertown.io.target&attr=watertown.io.bytes_read` (8). The [native fixtures](crates/sprintr-otap/src/browser/queries/canvas/tests.rs) reproduce those populations with tied timestamps and exercise the two-request walkthrough with real span endpoints. The original Watertown recording remains an external review input.
+
+### Gate 3: one-lane native prototype
+
+Open a [native recording](README.md#browse-a-recording-larger-than-the-query-memory-budget) and choose **Log Canvas** alongside Timeline. Start with the untraced startup event. Step to a sample, inspect the colored argument, follow its request reference, and use Back. On a span recording, **Inspect** shows the active operation and its recorded parents, with attributes grouped by owner. Open **Stack** and return to the selected event. **Fit** shows the selection across time; drill into a nonempty bin by count or **Zoom**.
+
+`/api/canvas/window` accepts the existing Timeline predicates, optional qualified `focus` and half-open `[from_ns,to_ns)` range. Reading returns up to 32 records around the selected address, including ordered formatting runs, associations and backlinks. `previous_ns` supplies the first delta even when the previous event lies outside the requested range. `previous` and `next` address the adjacent off-page records. `bins=1..128` requests an integer-nanosecond overview instead; counts precede paging. `/api/canvas/scope` follows up to 32 recorded parent links for one trace and span. Stacks and extended field previews load on demand.
 
 **Prototype direction:** Start in one log lane with a shared reading lens, right-aligned time increments and a narrow time gutter. Show missing values explicitly; count distinct records by default; keep trace expansion separate from filtering; defer unlocked scales. The key design question is whether a reader can move from a sentence to a relationship and back to its surrounding work without having to understand the underlying graph layout.

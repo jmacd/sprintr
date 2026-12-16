@@ -251,6 +251,44 @@ async fn lock_uses_publications_and_participating_traces() {
         .unwrap();
     assert_eq!(addresses(&release), BTreeSet::from([b2]));
     assert_eq!(release["rows"][0]["uses"], 2);
+    let window = db
+        .canvas_window(serde_json::from_value(json!({"focus":a2})).unwrap())
+        .await
+        .unwrap();
+    let row = |address: GlobalRecordRef| {
+        window["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["address"] == address.to_string())
+            .unwrap()
+    };
+    assert_eq!(row(a3)["backlinks"].as_array().unwrap().len(), 2);
+    assert_eq!(row(b2)["runs"][1]["target"], a3.to_string());
+    assert_eq!(row(b2)["runs"][3]["slot"], 1);
+    assert!(
+        row(b1)["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|field| field["name"] == "canvas.contested"
+                && field["origin"] == lock.origin.to_string())
+    );
+    let child = row(a2);
+    let scope = db
+        .canvas_scope(
+            serde_json::from_value(json!({
+                "chart":child["trace_id"],"pick":child["span_id"]
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        scope["chain"][0]["start_record"],
+        request.origin.to_string()
+    );
+    assert_eq!(scope["chain"][1]["name"], "query");
     let dangling = query(json!({"mode":"virtual","target":missing.to_string()}))
         .await
         .unwrap();
@@ -301,4 +339,79 @@ async fn untraced_object_counts_are_distinct_before_paging() {
     assert_eq!(query(seed.clone()).await.unwrap()["matched"], "8");
     seed["val"] = json!("s:81");
     assert_eq!(query(seed).await.unwrap()["matched"], "0");
+
+    let window = |params| db.canvas_window(serde_json::from_value(params).unwrap());
+    let start = window(json!({})).await.unwrap();
+    assert_eq!(start["rows"].as_array().unwrap().len(), PAGE);
+    let capture = db
+        .record_stack(
+            serde_json::from_value(json!({
+                "address":start["rows"][0]["address"]
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(capture["span_id"].is_null());
+    let page = window(json!({"focus":start["next"]})).await.unwrap();
+    assert_eq!(page["rows"][PAGE / 2]["address"], start["next"]);
+    assert_eq!(page["previous_ns"], page["rows"][0]["time_ns"]);
+    let fit = window(json!({"focus":start["next"],"bins":32}))
+        .await
+        .unwrap();
+    let bins = fit["overview"]["bins"].as_array().unwrap();
+    assert_eq!(bins.len(), 1);
+    assert_eq!(bins[0]["n"], start["visible"]);
+    assert_eq!(bins[0]["selected"], 1);
+    assert!(fit["rows"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn reading_window_preserves_format_and_preceding_time_outside_the_bin() {
+    let (_dir, db, record) = recording(23_000, || {
+        let n = 31_u64;
+        let event = address(context!(
+            "{{batch}} {n:04x} returned {} bytes",
+            bytes = 81_u64
+        ));
+        info!("next event");
+        event
+    })
+    .await;
+    let window = |params| db.canvas_window(serde_json::from_value(params).unwrap());
+    let all = window(json!({})).await.unwrap();
+    let time = all["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["address"] == record.to_string())
+        .unwrap()["time_ns"]
+        .as_str()
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    let slice = window(json!({"from_ns":time,"to_ns":time+23_000}))
+        .await
+        .unwrap();
+    assert_eq!(slice["visible"], "1");
+    assert_eq!(slice["previous_ns"], (time - 23_000).to_string());
+    let row = &slice["rows"][0];
+    assert_eq!(row["message"], "{batch} 001f returned 81 bytes");
+    assert_eq!(row["runs"][0]["text"], "{batch} ");
+    assert_eq!(row["runs"][1]["value"], "31");
+    assert_eq!(row["runs"][1]["text"], "001f");
+    assert_eq!(row["runs"][3]["slot"], 1);
+    assert_eq!(row["source_file"], file!());
+    let empty = window(json!({"focus":record,"from_ns":time+1,"to_ns":time+23_000}))
+        .await
+        .unwrap();
+    assert_eq!(empty["visible"], "0");
+    assert_eq!(empty["outside"], true);
+    let fit = window(json!({"bins":2,"from_ns":time,"to_ns":time+46_000}))
+        .await
+        .unwrap();
+    let bins = fit["overview"]["bins"].as_array().unwrap();
+    assert_eq!(bins.len(), 2);
+    assert!(bins.iter().all(|b| b["n"] == "1"));
+    assert!(window(json!({"bins":0})).await.is_err());
 }

@@ -102,6 +102,12 @@ async fn canvas_occurrences(
 ) -> Reply {
     run(app.clone(), app.recording.canvas_occurrences(q)).await
 }
+async fn canvas_window(State(app): State<App>, Query(q): Query<Selection>) -> Reply {
+    run(app.clone(), app.recording.canvas_window(q)).await
+}
+async fn canvas_scope(State(app): State<App>, Query(q): Query<Selection>) -> Reply {
+    run(app.clone(), app.recording.canvas_scope(q)).await
+}
 
 async fn spans(State(app): State<App>, Query(q): Query<Selection>) -> Reply {
     run(app.clone(), app.recording.spans(q)).await
@@ -158,6 +164,15 @@ async fn main() -> io::Result<()> {
             }),
         )
         .route(
+            "/log-canvas.js",
+            get(|| async {
+                (
+                    [("content-type", "text/javascript")],
+                    include_str!("log-canvas.js"),
+                )
+            }),
+        )
+        .route(
             "/style.css",
             get(|| async {
                 (
@@ -165,7 +180,9 @@ async fn main() -> io::Result<()> {
                     concat!(
                         include_str!("../../../sprintr-cli/browser/style.css"),
                         "\n",
-                        include_str!("trace-map.css")
+                        include_str!("trace-map.css"),
+                        "\n",
+                        include_str!("log-canvas.css")
                     ),
                 )
                     .into_response()
@@ -174,6 +191,8 @@ async fn main() -> io::Result<()> {
         .route("/api/timeline", get(timeline))
         .route("/api/canvas/records", get(canvas_records))
         .route("/api/canvas/occurrences", get(canvas_occurrences))
+        .route("/api/canvas/window", get(canvas_window))
+        .route("/api/canvas/scope", get(canvas_scope))
         .route("/api/frequency", get(frequency))
         .route("/api/spans", get(spans))
         .route("/api/waterfall", get(waterfall))

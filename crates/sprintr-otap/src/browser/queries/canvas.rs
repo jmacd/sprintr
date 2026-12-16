@@ -8,6 +8,7 @@ use std::io;
 
 #[cfg(all(test, feature = "recording"))]
 mod tests;
+mod window;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

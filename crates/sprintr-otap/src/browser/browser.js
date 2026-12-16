@@ -2,6 +2,7 @@
 import {traceMap} from "./trace-map.js";
 import {entityCanvas} from "./entity-graph.js";
 import {regionalWaterfall} from "./waterfall-regions.js";
+import {logCanvas} from "./log-canvas.js";
 const $ = id => document.getElementById(id);
 function el(tag, text, cls) {
   const node = document.createElement(tag);
@@ -35,7 +36,8 @@ function pivot(s,key,value) {
   return {...cursor,view:null,chart:null,[key]:value,focus:null,after:null};
 }
 const mapState={pick:null,mark:null,x0:null,x1:null,y0:null,y1:null,layout:null,gz:null,gx:null,gy:null,entity:null,wt0:null,wt1:null,wl0:null,wl1:null,wr0:null,wr1:null};
-const switchView = view => ({...cursor,...mapState,view,chart:null,focus:null,after:null,prefix:null});
+const switchView = view => ({...cursor,...mapState,view,chart:null,focus:null,after:null,prefix:null,
+  from_ns:null,to_ns:null,bins:null,panel:null});
 const clearArg = {slot:null,slot_label:null,val:null};
 const slotName=(slot,label)=>label?`${label} (args.${slot})`:`args.${slot}`;
 const waterfallLink = (s,trace,pick,record=null) => link("Trace waterfall",s,{...switchView("waterfall"),chart:trace,pick,mark:record,focus:record});
@@ -263,6 +265,7 @@ async function draw() {
   controller?.abort();controller=new AbortController();const {signal}=controller;
   const s=new URLSearchParams(location.hash.slice(1)), view=s.get("view")||"timeline";
   document.body.classList.toggle("waterfall-view",view==="waterfall");
+  document.body.classList.toggle("log-view",view==="canvas");
   const graph=s.get("layout")==="graph"||(!s.has("layout")&&s.has("entity"));
   document.body.classList.toggle("entity-view",view==="waterfall"&&graph);
   document.body.classList.toggle("region-view",view==="waterfall"&&!graph&&(!s.has("layout")||s.get("layout")==="regions"));
@@ -274,6 +277,8 @@ async function draw() {
     $(id).href=href(s,{...switchView(v),facet:s.has("attr")||s.has("slot")?"value":"attribute"});
     if(view===id) $(id).setAttribute("aria-current","page");else $(id).removeAttribute("aria-current");
   }
+  $("log-canvas").href=href(s,{...switchView("canvas"),focus:s.get("focus")});
+  if(view==="canvas")$("log-canvas").setAttribute("aria-current","page");else $("log-canvas").removeAttribute("aria-current");
   $("span-pivot").href=href(s,switchView("spans"));
   if(view==="spans")$("span-pivot").setAttribute("aria-current","page");else $("span-pivot").removeAttribute("aria-current");
   $("span-pivot").hidden=!filterKeys.some(k=>s.has(k))&&view!=="spans";
@@ -289,6 +294,10 @@ async function draw() {
   }
   $("rows").replaceChildren();$("pages").replaceChildren();$("details").textContent="Select a record.";$("status").textContent="Loading...";
   try{
+    if(view==="canvas"){
+      await logCanvas($("rows"),s,{signal,get,el,href,link,ts,duration,switchView,waterfallLink,status:$("status")});
+      return;
+    }
     const render=new Map([["timeline",timeline],["frequency",frequency],["spans",spans],["waterfall",waterfall]]).get(view);
     if(!render)throw Error("Unknown view");
     const canvas=view==="waterfall"&&s.get("layout")!=="list";

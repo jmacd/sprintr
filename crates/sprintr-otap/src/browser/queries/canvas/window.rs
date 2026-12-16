@@ -1,0 +1,242 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use super::super::{Bind, GlobalRecordRef, PAGE, Recording, Selection, integer, invalid, text};
+use serde_json::{Value, json};
+use std::{collections::BTreeMap, io};
+
+const END: u64 = i64::MAX as u64 + 1;
+
+impl Recording {
+    pub(crate) async fn canvas_window(&self, q: Selection) -> io::Result<Value> {
+        let (lo, end) = match (q.from_ns, q.to_ns) {
+            (None, None) => (0, END),
+            (Some(lo), Some(end)) if lo < end && end <= END => (lo, end),
+            _ => return Err(invalid("expected a half-open canvas window")),
+        };
+        if q.bins.is_some_and(|n| !(1..=128).contains(&n)) {
+            return Err(invalid("expected 1 to 128 bins"));
+        }
+        let focus = q
+            .focus
+            .as_deref()
+            .map(str::parse::<GlobalRecordRef>)
+            .transpose()
+            .map_err(|_| invalid("invalid selected record"))?;
+        let mut bind = Bind::default();
+        let filter = q.filter(&mut bind)?;
+        let mut stats = bind.clone();
+        let address = stats.text(q.focus.as_deref().unwrap_or(""));
+        let window = format!("r.ts BETWEEN {lo} AND {}", end - 1);
+        let counts = self
+            .rows(
+                &format!(
+                    "SELECT count(*) AS n,min(r.ts) AS first_ns,max(r.ts) AS last_ns,
+             count(*) FILTER (WHERE {window}) AS visible,
+             min(r.ts) FILTER (WHERE r.address={address} AND {window}) AS selected_ns
+             FROM records r WHERE {filter}"
+                ),
+                stats.0.clone(),
+            )
+            .await?;
+        let count = &counts[0];
+        let selected = count["selected_ns"].as_u64();
+        let mut data = json!({
+            "total":self.total.to_string(),"matched":integer(count,"n")?.to_string(),
+            "visible":integer(count,"visible")?.to_string(),"origin_ns":self.first_ns.to_string(),
+            "outside":focus.is_some() && selected.is_none(),"rows":[]
+        });
+        if count["visible"] == 0 {
+            return Ok(data);
+        }
+        if let Some(n) = q.bins {
+            let start = q.from_ns.unwrap_or(integer(count, "first_ns")? as u64);
+            let stop = q.to_ns.unwrap_or(integer(count, "last_ns")? as u64 + 1);
+            let width = (stop - start).div_ceil(n as u64);
+            // Integer remainder keeps a boundary exact even at Unix-epoch nanoseconds.
+            let bucket = if width == END {
+                "cast(0 AS BIGINT)".to_owned()
+            } else {
+                format!("r.ts - ((r.ts - {start}) % {width})")
+            };
+            let bins = self
+                .rows(
+                    &format!(
+                "SELECT cast({bucket} AS VARCHAR) AS start_ns,cast(count(*) AS VARCHAR) AS n,
+                 count(*) FILTER (WHERE r.address={address}) AS selected
+                 FROM records r WHERE {filter} AND {window} GROUP BY {bucket} LIMIT {n}"),
+                    stats.0,
+                )
+                .await?;
+            data["overview"] = json!({"from_ns":start.to_string(),"to_ns":stop.to_string(),
+                "width_ns":width.to_string(),"bins":bins});
+            return Ok(data);
+        }
+
+        // Seek on both sides of a saved address. One extra earlier record supplies
+        // the first delta even when the previous event lies outside the time window.
+        let pivot = selected.unwrap_or(lo);
+        let at = bind.text(if selected.is_some() {
+            q.focus.as_deref().unwrap()
+        } else {
+            ""
+        });
+        let page = |seek: String, order: &str, limit: usize| {
+            format!(
+            "SELECT r.part,r.rid,r.address,r.guid,cast(r.ts AS VARCHAR) AS time_ns,r.ts>={lo} AS inside,
+             cast(r.tid AS VARCHAR) AS thread,cast(r.seq AS VARCHAR) AS seq,cast(r.stmt AS VARCHAR) AS stmt,
+             r.logger,r.trace_id,r.span_id,s.kind,s.source_file,s.source_line,s.origin AS statement_origin,
+             substr(s.template,1,4096) AS template,length(s.template)>4096 AS template_shortened,
+             c.name AS span_name,c.parent,c.start_record,c.end_record,cast(c.duration_ns AS VARCHAR) AS duration_ns
+             FROM (SELECT * FROM records r WHERE {filter} AND ({seek})
+                   ORDER BY r.ts {order},r.address {order} LIMIT {limit}) r
+             LEFT JOIN statements s ON r.guid=s.guid AND s.field=concat('defs.log.statement:',cast(r.stmt AS VARCHAR))
+             LEFT JOIN chart_endpoints c ON r.trace_id=c.trace_id AND r.span_id=c.span_id
+             ORDER BY r.ts {order},r.address {order}")
+        };
+        let mut rows = if selected.is_none() && lo == 0 {
+            Vec::new()
+        } else {
+            self.rows(
+                &page(
+                    format!("r.ts<{pivot} OR (r.ts={pivot} AND r.address<{at})"),
+                    "DESC",
+                    PAGE / 2 + 1,
+                ),
+                bind.0.clone(),
+            )
+            .await?
+        };
+        let within = rows.iter().take_while(|r| r["inside"] == true).count();
+        if within > PAGE / 2 {
+            data["previous"] = rows[PAGE / 2]["address"].clone();
+        }
+        let keep = within.min(PAGE / 2);
+        if let Some(earlier) = rows.get(keep) {
+            data["previous_ns"] = earlier["time_ns"].clone();
+        }
+        rows.truncate(keep);
+        rows.reverse();
+        rows.extend(
+            self.rows(
+                &page(
+                    format!("{window} AND (r.ts>{pivot} OR (r.ts={pivot} AND r.address>={at}))"),
+                    "ASC",
+                    PAGE - keep + 1,
+                ),
+                bind.0,
+            )
+            .await?,
+        );
+        if rows.len() > PAGE {
+            data["next"] = rows[PAGE]["address"].clone();
+            rows.truncate(PAGE);
+        }
+        self.format_messages(&mut rows, true).await?;
+        self.canvas_fields(&mut rows).await?;
+        data["rows"] = Value::Array(rows);
+        Ok(data)
+    }
+
+    async fn canvas_fields(&self, rows: &mut [Value]) -> io::Result<()> {
+        let mut bind = Bind::default();
+        let mut page = BTreeMap::new();
+        let mut slots = Vec::new();
+        for row in rows {
+            let address = text(row, "address")?.to_owned();
+            slots.push(bind.text(&address));
+            let object = row.as_object_mut().expect("record row");
+            for key in ["part", "rid", "inside"] {
+                object.remove(key);
+            }
+            row["fields"] = json!([]);
+            row["backlinks"] = json!([]);
+            page.insert(address, row);
+        }
+        if page.is_empty() {
+            return Ok(());
+        }
+        let slots = slots.join(",");
+        let fields = self.rows(&format!(
+            "SELECT * FROM (
+                SELECT v.address,v.field,v.name,v.label,v.shortened,x.target,
+                    substr(x.definition,6) AS entity_key,x.target_name,t.address AS origin,
+                    CASE WHEN length(d.declaration)<=4096 THEN d.declaration END AS declaration,
+                    row_number() OVER (PARTITION BY v.address ORDER BY v.field NULLS LAST,v.name) AS pos
+                FROM attribute_values v JOIN records r ON r.address=v.address
+                LEFT JOIN declarations d ON d.guid=r.guid AND d.name=v.name AND v.slot_owner IS NULL
+                LEFT JOIN named_refs x ON x.source=v.address AND x.field=v.field
+                LEFT JOIN records t ON t.address=x.target_record
+                WHERE v.address IN ({slots}) AND (v.field IS NULL OR starts_with(v.field,'context.')
+                    OR starts_with(v.field,'args.'))
+            ) f WHERE pos<=65 ORDER BY address,pos"),bind.0.clone()).await?;
+        for mut field in fields {
+            let row = page
+                .get_mut(text(&field, "address")?)
+                .expect("requested address");
+            if field["pos"] == 65 {
+                row["more_fields"] = json!(true);
+                continue;
+            }
+            if let Some(raw) = field["declaration"].as_str() {
+                field["declaration"] = serde_json::from_str(raw).map_err(io::Error::other)?;
+            }
+            row["fields"].as_array_mut().unwrap().push(field);
+        }
+        let incoming = self.rows(&format!(
+            "SELECT * FROM (
+                SELECT x.target,x.source,x.field,v.name,
+                    row_number() OVER (PARTITION BY x.target ORDER BY x.source,x.field,v.name) AS pos
+                FROM refs x LEFT JOIN attribute_values v ON v.address=x.source AND v.field=x.field
+                WHERE x.target IN ({slots})
+            ) links WHERE pos<=17 ORDER BY target,pos"), bind.0).await?;
+        for edge in incoming {
+            let row = page
+                .get_mut(text(&edge, "target")?)
+                .expect("requested address");
+            if edge["pos"] == 17 {
+                row["more_backlinks"] = json!(true);
+            } else {
+                row["backlinks"].as_array_mut().unwrap().push(edge);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn canvas_scope(&self, q: Selection) -> io::Result<Value> {
+        let trace = crate::trace_map::trace_id(q.chart.as_deref().unwrap_or(""))?;
+        let mut id = q.pick.ok_or_else(|| invalid("missing span ID"))?;
+        if !crate::trace_map::hex_id(&id, 16) {
+            return Err(invalid("invalid span ID"));
+        }
+        let mut chain = Vec::<Value>::new();
+        let mut note = None;
+        loop {
+            if chain.iter().any(|r| r["span_id"] == id) {
+                note = Some("Cycle in recorded parents");
+                break;
+            }
+            if chain.len() == 32 {
+                note = Some("Showing the nearest 32 spans");
+                break;
+            }
+            let Some(span) = self
+                .rows(
+                    "SELECT span_id,name,parent,start_record FROM chart_endpoints
+                 WHERE trace_id=$1 AND span_id=$2 AND start_record IS NOT NULL LIMIT 1",
+                    vec![trace.into(), id.into()],
+                )
+                .await?
+                .pop()
+            else {
+                note = Some("Span start missing or ambiguous");
+                break;
+            };
+            let parent = span["parent"].as_str().map(str::to_owned);
+            chain.push(span);
+            let Some(parent) = parent else { break };
+            id = parent;
+        }
+        chain.reverse();
+        Ok(json!({"chain":chain,"note":note}))
+    }
+}
