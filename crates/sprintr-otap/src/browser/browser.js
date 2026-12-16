@@ -38,7 +38,7 @@ function pivot(s,key,value) {
 const mapState={pick:null,mark:null,x0:null,x1:null,y0:null,y1:null,layout:null,gz:null,gx:null,gy:null,entity:null,wt0:null,wt1:null,wl0:null,wl1:null,wr0:null,wr1:null};
 const switchView = view => ({...cursor,...mapState,view,chart:null,focus:null,after:null,prefix:null,
   from_ns:null,to_ns:null,relative:null,focus_ns:null,bins:null,panel:null,mode:null,role:null,subject:null,highlight:null,highlight_attr:null,
-  group:null,by:null,lane_offset:null,lane_search:null,pin:null,summary_lane:null,builtins:null,field:null});
+  group:null,by:null,lane_offset:null,lane_search:null,pin:null,summary_lane:null,measure:null,builtins:null,field:null});
 const clearArg = {slot:null,slot_label:null,val:null};
 const slotName=(slot,label)=>label?`${label} (args.${slot})`:`args.${slot}`;
 const waterfallLink = (s,trace,pick,record=null) => link("Trace waterfall",s,{...switchView("waterfall"),chart:trace,pick,mark:record,focus:record});

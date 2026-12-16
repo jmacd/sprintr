@@ -40,6 +40,7 @@ pub struct Selection {
     pin: Option<String>,
     summary: Option<bool>,
     summary_lane: Option<String>,
+    measure: Option<String>,
     builtins: Option<bool>,
     guid: Option<String>,
     source: Option<String>,

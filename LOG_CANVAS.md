@@ -1,6 +1,6 @@
 # sprintr Log Canvas: design and implementation plan
 
-**Status:** Gate 6, [named recordings and lane-relative time](#gate-6-named-recordings-and-lane-relative-time) for review. Source paths are relative to the sprintr repository root.
+**Status:** Gate 7, [evaluation and optional measures](#gate-7-evaluation-and-optional-measures) for review. Source paths are relative to the sprintr repository root.
 
 **Goal:** Read a log chronologically, notice a relationship expressed by a sentence or its context, then compare the activities connected by that relationship without losing the explanation for it.
 
@@ -356,3 +356,18 @@ Use `sprintr-serve --input cold=DIR_A --input append=DIR_B`. The original `sprin
 `group=source` includes sources with zero matches. `scope_source` restricts the inputs before matching. `relative=true` uses the first timestamp in each source, trace or role lane in that scope as zero. `time_ns` retains the absolute timestamp. `clock_ns` orders the displayed rows and defines the units of the half-open window and overview bins: absolute nanoseconds in shared mode and elapsed nanoseconds in relative mode. Switching clocks refits the window around the selected address.
 
 One record can occur at different elapsed offsets in different role lanes. The `focus_ns` coordinate distinguishes those placements during paging. The visible record count and rankings count the address once. `highlight_attr` marks occurrences of the same declared attribute across executions even when its values differ.
+
+### Gate 7: evaluation and optional measures
+
+The four investigations give one concrete reason to add a control: in [C](#c-explain-repeated-reads), the frequency of a return statement tells us how often it ran, while the sum of `bytes_read` tells us how much it returned.
+
+| Choice | Decision | Reason |
+| --- | --- | --- |
+| Independent lane scales | Defer | The shared clock lets the reader compare A's work with B's wait in [D](#d-explain-contention-across-traces). Lane-relative time already removes the gap between the two executions in [B](#b-compare-cold-and-append). |
+| Statement anchors | Defer | Highlighting the rollup decision preserves the work leading up to it. Revisit alignment if differing startup work hides the comparison. An anchor would need an explicit occurrence per lane, including a choice for missing or repeated statements. |
+| Optional summaries | Add **Measure** for declared integer arguments | The reader can total returned bytes in one lane or across visible records, including off-page observations, without leaving the investigation. |
+| Retiring older views | Keep all four | Timeline provides a flat reading order, Frequency ranks individual values, the waterfall compares span durations, and the entity graph plots object byte ranges. The original cold and append recordings remain external review inputs. |
+
+**Walkthrough.** Group by `watertown.io.target`, select a byte count in the `2.parquet` lane, and choose **Measure watertown.io.bytes_read in this lane**. The expected result for the append case is 8 values on 8 records totaling 2,023 bytes. The 799 direct uses and 800 virtual-log members answer different questions. A metadata-only record contributes no sample. The native fixture reproduces the counts and total with illustrative values.
+
+`summary=true&measure=NAME` adds `summary.numeric` to the window response. It uses the same distinct addresses as Top, including `summary_lane` and the current time window. Each declared numeric slot contributes once. Two slots on one record count as two values on one record; additional placements of that record add nothing. Counts, sum, minimum and maximum travel as exact decimal strings. An empty sample set has zero counts and no numeric result.

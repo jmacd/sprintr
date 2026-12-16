@@ -282,6 +282,13 @@ lanes and the full time range in view, including records beyond the reading
 page. Choose a statement to filter to that callsite. A record in two lanes
 counts as one visible record and two placements.
 
+Select a declared integer argument and choose **Measure** to see its sum,
+minimum and maximum in **Top**. For example, measure `watertown.io.bytes_read`
+in an object's lane to total the bytes returned. The panel shows both the
+number of values and the number of records carrying them. Each argument
+slot contributes once, even if its record appears in multiple lanes. Select
+**Visible records** to compare with the total across lanes.
+
 To compare closed recordings, supply a name for each directory instead of
 the single positional directory:
 

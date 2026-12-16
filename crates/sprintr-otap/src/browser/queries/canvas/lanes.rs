@@ -227,6 +227,28 @@ impl Recording {
             "{}, population AS (SELECT DISTINCT address,guid,stmt FROM {source})",
             population.sql
         );
+        let mut summary = json!({});
+        if let Some(name) = &q.measure {
+            let mut params = args.clone();
+            let attribute = params.text(name);
+            // Integer tokens are exact i:<decimal> values. Sum each declared slot
+            // once, even when its record has several visible placements.
+            let numeric = self.rows(&format!(
+                "{sql}, samples AS (
+                    SELECT address,cast(substr(value,3) AS DECIMAL(38,0)) AS amount
+                    FROM attribute_values WHERE name={attribute} AND ty=2 AND slot_owner IS NULL
+                      AND starts_with(field,'args.') AND address IN (SELECT address FROM population)
+                )
+                SELECT cast(count(DISTINCT address) AS VARCHAR) AS records,
+                       cast(count(*) AS VARCHAR) AS occurrences,cast(sum(amount) AS VARCHAR) AS total,
+                       cast(min(amount) AS VARCHAR) AS minimum,cast(max(amount) AS VARCHAR) AS maximum
+                FROM samples"),params.0).await?;
+            summary["numeric"] = numeric
+                .into_iter()
+                .next()
+                .ok_or_else(|| io::Error::other("missing numeric summary"))?;
+            summary["numeric"]["name"] = json!(name);
+        }
         let statements=self.rows(&format!(
             "{sql}, ranked AS (
                 SELECT guid,stmt,count(*) AS n FROM population GROUP BY guid,stmt
@@ -258,6 +280,8 @@ impl Recording {
                 entity["target"] = json!(GlobalEntityRef { origin, key }.to_string());
             }
         }
-        Ok(json!({"statements":statements,"entities":entities}))
+        summary["statements"] = Value::Array(statements);
+        summary["entities"] = Value::Array(entities);
+        Ok(summary)
     }
 }

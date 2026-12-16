@@ -29,11 +29,12 @@ export async function logCanvas(host,s,{signal,get,el,href,link,ts,duration,swit
     query.delete(k);
   }
   if(top)query.set("summary","true");
+  else query.delete("measure");
   const key=new URLSearchParams(query);
   key.delete("focus");
   key.delete("focus_ns");
   const camera=new URLSearchParams(key);
-  for(const k of ["highlight","highlight_attr","summary","summary_lane","builtins"])camera.delete(k);
+  for(const k of ["highlight","highlight_attr","summary","summary_lane","measure","builtins"])camera.delete(k);
   const focus=s.get("focus");
   const isFocus=r=>r.address===focus && (!s.has("focus_ns") || r.clock_ns===s.get("focus_ns"));
   const sameWindow=page && page.camera===camera.toString() && focus && page.data.rows.some(isFocus);
@@ -170,8 +171,19 @@ export async function logCanvas(host,s,{signal,get,el,href,link,ts,duration,swit
     const panel=el("aside",undefined,"lc-inspector"), lane=data.lanes.find(l=>l.lane===s.get("summary_lane"));
     const nav=el("nav",undefined,"lc-tools");
     nav.append(link("Visible records",s,stats(null)),link("Close",s,{panel:null,summary_lane:null}));
-    panel.append(nav,el("strong",`${lane?.label??"All visible lanes"} · ${lane?.visible??data.visible} records`),
-      el("h3","Top statements"));
+    panel.append(nav,el("strong",`${lane?.label??"All visible lanes"} · ${lane?.visible??data.visible} records`));
+    const numeric=data.summary.numeric;
+    if(numeric){
+      panel.append(el("h3",numeric.name),link("Remove measure",s,{measure:null}));
+      if(numeric.occurrences==="0"){
+        panel.append(el("p","No values for this numeric argument in this scope."));
+      }else{
+        const show=n=>BigInt(n).toLocaleString();
+        panel.append(el("p",`${show(numeric.occurrences)} values in ${show(numeric.records)} records`,"meta"),
+          table([["Sum",show(numeric.total)],["Minimum",show(numeric.minimum)],["Maximum",show(numeric.maximum)]]));
+      }
+    }
+    panel.append(el("h3","Top statements"));
     for(const item of data.summary.statements){
       const a=link(`${item.records} · ${item.label||item.statement}`,s,statementFilter(item.statement));
       a.title=item.statement;
@@ -442,6 +454,11 @@ export async function logCanvas(host,s,{signal,get,el,href,link,ts,duration,swit
         const filter=field.slot_owner?{statement,slot:field.field.slice(5),attr:null}:
           {attr:field.name,slot:null,slot_label:null};
         menu.append(link("Filter this value",s,{...predicateChange,...filter,val:field.value}));
+        if(!field.slot_owner && field.declaration?.type==="u64" && field.field?.startsWith("args.")){
+          const lane=r.positions?.length===1?r.positions[0].lane:null;
+          menu.append(link(`Measure ${field.name} in ${lane?"this lane":"visible records"}`,s,
+            {...stats(lane),measure:field.name}));
+        }
       }
       if(!field.slot_owner)menu.append(
         link(`Highlight ${field.name} across lanes`,s,{highlight:null,highlight_attr:field.name}),

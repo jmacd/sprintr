@@ -415,8 +415,8 @@ async fn untraced_object_counts_are_distinct_before_paging() {
             for _ in 0..791 {
                 info!("metadata");
             }
-            for _ in 0..8 {
-                info!("returned {} bytes", bytes = 81_u64);
+            for n in [364_u64, 364, 364, 364, 200, 150, 136, 81] {
+                info!("returned {} bytes", bytes = n);
             }
         });
         info!("cached 2.parquet");
@@ -444,8 +444,9 @@ async fn untraced_object_counts_are_distinct_before_paging() {
         .unwrap();
     assert_eq!(expanded["displayed"], "799");
     seed["attr"] = json!("canvas.bytes");
-    seed["val"] = json!("i:81");
     assert_eq!(query(seed.clone()).await.unwrap()["matched"], "8");
+    seed["val"] = json!("i:81");
+    assert_eq!(query(seed.clone()).await.unwrap()["matched"], "1");
     seed["val"] = json!("s:81");
     assert_eq!(query(seed).await.unwrap()["matched"], "0");
 
@@ -476,6 +477,7 @@ async fn untraced_object_counts_are_distinct_before_paging() {
     let by_role = window(json!({"group":"role","by":"canvas.held","summary":true}))
         .await
         .unwrap();
+    assert!(by_role["summary"]["numeric"].is_null());
     assert_eq!(by_role["lane_count"], 2);
     assert_eq!(by_role["visible"], db.total.to_string());
     let lane = by_role["lanes"]
@@ -495,13 +497,26 @@ async fn untraced_object_counts_are_distinct_before_paging() {
     assert_eq!(top["records"], "799");
     assert_eq!(top["definitions"], "1");
     let single = window(json!({"group":"role","by":"canvas.held","summary":true,
-        "summary_lane":lane["lane"],"pin":lane["lane"]}))
+        "summary_lane":lane["lane"],"pin":lane["lane"],"measure":"canvas.bytes"}))
     .await
     .unwrap();
     assert_eq!(single["lanes"][0]["pinned"], true);
     assert_eq!(single["summary"]["statements"][0]["records"], "791");
     assert_eq!(single["summary"]["statements"][1]["records"], "8");
     assert_eq!(single["summary"]["entities"][0]["definitions"], "0");
+    assert_eq!(
+        single["summary"]["numeric"],
+        json!({
+            "name":"canvas.bytes","records":"8","occurrences":"8","total":"2023",
+            "minimum":"81","maximum":"364"
+        })
+    );
+    let missing = window(json!({"group":"role","by":"canvas.held","summary":true,
+        "summary_lane":"missing","measure":"canvas.bytes"}))
+    .await
+    .unwrap();
+    assert_eq!(missing["summary"]["numeric"]["occurrences"], "0");
+    assert!(missing["summary"]["numeric"]["total"].is_null());
     let filtered = window(
         json!({"group":"role","by":"canvas.held","summary":true,"highlight":object,
         "statement":single["summary"]["statements"][1]["statement"]}),
@@ -566,13 +581,16 @@ async fn multiple_values_place_one_record_in_two_lanes_with_lane_local_deltas() 
 
     let relative = canvas(
         json!({"group":"role","by":"canvas.bytes","relative":true,"summary":true,
-        "focus":both,"focus_ns":2000,"from_ns":1,"to_ns":2001}),
+        "focus":both,"focus_ns":2000,"from_ns":1,"to_ns":2001,"measure":"canvas.bytes"}),
     )
     .await
     .unwrap();
     assert_eq!(relative["visible"], "1");
     assert_eq!(relative["placements"], "2");
     assert_eq!(relative["summary"]["statements"][0]["records"], "1");
+    assert_eq!(relative["summary"]["numeric"]["records"], "1");
+    assert_eq!(relative["summary"]["numeric"]["occurrences"], "2");
+    assert_eq!(relative["summary"]["numeric"]["total"], "16");
     let copies = relative["rows"].as_array().unwrap();
     assert_eq!(copies.len(), 2);
     for (copy, time) in copies.iter().zip(["1000", "2000"]) {
@@ -583,6 +601,27 @@ async fn multiple_values_place_one_record_in_two_lanes_with_lane_local_deltas() 
         assert_eq!(copy["positions"].as_array().unwrap().len(), 1);
         assert_eq!(copy["fields"], r["fields"]);
     }
+}
+
+#[tokio::test]
+async fn numeric_summary_keeps_integer_precision_and_excludes_unbound_slots() {
+    let (_dir, db, ()) = recording(1_000, || {
+        let max = i64::MAX as u64;
+        info!("returned {} bytes", bytes = max);
+        info!("returned {} bytes", bytes = max);
+        info!("unrelated {max:x}");
+    })
+    .await;
+    let window = |params| db.canvas_window(serde_json::from_value(params).unwrap());
+    let data = window(json!({"summary":true,"measure":"canvas.bytes","bins":1}))
+        .await
+        .unwrap();
+    assert_eq!(data["summary"]["numeric"]["total"], "18446744073709551614");
+    assert_eq!(data["summary"]["numeric"]["occurrences"], "2");
+    let unbound = window(json!({"summary":true,"measure":"args.0"}))
+        .await
+        .unwrap();
+    assert_eq!(unbound["summary"]["numeric"]["records"], "0");
 }
 
 fn comparison_input(
