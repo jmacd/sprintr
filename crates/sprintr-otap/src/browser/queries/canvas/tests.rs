@@ -98,7 +98,7 @@ fn addresses(data: &Value) -> BTreeSet<GlobalRecordRef> {
 #[tokio::test]
 async fn lock_uses_publications_and_participating_traces() {
     let (_dir, db, (lock, missing, request, a1, a2, a3, b1, b2, b3)) = recording(1_000_000, || {
-        let publish = || resource.publish(GUID, json!({"caption":"L"})).unwrap();
+        let publish = || resource.publish(GUID, json!({"display.name":"L"})).unwrap();
         let lock = span!("registration only").in_scope(publish);
         let other = publish();
         span!("unrelated").in_scope(|| held.context(&other).unwrap().in_scope(|| info!("C0")));
@@ -289,6 +289,85 @@ async fn lock_uses_publications_and_participating_traces() {
         request.origin.to_string()
     );
     assert_eq!(scope["chain"][1]["name"], "query");
+    let canvas = |params| db.canvas_window(serde_json::from_value(params).unwrap());
+    let traces = canvas(
+        json!({"subject":target,"mode":"interacting","group":"trace",
+        "focus":b1,"summary":true}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(addresses(&traces), addresses(&both));
+    assert_eq!(traces["matched"], "5");
+    assert_eq!(traces["lane_count"], 2);
+    assert_eq!(traces["summary"]["entities"][0]["records"], "5");
+    let query_work = traces["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["address"] == a2.to_string())
+        .unwrap();
+    assert_eq!(query_work["matched"], false);
+    assert_eq!(query_work["positions"].as_array().unwrap().len(), 1);
+    let waiter_only = canvas(
+        json!({"subject":target,"mode":"expand","role":"canvas.contested",
+        "group":"trace","focus":b1}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(addresses(&waiter_only), addresses(&waiting));
+    let scoped = canvas(
+        json!({"subject":target,"mode":"interacting","group":"trace",
+        "scope_trace":waiter["trace_id"],"bins":1}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(scoped["displayed"], "5");
+    assert_eq!(scoped["overview"]["bins"][0]["highlighted"], "3");
+    let highlighted = canvas(json!({"highlight":target,"group":"trace","summary":true}))
+        .await
+        .unwrap();
+    assert_eq!(highlighted["displayed"], db.total.to_string());
+    assert!(
+        highlighted["lanes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l["label"] == "No trace")
+    );
+    let later = canvas(json!({"group":"trace","lane_offset":3}))
+        .await
+        .unwrap();
+    assert_eq!(later["lane_count"], highlighted["lane_count"]);
+    assert!(addresses(&later).is_disjoint(&addresses(&highlighted)));
+    assert_eq!(
+        addresses(&later).len() + addresses(&highlighted).len(),
+        db.total as usize
+    );
+    let marked = canvas(json!({"highlight":target,"focus":b1}))
+        .await
+        .unwrap();
+    let wait_row = marked["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["address"] == b1.to_string())
+        .unwrap();
+    assert_eq!(
+        wait_row["marked_fields"],
+        json!(["context.canvas.contested", "context.canvas.observed"])
+    );
+    let repeated = canvas(json!({"group":"role","by":"canvas.previous","focus":b2}))
+        .await
+        .unwrap();
+    assert_eq!(repeated["placements"], repeated["visible"]);
+    assert_eq!(repeated["lane_count"], 3);
+    assert!(
+        repeated["lanes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l["label"] == "Missing")
+    );
     let dangling = query(json!({"mode":"virtual","target":missing.to_string()}))
         .await
         .unwrap();
@@ -301,7 +380,9 @@ async fn lock_uses_publications_and_participating_traces() {
 async fn untraced_object_counts_are_distinct_before_paging() {
     // The entire recording shares a timestamp, including the page boundary.
     let (_dir, db, object) = recording(0, || {
-        let object = resource.publish(GUID, json!({"path":"2.parquet"})).unwrap();
+        let object = resource
+            .publish(GUID, json!({"display.name":"2.parquet"}))
+            .unwrap();
         held.context(&object).unwrap().in_scope(|| {
             for _ in 0..791 {
                 info!("metadata");
@@ -364,6 +445,96 @@ async fn untraced_object_counts_are_distinct_before_paging() {
     assert_eq!(bins[0]["n"], start["visible"]);
     assert_eq!(bins[0]["selected"], 1);
     assert!(fit["rows"].as_array().unwrap().is_empty());
+    let by_role = window(json!({"group":"role","by":"canvas.held","summary":true}))
+        .await
+        .unwrap();
+    assert_eq!(by_role["lane_count"], 2);
+    assert_eq!(by_role["visible"], db.total.to_string());
+    let lane = by_role["lanes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["target"] == object)
+        .unwrap();
+    assert_eq!(lane["visible"], "799");
+    assert!(lane["label"].as_str().unwrap().starts_with("2.parquet"));
+    let searched = window(json!({"group":"role","by":"canvas.held","lane_search":"2.parquet"}))
+        .await
+        .unwrap();
+    assert_eq!(searched["visible"], "799");
+    assert_eq!(searched["displayed"], db.total.to_string());
+    let top = &by_role["summary"]["entities"][0];
+    assert_eq!(top["records"], "799");
+    assert_eq!(top["definitions"], "1");
+    let single = window(json!({"group":"role","by":"canvas.held","summary":true,
+        "summary_lane":lane["lane"],"pin":lane["lane"]}))
+    .await
+    .unwrap();
+    assert_eq!(single["lanes"][0]["pinned"], true);
+    assert_eq!(single["summary"]["statements"][0]["records"], "791");
+    assert_eq!(single["summary"]["statements"][1]["records"], "8");
+    assert_eq!(single["summary"]["entities"][0]["definitions"], "0");
+    let filtered = window(
+        json!({"group":"role","by":"canvas.held","summary":true,"highlight":object,
+        "statement":single["summary"]["statements"][1]["statement"]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(filtered["visible"], "8");
+    assert_eq!(filtered["summary"]["entities"][0]["records"], "8");
+    let no_trace = window(json!({"group":"trace","mode":"interacting","subject":object}))
+        .await
+        .unwrap();
+    assert_eq!(no_trace["lanes"][0]["label"], "No trace");
+    assert_eq!(no_trace["displayed"], "799");
+}
+
+#[tokio::test]
+async fn multiple_values_place_one_record_in_two_lanes_with_lane_local_deltas() {
+    let (_dir, db, (first, both)) = recording(1000, || {
+        let first = address(context!("{} bytes", bytes = 7_u64));
+        info!("{} bytes", bytes = 9_u64);
+        let both = address(context!("from {} to {}", bytes = 7_u64, bytes = 9_u64));
+        (first, both)
+    })
+    .await;
+    let canvas = |params| db.canvas_window(serde_json::from_value(params).unwrap());
+    let data = canvas(json!({"group":"role","by":"canvas.bytes","summary":true,"focus":both}))
+        .await
+        .unwrap();
+    let rows = data["rows"].as_array().unwrap();
+    let r = rows
+        .iter()
+        .find(|r| r["address"] == both.to_string())
+        .unwrap();
+    assert_eq!(data["placements"], (db.total + 1).to_string());
+    assert_eq!(data["visible"], db.total.to_string());
+    let positions = r["positions"].as_array().unwrap();
+    assert_eq!(positions.len(), 2);
+    let seven = positions.iter().find(|p| p["lane"] == "i:7").unwrap();
+    assert_eq!(
+        seven["previous_ns"],
+        rows.iter()
+            .find(|r| r["address"] == first.to_string())
+            .unwrap()["time_ns"]
+    );
+    assert_ne!(positions[0]["previous_ns"], positions[1]["previous_ns"]);
+    let ranked = data["summary"]["statements"].as_array().unwrap();
+    assert_eq!(
+        ranked
+            .iter()
+            .map(|r| r["records"].as_str().unwrap().parse::<i64>().unwrap())
+            .sum::<i64>(),
+        db.total
+    );
+    let t = r["time_ns"].as_str().unwrap().parse::<u64>().unwrap();
+    let slice = canvas(json!({"group":"role","by":"canvas.bytes","summary":true,
+        "from_ns":t,"to_ns":t+1}))
+    .await
+    .unwrap();
+    assert_eq!(slice["visible"], "1");
+    assert_eq!(slice["placements"], "2");
+    assert_eq!(slice["summary"]["statements"][0]["records"], "1");
 }
 
 #[tokio::test]

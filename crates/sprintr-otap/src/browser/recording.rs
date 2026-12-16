@@ -90,6 +90,7 @@ impl Recording {
         ));
         for (name, fields) in [
             ("sprintr_ref", &["$ref"][..]),
+            ("sprintr_display_name", &["display.name"]),
             ("sprintr_format", &["msg"]),
             ("sprintr_kind", &["attrs", "log.kind"]),
             ("sprintr_target", &["source", "target"]),
@@ -129,6 +130,7 @@ impl Recording {
                                 out.append_value(n.to_string())
                             }
                             None => out.append_null(),
+                            Some(_) if name == "sprintr_display_name" => out.append_null(),
                             _ => {
                                 return Err(DataFusionError::Execution(
                                     "expected text in sprintr CBOR field".into(),
@@ -323,6 +325,7 @@ impl Recording {
             ));
         }
         self.materialize("definitions", "SELECT r.guid,a.key AS field,r.address AS origin,
+            CASE WHEN NOT starts_with(a.key,'defs.log.') THEN substr(sprintr_display_name(a.raw),1,128) END AS display_name,
             CASE WHEN starts_with(a.key,'defs.log.statement:') THEN sprintr_format(a.raw) END AS template,
             CASE WHEN starts_with(a.key,'defs.log.statement:') THEN sprintr_kind(a.raw) END AS kind,
             CASE WHEN starts_with(a.key,'defs.log.statement:') THEN sprintr_target(a.raw) END AS target,
@@ -350,7 +353,7 @@ impl Recording {
         .await?;
         self.materialize(
             "refs",
-            "SELECT r.address AS source,x.field,x.target,x.definition,
+            "SELECT r.address AS source,x.field,x.target,x.definition,d.display_name,
                 CASE WHEN x.definition IS NULL THEN x.target ELSE d.origin END AS target_record
               FROM ref_rows x JOIN records r ON x.part=r.part AND x.rid=r.rid
               LEFT JOIN definitions d

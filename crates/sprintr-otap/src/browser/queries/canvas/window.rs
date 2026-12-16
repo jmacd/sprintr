@@ -22,31 +22,40 @@ impl Recording {
             .map(str::parse::<GlobalRecordRef>)
             .transpose()
             .map_err(|_| invalid("invalid selected record"))?;
-        let mut bind = Bind::default();
-        let filter = q.filter(&mut bind)?;
+        let window = format!("r.ts BETWEEN {lo} AND {}", end - 1);
+        let population = self.canvas_lanes(&q, &window).await?;
+        let sql = &population.sql;
+        let mut bind = population.bind.clone();
         let mut stats = bind.clone();
         let address = stats.text(q.focus.as_deref().unwrap_or(""));
-        let window = format!("r.ts BETWEEN {lo} AND {}", end - 1);
         let counts = self
             .rows(
                 &format!(
-                    "SELECT count(*) AS n,min(r.ts) AS first_ns,max(r.ts) AS last_ns,
+                    "{sql} SELECT count(*) AS n,min(r.ts) AS first_ns,max(r.ts) AS last_ns,
+             count(*) FILTER (WHERE matched) AS matched,
              count(*) FILTER (WHERE {window}) AS visible,
+             coalesce(sum(placements) FILTER (WHERE {window}),0) AS placements,
              min(r.ts) FILTER (WHERE r.address={address} AND {window}) AS selected_ns
-             FROM records r WHERE {filter}"
+             FROM active r"
                 ),
                 stats.0.clone(),
             )
             .await?;
         let count = &counts[0];
+        let totals = population.totals.as_ref().unwrap_or(count);
         let selected = count["selected_ns"].as_u64();
         let mut data = json!({
-            "total":self.total.to_string(),"matched":integer(count,"n")?.to_string(),
+            "total":self.total.to_string(),"matched":integer(totals,"matched")?.to_string(),
+            "displayed":integer(totals,"n")?.to_string(),"placements":integer(count,"placements")?.to_string(),
+            "lanes":population.lanes,"lane_count":population.total,
             "visible":integer(count,"visible")?.to_string(),"origin_ns":self.first_ns.to_string(),
             "outside":focus.is_some() && selected.is_none(),"rows":[]
         });
         if count["visible"] == 0 {
             return Ok(data);
+        }
+        if q.summary.unwrap_or(false) {
+            data["summary"] = self.canvas_summary(&q, &population, &window).await?;
         }
         if let Some(n) = q.bins {
             let start = q.from_ns.unwrap_or(integer(count, "first_ns")? as u64);
@@ -61,9 +70,11 @@ impl Recording {
             let bins = self
                 .rows(
                     &format!(
-                "SELECT cast({bucket} AS VARCHAR) AS start_ns,cast(count(*) AS VARCHAR) AS n,
-                 count(*) FILTER (WHERE r.address={address}) AS selected
-                 FROM records r WHERE {filter} AND {window} GROUP BY {bucket} LIMIT {n}"),
+                "{sql} SELECT cast({bucket} AS VARCHAR) AS start_ns,cast(count(*) AS VARCHAR) AS n,
+                 count(*) FILTER (WHERE r.address={address}) AS selected,
+                 cast(count(*) FILTER (WHERE uses>0 OR defined) AS VARCHAR) AS highlighted,
+                 cast(count(*) FILTER (WHERE matched) AS VARCHAR) AS matched
+                 FROM active r WHERE {window} GROUP BY {bucket} LIMIT {n}"),
                     stats.0,
                 )
                 .await?;
@@ -82,12 +93,13 @@ impl Recording {
         });
         let page = |seek: String, order: &str, limit: usize| {
             format!(
-            "SELECT r.part,r.rid,r.address,r.guid,cast(r.ts AS VARCHAR) AS time_ns,r.ts>={lo} AS inside,
+            "{sql} SELECT r.part,r.rid,r.address,r.guid,cast(r.ts AS VARCHAR) AS time_ns,r.ts>={lo} AS inside,
+             r.matched,r.defined,r.uses,r.marked_fields,
              cast(r.tid AS VARCHAR) AS thread,cast(r.seq AS VARCHAR) AS seq,cast(r.stmt AS VARCHAR) AS stmt,
              r.logger,r.trace_id,r.span_id,s.kind,s.source_file,s.source_line,s.origin AS statement_origin,
              substr(s.template,1,4096) AS template,length(s.template)>4096 AS template_shortened,
              c.name AS span_name,c.parent,c.start_record,c.end_record,cast(c.duration_ns AS VARCHAR) AS duration_ns
-             FROM (SELECT * FROM records r WHERE {filter} AND ({seek})
+             FROM (SELECT * FROM active r WHERE {seek}
                    ORDER BY r.ts {order},r.address {order} LIMIT {limit}) r
              LEFT JOIN statements s ON r.guid=s.guid AND s.field=concat('defs.log.statement:',cast(r.stmt AS VARCHAR))
              LEFT JOIN chart_endpoints c ON r.trace_id=c.trace_id AND r.span_id=c.span_id
@@ -133,6 +145,7 @@ impl Recording {
         }
         self.format_messages(&mut rows, true).await?;
         self.canvas_fields(&mut rows).await?;
+        self.canvas_positions(&population, &mut rows).await?;
         data["rows"] = Value::Array(rows);
         Ok(data)
     }
@@ -158,8 +171,8 @@ impl Recording {
         let slots = slots.join(",");
         let fields = self.rows(&format!(
             "SELECT * FROM (
-                SELECT v.address,v.field,v.name,v.label,v.shortened,x.target,
-                    substr(x.definition,6) AS entity_key,x.target_name,t.address AS origin,
+                SELECT v.address,v.field,v.name,v.label,v.shortened,v.value,v.slot_owner,x.target,
+                    substr(x.definition,6) AS entity_key,coalesce(x.target_name,x.display_name) AS target_name,t.address AS origin,
                     CASE WHEN length(d.declaration)<=4096 THEN d.declaration END AS declaration,
                     row_number() OVER (PARTITION BY v.address ORDER BY v.field NULLS LAST,v.name) AS pos
                 FROM attribute_values v JOIN records r ON r.address=v.address

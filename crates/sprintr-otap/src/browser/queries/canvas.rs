@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use sprintr_prototype::GlobalEntityRef;
 use std::io;
 
+mod lanes;
 #[cfg(all(test, feature = "recording"))]
 mod tests;
 mod window;
@@ -18,9 +19,10 @@ pub(crate) struct Occurrences {
     offset: u32,
 }
 
-#[derive(Deserialize, PartialEq)]
+#[derive(Clone, Copy, Default, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
-enum Mode {
+pub(super) enum Mode {
+    #[default]
     Highlight,
     Uses,
     Virtual,
@@ -46,11 +48,8 @@ pub(crate) struct CanvasQuery {
     after_address: Option<GlobalRecordRef>,
 }
 
-impl CanvasQuery {
-    fn scope(&self, b: &mut Bind) -> io::Result<String> {
-        if self.from_ns.zip(self.to_ns).is_some_and(|(a, b)| a >= b) {
-            return Err(invalid("expected a nonempty half-open search scope"));
-        }
+impl Selection {
+    fn canvas_scope_filter(&self, b: &mut Bind) -> io::Result<String> {
         let mut clauses = vec!["true".to_owned()];
         if let Some(guid) = &self.scope_guid {
             if !crate::trace_map::hex_id(guid, 32) {
@@ -63,12 +62,6 @@ impl CanvasQuery {
                 "r.trace_id={}",
                 b.text(crate::trace_map::trace_id(trace)?)
             ));
-        }
-        if let Some(t) = self.from_ns {
-            clauses.push(format!("r.ts>={}", b.number(t)));
-        }
-        if let Some(t) = self.to_ns {
-            clauses.push(format!("r.ts<{}", b.number(t)));
         }
         Ok(clauses.join(" AND "))
     }
@@ -121,7 +114,7 @@ impl Recording {
 
     // Resolve the exact publication before comparing logical identities.
     // A dangling reference can only select other uses of that exact target.
-    async fn canvas_subject(&self, target: &str, b: &mut Bind) -> io::Result<(String, bool)> {
+    async fn canvas_subject(&self, target: &str) -> io::Result<(String, bool)> {
         let (origin, field) = if target.contains("/defs/") {
             let entity = target
                 .parse::<GlobalEntityRef>()
@@ -134,38 +127,45 @@ impl Recording {
             (record, "log.record".to_owned())
         };
         let publication = self.rows(
-            "SELECT scope,entity_key FROM canvas_entities WHERE defined AND address=$1 AND field=$2 LIMIT 1",
+            "SELECT entity_id FROM canvas_entities WHERE defined AND address=$1 AND field=$2 LIMIT 1",
             vec![origin.to_string().into(),field.into()],
         ).await?;
         let Some(row) = publication.first() else {
-            return Ok((format!("NOT resolved AND target={}", b.text(target)), false));
+            return Ok((format!("u:{target}"), false));
         };
-        let scope = match row["scope"].as_str() {
-            Some(guid) => format!("scope={}", b.text(guid)),
-            None => "scope IS NULL".to_owned(),
-        };
-        let key = b.text(super::text(row, "entity_key")?);
-        Ok((format!("resolved AND entity_key={key} AND {scope}"), true))
+        Ok((super::text(row, "entity_id")?.to_owned(), true))
     }
 
-    pub(crate) async fn canvas_records(&self, q: CanvasQuery) -> io::Result<Value> {
-        if q.role.is_some() && !matches!(q.mode, Mode::Uses | Mode::Expand) {
-            return Err(invalid("role requires uses or expand"));
+    async fn canvas_population(
+        &self,
+        q: &Selection,
+        scope: &str,
+        b: &mut Bind,
+    ) -> io::Result<(String, bool)> {
+        if q.role.is_some() && (q.subject.is_none() || !matches!(q.mode, Mode::Uses | Mode::Expand))
+        {
+            return Err(invalid("role requires an entity and uses or expand"));
         }
-        if q.after_time.is_some() != q.after_address.is_some() {
-            return Err(invalid("incomplete canvas cursor"));
+        if q.subject.is_none() && !matches!(q.mode, Mode::Highlight | Mode::Expand) {
+            return Err(invalid("choose an entity for this action"));
         }
-        let mut b = Bind::default();
-        let scope = q.scope(&mut b)?;
         let scope_params = b.0.len();
-        let predicates = Selection {
-            statement: q.statement,
-            attr: q.attr,
-            slot: q.slot,
-            val: q.val,
-            ..Selection::default()
+        let filter = q.filter(b)?;
+        if q.subject.is_none() && q.highlight.is_none() && q.mode == Mode::Highlight {
+            return Ok((format!(
+                "WITH displayed AS (SELECT r.*,true AS matched,false AS defined,0 AS uses,NULL AS marked_fields
+                 FROM records r WHERE {scope} AND {filter})"
+            ),true));
+        }
+        let subject = match &q.subject {
+            Some(target) => Some(self.canvas_subject(target).await?),
+            None => None,
         };
-        let filter = predicates.filter(&mut b)?;
+        let highlight = match &q.highlight {
+            Some(target) => Some(self.canvas_subject(target).await?),
+            None => subject.clone(),
+        };
+        let resolved = subject.as_ref().is_none_or(|s| s.1);
         let (join, eligible) = if b.0.len() == scope_params {
             ("".to_owned(), "true")
         } else {
@@ -181,15 +181,38 @@ impl Recording {
                 "p.address IS NOT NULL",
             )
         };
-        let (subject, resolved) = self.canvas_subject(&q.target, &mut b).await?;
-        let role = match q.role {
-            Some(role) => format!("slot_owner IS NULL AND role={}", b.text(&role)),
+        let role = match &q.role {
+            Some(role) => format!("slot_owner IS NULL AND role={}", b.text(role)),
             None => "true".into(),
         };
-        let seed = match q.mode {
-            Mode::Highlight => "true",
-            Mode::Virtual => "h.address IS NOT NULL",
-            Mode::Uses | Mode::Expand | Mode::Interacting => "coalesce(h.qualifies,false)",
+        let (seed_join, seed_match) = match (&subject, q.mode) {
+            (None, _) | (_, Mode::Highlight) => (String::new(), "true"),
+            (Some(_), Mode::Virtual) if subject == highlight => {
+                (String::new(), "h.address IS NOT NULL")
+            }
+            (Some(_), _) if subject == highlight => (String::new(), "coalesce(h.qualifies,false)"),
+            (Some((key, _)), mode) => {
+                let evidence = if mode == Mode::Virtual {
+                    "(defined OR direct)".to_owned()
+                } else {
+                    format!("direct AND ({role})")
+                };
+                (
+                    format!(
+                        "LEFT JOIN (SELECT DISTINCT address FROM canvas_entities WHERE entity_id={} AND {evidence}) s ON s.address=r.address",
+                        b.text(key)
+                    ),
+                    "s.address IS NOT NULL",
+                )
+            }
+        };
+        let (marks,columns) = match highlight {
+            None => (String::new(),"false AS defined,0 AS uses,NULL AS marked_fields"),
+            Some((key,_)) => (format!(
+                "LEFT JOIN (SELECT address,bool_or(defined) AS defined,count(*) FILTER (WHERE direct) AS uses,
+                   bool_or(direct AND ({role})) AS qualifies,array_agg(field ORDER BY field) AS marked_fields FROM canvas_entities
+                   WHERE (defined OR direct) AND entity_id={} GROUP BY address) h ON h.address=r.address",b.text(&key)),
+                "coalesce(h.defined,false) AS defined,coalesce(h.uses,0) AS uses,h.marked_fields")
         };
         let display = match q.mode {
             Mode::Expand | Mode::Interacting => {
@@ -200,16 +223,42 @@ impl Recording {
             _ => "SELECT * FROM marked WHERE matched",
         };
         let sql = format!(
-            "WITH hits AS (
-                SELECT address,bool_or(defined) AS defined,count(*) FILTER (WHERE direct) AS uses,
-                       bool_or(direct AND ({role})) AS qualifies
-                FROM canvas_entities WHERE (defined OR direct) AND ({subject}) GROUP BY address
-            ), marked AS (
-                SELECT r.address,r.ts,r.trace_id,r.span_id,coalesce(h.defined,false) AS defined,
-                       coalesce(h.uses,0) AS uses,({eligible}) AND ({seed}) AS matched
-                FROM records r LEFT JOIN hits h ON h.address=r.address {join} WHERE {scope}
+            "WITH marked AS (
+                SELECT r.*, {columns},({eligible}) AND ({seed_match}) AS matched
+                FROM records r {join} {seed_join} {marks} WHERE {scope}
             ), displayed AS ({display})"
         );
+        Ok((sql, resolved))
+    }
+
+    pub(crate) async fn canvas_records(&self, q: CanvasQuery) -> io::Result<Value> {
+        if q.after_time.is_some() != q.after_address.is_some() {
+            return Err(invalid("incomplete canvas cursor"));
+        }
+        if q.from_ns.zip(q.to_ns).is_some_and(|(a, b)| a >= b) {
+            return Err(invalid("expected a nonempty half-open search scope"));
+        }
+        let mut b = Bind::default();
+        let predicates = Selection {
+            scope_guid: q.scope_guid,
+            scope_trace: q.scope_trace,
+            statement: q.statement,
+            attr: q.attr,
+            slot: q.slot,
+            val: q.val,
+            subject: Some(q.target),
+            mode: q.mode,
+            role: q.role,
+            ..Selection::default()
+        };
+        let mut scope = predicates.canvas_scope_filter(&mut b)?;
+        if let Some(t) = q.from_ns {
+            scope.push_str(&format!(" AND r.ts>={}", b.number(t)));
+        }
+        if let Some(t) = q.to_ns {
+            scope.push_str(&format!(" AND r.ts<{}", b.number(t)));
+        }
+        let (sql, resolved) = self.canvas_population(&predicates, &scope, &mut b).await?;
         let totals = self
             .rows(
                 &format!(

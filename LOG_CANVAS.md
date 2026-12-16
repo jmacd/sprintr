@@ -1,6 +1,6 @@
 # sprintr Log Canvas: design and implementation plan
 
-**Status:** Gate 3, [one-lane native prototype](#gate-3-one-lane-native-prototype) for review. Source paths are relative to the sprintr repository root.
+**Status:** Gate 4, [comparing traces and roles](#gate-4-comparing-traces-and-roles) for review. Source paths are relative to the sprintr repository root.
 
 **Goal:** Read a log chronologically, notice a relationship expressed by a sentence or its context, then compare the activities connected by that relationship without losing the explanation for it.
 
@@ -335,4 +335,10 @@ Open a [native recording](README.md#browse-a-recording-larger-than-the-query-mem
 
 `/api/canvas/window` accepts the existing Timeline predicates, optional qualified `focus` and half-open `[from_ns,to_ns)` range. Reading returns up to 32 records around the selected address, including ordered formatting runs, associations and backlinks. `previous_ns` supplies the first delta even when the previous event lies outside the requested range. `previous` and `next` address the adjacent off-page records. `bins=1..128` requests an integer-nanosecond overview instead; counts precede paging. `/api/canvas/scope` follows up to 32 recorded parent links for one trace and span. Stacks and extended field previews load on demand.
 
-**Prototype direction:** Start in one log lane with a shared reading lens, right-aligned time increments and a narrow time gutter. Show missing values explicitly; count distinct records by default; keep trace expansion separate from filtering; defer unlocked scales. The key design question is whether a reader can move from a sentence to a relationship and back to its surrounding work without having to understand the underlying graph layout.
+### Gate 4: comparing traces and roles
+
+Use the [native browser walkthrough](README.md#browse-a-recording-larger-than-the-query-memory-budget) with `recording --locks`. The demo records the lock in context, the active request as a span and the release as an explicit record argument. From the waiter's `recording.contested` association compare the role filter (1 record), expansion of that filter (5), virtual log (6), and interacting traces (5 seed records, 12 displayed including span endpoints).
+
+The window query shares Gate 1 selection semantics. `subject` names the exact seed target, `mode` and `role` choose the matching rule, and `highlight` independently marks an entity without changing the population. `scope_guid` and `scope_trace` apply to discovery and surrounding work together. The camera's `from_ns` and `to_ns` restrict visibility after expansion.
+
+`group=trace` and `group=role&by=NAME` return up to three lanes ordered by first occurrence and identity. `lane_search`, `lane_offset` and `pin` control the horizontal page. `Missing` and `No trace` are explicit lanes. The server computes each placement's previous timestamp across the complete lane before paging. `summary=true` ranks up to eight statements and eight directly used application entities by distinct records in the visible lanes and time range. Use `summary_lane` for one visible lane and `builtins=true` to include native spans and record references. Definition counts are separate.

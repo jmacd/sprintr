@@ -4,6 +4,7 @@
 //! `cargo run --manifest-path crates/sprintr-otap/Cargo.toml --features recording --example recording -- target/demo 100000 512 4096`
 //! (`[--otap] [--target RECORD] NEW_DIRECTORY [SAMPLES [PAYLOAD_BYTES [BATCH_ROWS]]]`).
 //! Use `[--otap] --spans NEW_DIRECTORY [SPANS [BATCH_ROWS]]` for lifecycle records.
+//! Use `[--otap] --locks NEW_DIRECTORY` for the Log Canvas contention walkthrough.
 //! `--otap` also saves self-contained, length-delimited `BatchArrowRecords`
 //! files in `wire/`. E.g., `--otap target/wire-demo 3 64 16` fits the anchor
 //! and all three links in one DFE input batch. No receiver is started.
@@ -44,6 +45,7 @@ const METADATA_ALLOWANCE: usize = 64 << 10;
 struct Options {
     wire: bool,
     spans: bool,
+    locks: bool,
     target: Option<GlobalRecordRef>,
     dest: PathBuf,
     samples: u64,
@@ -52,7 +54,7 @@ struct Options {
 }
 
 fn options() -> io::Result<Options> {
-    const USAGE: &str = "usage: recording [--otap] [--target RECORD] NEW_DIRECTORY [SAMPLES [PAYLOAD_BYTES [BATCH_ROWS]]] | [--otap] --spans NEW_DIRECTORY [SPANS [BATCH_ROWS]]";
+    const USAGE: &str = "usage: recording [--otap] [--target RECORD] NEW_DIRECTORY [SAMPLES [PAYLOAD_BYTES [BATCH_ROWS]]] | [--otap] --spans NEW_DIRECTORY [SPANS [BATCH_ROWS]] | [--otap] --locks NEW_DIRECTORY";
     fn number<T: FromStr>(args: &mut env::ArgsOs, default: T) -> io::Result<T> {
         match args.next() {
             None => Ok(default),
@@ -70,10 +72,11 @@ fn options() -> io::Result<Options> {
     let wire = first.as_deref() == Some("--otap".as_ref());
     let mut dest = if wire { args.next() } else { first };
     let spans = dest.as_deref() == Some("--spans".as_ref());
-    if spans {
+    let locks = dest.as_deref() == Some("--locks".as_ref());
+    if spans || locks {
         dest = args.next();
     }
-    let target = if !spans && dest.as_deref() == Some("--target".as_ref()) {
+    let target = if !spans && !locks && dest.as_deref() == Some("--target".as_ref()) {
         let address = args.next().ok_or_else(|| io::Error::other(USAGE))?;
         dest = args.next();
         Some(
@@ -89,6 +92,21 @@ fn options() -> io::Result<Options> {
     let dest = dest
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, USAGE))?
         .into();
+    if locks {
+        if args.next().is_some() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, USAGE));
+        }
+        return Ok(Options {
+            wire,
+            spans,
+            locks,
+            target,
+            dest,
+            samples: 2,
+            payload_bytes: 0,
+            batch_rows: NonZeroU16::new(64).unwrap(),
+        });
+    }
     let samples = number(&mut args, 100_000)?;
     let payload_bytes = if spans { 0 } else { number(&mut args, 512)? };
     let batch_rows = number(&mut args, NonZeroU16::new(4096).unwrap())?;
@@ -104,6 +122,7 @@ fn options() -> io::Result<Options> {
     Ok(Options {
         wire,
         spans,
+        locks,
         target,
         dest,
         samples,
@@ -137,6 +156,50 @@ fn fill_payload(payload: &mut [u8], state: &mut u64) {
             *out = b'!' + (byte & 63);
         }
     }
+}
+
+fn lock_workload(guid: NonZeroU128) -> io::Result<()> {
+    use sprintr_prototype::{entities, span};
+    entities! {
+        /// A process-local lock
+        #[anonymous]
+        lock = "recording.lock";
+    }
+    attributes! {
+        /// Lock acquired or released by the request
+        held: entity(lock) = "recording.held";
+        /// Lock the request is waiting for
+        contested: entity(lock) = "recording.contested";
+        /// The observed release preceding acquisition
+        released: entity(sprintr_prototype::schema::log_record) = "recording.released";
+    }
+    let publish = || lock.publish(guid, serde_json::json!({"display.name":"metadata"}));
+    let shared = span!("registration").in_scope(publish)?;
+    let other = publish()?;
+    let unrelated = held.context(&other)?;
+    span!("unrelated request").in_scope(|| unrelated.in_scope(|| info!("acquired another lock")));
+    let holder = held.context(&shared)?;
+    let waiter = contested.context(&shared)?;
+    let a = span!("request A");
+    a.in_scope(|| holder.in_scope(|| info!("A acquired the lock")));
+    let b = span!("request B");
+    b.in_scope(|| waiter.in_scope(|| info!("B waiting for the lock")));
+    a.in_scope(|| span!("query").in_scope(|| info!("A read metadata")));
+    let release = a.in_scope(|| holder.in_scope(|| context!("A released the lock")));
+    a.end();
+    let record = release
+        .origin()
+        .ok_or_else(|| io::Error::other("release was not accepted"))?;
+    let link = GlobalRecordRef { guid, record };
+    b.in_scope(|| {
+        holder.in_scope(|| {
+            info!("B acquired the lock after {}", released = link);
+            info!("B released the lock");
+        })
+    });
+    b.end();
+    println!("Shared lock: {shared}");
+    Ok(())
 }
 
 // For each group, keep only the current root and its (overlapping) children.
@@ -215,6 +278,17 @@ fn generate(root: &Path, opts: &Options, guid: NonZeroU128) -> io::Result<(u64, 
             .unwrap(),
     );
     logger.start()?;
+    if opts.locks {
+        let before = accepted.get();
+        logger.with_default(|| lock_workload(guid))?;
+        // Five span pairs, two publications and seven observations.
+        if accepted.get() - before != 19 {
+            return Err(io::Error::other("incomplete contention recording"));
+        }
+        logger.flush()?;
+        drop(logger);
+        return Ok((accepted.get(), parts));
+    }
     if opts.spans {
         let before = accepted.get();
         logger.with_default(|| span_workload(opts.samples))?;
@@ -284,7 +358,13 @@ fn main() -> io::Result<()> {
             "{rows} records ({0} {2}), {parts} partitions, guid {guid:032x}: {1}",
             opts.samples,
             opts.dest.display(),
-            if opts.spans { "spans" } else { "samples" }
+            if opts.spans {
+                "spans"
+            } else if opts.locks {
+                "requests"
+            } else {
+                "samples"
+            }
         ),
         Err(e) => {
             if let Err(cleanup) = fs::remove_dir_all(&staging) {

@@ -243,7 +243,7 @@ Counts are distinct matching records. URLs and Back preserve the selection.
 untraced startup records. The first line colors arguments and links record
 references. The second shows recorded associations and the callsite.
 Hover or focus a value for details. The right-hand increment measures time
-since the previous matching record; text determines row height.
+since the previous displayed record in that lane; text determines row height.
 
 Use **Up/Down** to step through records, **Left/Right** to follow the first
 record reference or backlink, or choose a specific link in the header.
@@ -252,6 +252,31 @@ owned by each recorded ancestor. **Stack** loads the selected event's
 callers. **Esc** closes the panel. **Fit** groups the full selection into
 time bins; choose a count to read its records or **Zoom** to subdivide it.
 Use browser Back to return to the previous selection.
+
+To compare two requests that share a lock, use the same binaries and a new
+output directory:
+
+```sh
+"$bin/examples/recording" --locks target/lock-demo-0001
+"$bin/sprintr-serve" target/lock-demo-0001
+```
+
+In **Log Canvas**, select `recording.contested = metadata` on “B waiting
+for the lock”. **Highlight** keeps the whole log. **Filter by
+recording.contested** selects just the waiter; **Expand current matches
+to traces** brings back request B. **Virtual log** gives the five uses and
+the publication. **Show interacting traces → Search loaded traces** starts
+from all direct uses, putting A beside B with the query that ran while B
+waited. Follow the release reference on B's acquisition to see the exact
+predecessor. The registration trace and an unrelated same-caption lock
+stay outside this comparison.
+
+Choose **By trace** or enter a declared name such as `recording.held` in
+**Group**. Each lane has a count, **Pin**, and **Top**. The toolbar's
+**Top** ranks statements and directly used entities across all visible
+lanes and the full time range in view, including records beyond the reading
+page. Choose a statement to filter to that callsite. A record in two lanes
+counts as one visible record and two placements.
 
 The generator takes a **new directory**, sample count, payload bytes per
 sample and maximum rows per batch. Each sample's `text` argument contains

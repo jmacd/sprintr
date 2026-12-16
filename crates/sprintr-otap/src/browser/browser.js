@@ -37,7 +37,8 @@ function pivot(s,key,value) {
 }
 const mapState={pick:null,mark:null,x0:null,x1:null,y0:null,y1:null,layout:null,gz:null,gx:null,gy:null,entity:null,wt0:null,wt1:null,wl0:null,wl1:null,wr0:null,wr1:null};
 const switchView = view => ({...cursor,...mapState,view,chart:null,focus:null,after:null,prefix:null,
-  from_ns:null,to_ns:null,bins:null,panel:null});
+  from_ns:null,to_ns:null,bins:null,panel:null,mode:null,role:null,subject:null,highlight:null,
+  group:null,by:null,lane_offset:null,lane_search:null,pin:null,summary_lane:null,builtins:null,field:null});
 const clearArg = {slot:null,slot_label:null,val:null};
 const slotName=(slot,label)=>label?`${label} (args.${slot})`:`args.${slot}`;
 const waterfallLink = (s,trace,pick,record=null) => link("Trace waterfall",s,{...switchView("waterfall"),chart:trace,pick,mark:record,focus:record});
@@ -285,6 +286,7 @@ async function draw() {
   $("chips").replaceChildren();
   for(const k of filterKeys) if(s.has(k)){
     const remove={...cursor,[k]:null};
+    if(view==="canvas")Object.assign(remove,{lane_offset:null,summary_lane:null});
     if(k==="attr"||k==="slot"||(k==="statement"&&s.has("slot"))){
       Object.assign(remove,clearArg,{facet:"attribute",prefix:null});
     }
@@ -295,7 +297,7 @@ async function draw() {
   $("rows").replaceChildren();$("pages").replaceChildren();$("details").textContent="Select a record.";$("status").textContent="Loading...";
   try{
     if(view==="canvas"){
-      await logCanvas($("rows"),s,{signal,get,el,href,link,ts,duration,switchView,waterfallLink,status:$("status")});
+      await logCanvas($("rows"),s,{signal,get,el,href,link,ts,duration,switchView,waterfallLink,filterKeys,status:$("status")});
       return;
     }
     const render=new Map([["timeline",timeline],["frequency",frequency],["spans",spans],["waterfall",waterfall]]).get(view);
