@@ -1,6 +1,6 @@
 # sprintr Log Canvas: design and implementation plan
 
-**Status:** Gate 1, native selection queries for review. The viewer and recording format are unchanged. Source paths are relative to the sprintr repository root.
+**Status:** Gate 2, [shared reading lens](#gate-2-shared-reading-lens) for review. The viewer and recording format are unchanged. Source paths are relative to the sprintr repository root.
 
 **Goal:** Read a log chronologically, notice a relationship expressed by a sentence or its context, then compare the activities connected by that relationship without losing the explanation for it.
 
@@ -62,45 +62,44 @@ Within a predicate, multiple selected values are alternatives. Separate predicat
 ## 2. Spatial design
 
 ```text
- Timeline   Frequency   [Log Canvas]      Group: Trace    Time: Shared
- Scope: All loaded    Traces containing: [lock L x]    [Matches only] [Fit]
- +--------------------+-----------------------------------------------+
- | +0 ms              | Request A             | Request B             |
- |                    | + handle request      |                       |
- | +2 ms              | | acquired [L]        |                       |
- |                    | | + run query         | + handle request      |
- | +8 ms              | | | read metadata     | | + waiting for [L]   |
- |                    | | | fetch column      | | |                   |
- | +42 ms             | | released [L]        | | |                   |
- | +43 ms             | |                     | | acquired [L]        |
- |                    | + complete            | | process result      |
- +--------------------+-----------------------------------------------+
+ Timeline   Frequency   [Log Canvas]                    Shared lens
+ Predecessor [E23] -> E29 -> Successor [E34]        +2431.670ms elapsed
+ ID    Message                                         Since previous
+ E28   Finish request with status [200]                      +0.022ms  |
+       INFO   request = A                               request.rs:88  |
+ E29   Acquire the [metadata] lock after release [E23]        +0.023ms  *
+       INFO   request = B   held_lock = L                locks.rs:57  |
+ E30   Look up the schema for [2.parquet]                    +0.023ms  |
+       INFO   request = B                             metadata.rs:20  |
 ```
 
-**Y is time, increasing downward.** **X is the chosen grouping dimension.** Start with one lane, including records outside spans. With a single lane there is no horizontal encoding of thread, depth or entity type. A narrow gutter shows span starts, ends, ancestry and overlap inside a lane. Event position is determined by timestamp, not indentation.
+**Start with one log lane, including records outside spans.** Each event takes at least two lines. Content and wrapping determine its height. A long pause takes the same vertical space as a short one. Right-align **Since previous** inside the lane; a narrow time gutter marks distinct instants. Show elapsed time from the origin once for the selection and absolute time on inspection.
+
+The first line is the formatted sentence. Use the normal text color for template literals, a contrasting color and heavier weight for argument values, and underlined links for record references. Brackets in the sketch stand for styling. The second line carries level, context associations and the source location. Hover or focus an association for its role, owner and value details, or the source for the full location and template. Inspection leaves the selection and row layout intact.
+
+**Chronology and recorded relationships answer different questions.** E29 follows E28 by 0.023 ms. The acquisition explicitly names E23 as the release, and E34 refers back to the acquisition. Step up or down to read adjacent records; follow the labeled references and backlinks to investigate predecessors and successors. Only a role with the appropriate application semantics establishes a causal relationship.
+
+Compute the increment from the previous distinct record in the same displayed lane, ordered by `(timestamp_ns, qualified address)`, before clipping, binning or paging. Subtract integer timestamps before formatting. Show a dash at the beginning of the lane and zero for ties. Moving the viewport or expanding a bin preserves the first visible row's increment.
 
 **Lane membership.** Offer trace, span, thread, statement, declared attribute and entity role. A record appears once per distinct matching value; multiple roles or repeated arguments with the same value in that dimension produce one placement. Two different values may place the same record in two lanes; selecting either selects both. Show **Missing** separately from empty strings, zero and unresolved references. Label the missing-trace lane **No trace**.
 
 Order lanes by first occurrence, then stable identity. Keep lane order, widths and origins stable when panning, zooming or highlighting. Filters hide records without silently resetting elapsed time. Offer an explicit refit. Pin and reorder lanes for comparisons. Page high-cardinality dimensions horizontally with searchable lane headers and a visible total, not thousands of squeezed columns. Keep the selected record under the pointer or in view when regrouping, or show **Outside current selection** with a route back.
 
-**Rulers.** Let `t` be an integer timestamp. A lane uses `y = (t - origin - window_start) * pixels_per_ns`. Subtract integer timestamps before converting the difference to a display coordinate. Show the elapsed offset at the top of each visible ruler, elapsed ticks down the lane and absolute time on inspection.
+**Time alignment.** In reading mode, timestamps order the rows and supply their labels. Across lanes, align equal instants by reserving the height needed for the largest group of simultaneous records. Only a separate time overview uses proportional spacing.
 
 | Mode | Origin | Scale and meaning |
 | --- | --- | --- |
-| Shared elapsed (default) | One common origin, initially earliest event in scope | One scale and scroll position. A horizontal line means the same recorded time. |
-| Lane-relative | First event of each lane in the source scope, before match filters | One scale and scroll position. A horizontal line means equal elapsed time, not simultaneity. |
+| Shared elapsed (default) | One common origin, initially earliest event in scope | Shared row anchors and scroll position. A horizontal guide identifies the same recorded time. |
+| Lane-relative | First event of each lane in the source scope, before match filters | Shared row anchors and scroll position. A horizontal guide identifies equal elapsed time, not simultaneity. |
 | Independent (study later) | Per lane | Separate rulers, scales and scroll positions, with an obvious unlocked indicator and relink action. No cross-lane time guide. |
 
 Keep shared or lane-relative origins fixed until an explicit rebase. A future **Align on this statement** could use a selected occurrence as zero, with negative time above it. Require an explicit choice for repeated or missing anchors. Relative clocks remove leading gaps; they do not remove idle periods inside a lane. Shared wall clocks across machines may be skewed. Neither ruler nor display order proves causality.
 
 **Intervals.** Reconstruct spans from the complete recording, not the currently filtered endpoints. Draw only intersections relevant to a visible lane; distinguish an enclosing span from a record that matched. Clip long spans at the viewport with continuation marks. An unmatched, ambiguous or inverted endpoint has no inferred duration. An equal start and end is a valid point. Follow recorded parents, not containment or worker identity. For a grouping that changes during a span, use an enclosing-context guide at the associated events, not a continuous claim that the span held that value.
 
-### Resolve the conflict between a readable log and a faithful clock
+### Read dense runs in place
 
-Keep the recorded time anchors at every zoom. Compare two treatments of congested text before choosing one:
-
-1. **Time rail plus reading panel** (recommended first). Give each event a mark at its exact time. Show formatted text only where it fits. A dense run has a count and time extent; selecting it opens its records in chronological order in the left panel. Zoom into its interval without moving the time anchor.
-2. **Shared reading lens.** Temporarily expand a selected interval in every lane by the same monotone time transform. Mark the altered scale on all rulers. Compare the benefit of reading in place with the risk of losing duration comparisons.
+Use the **shared reading lens**. Expand a group into consecutive message-and-detail rows. Give simultaneous records separate rows at one time mark. Keep the same padding across all records and use the printed increments and span durations for quantitative comparisons.
 
 At overview scale preserve the footprints of real events and spans, including empty gaps. A dense mark is a set, never a representative event. Include matching counts for highlighted entities even when only one occurrence is present. Use readable text at 12 CSS pixels or more, with a stable text size while zoom reveals more rows. When timestamps coincide, zoom cannot separate them: offer a keyboard-navigable list ordered by `(timestamp, qualified address)`. The tie-breaker is for display, not execution order.
 
@@ -116,7 +115,17 @@ row 711  |#| 55 ->  +2431.500      11      ->  +2431.083  [ProjectionExec] at [0
                     +2432.250       5
 ```
 
-All six bins sum to 55. The reader can either drill into the first 13 or open the ordered list of all 55 without changing the time scale. A selected record stays highlighted as the view moves from text back to an aggregate. The aggregate carries its selected-member count, not its caption.
+All six bins sum to 55. The reader can expand the first 13 or read all 55 in place. A selected record stays highlighted as the view moves from text back to an aggregate. The aggregate carries its selected-member count, not its caption.
+
+### Gate 2: shared reading lens
+
+Open [the interactive sketch](examples/native_browser/density.html) from a local checkout. It uses the six counts and first four timestamps above. The messages, associations, sources, remaining positions and tie are illustrative.
+
+1. **Lock handoff** selects E29. Inspect `metadata` (a string argument), `E23` (a record argument), `held_lock = L` (a context entity) and `locks.rs:57` (the statement). Compare Up (E28) with Left (E23). From E29, Right follows the backlink to E34. Back returns to the acquisition.
+2. **Tied records** selects E06. Down reaches E07 at the same instant, with `+0.000ms`.
+3. **Inspect bins** opens six 250 us groups; **Fit** groups the burst into one mark. Expand either level in place. **Read** restores the full log at the selected record.
+
+**Decision:** Use content-sized rows for reading and following relationships in place. Keep timing in the labels and the narrow gutter.
 
 **Decision checkpoint:** Can the reader recover every event in a burst, compare the two lanes at the same instant and return to the original window without losing the selection?
 
@@ -261,8 +270,8 @@ Keep DataFusion and the existing temporary Parquet indexes. Use one query model 
 ### Requests and limits
 
 1. **Selection and lanes:** return distinct record count, time extent, available dimensions and a page of lane keys, labels, origins and counts. Resolve typed identities server-side. A selector can search all lane values without first fetching them.
-2. **Window:** send visible lane keys, half-open time intervals, display height and selected highlights. Return exact events where legible and time bins for dense runs, plus clipped span guides. Use a common grid in shared mode. Identify a bin by its query and interval; never invent an event address for it.
-3. **Read detail:** page records by `(timestamp_ns, address)`. Batch formatted runs, fetch definitions once per identity/origin, and request stacks or extended values on demand. Keep integer nanoseconds exact across the wire.
+2. **Window:** page the reading view by record order and fit complete rows to the available height. For the overview, send visible lane keys, half-open time intervals, display height and selected highlights. Return time bins and clipped span guides. Use a common grid in shared mode. Identify a bin by its query and interval; never invent an event address for it.
+3. **Read detail:** page records by `(timestamp_ns, address)`. Include the preceding timestamp per lane for the first row's increment, even at a window or page boundary. Batch formatted runs, fetch definitions once per identity/origin, and request stacks or extended values on demand. Keep integer nanoseconds exact across the wire.
 4. **Summaries:** use the same distinct-address selection and window as the marks, before pagination or binning. Return counts and scope with the result. Cap K per request and page the rest.
 
 Tie all responses to the same source and selection revision. Cancel obsolete requests and discard late responses. During a drag, reuse nearby geometry, then refresh detail and summaries after settling. Keep the existing reader's concurrency and spill limits. Surface partial, missing and failed data distinctly. Bound rendered work by **visible lanes times display height plus a bounded detail page**; a dense window must not allocate one SVG element per underlying record or association.
@@ -320,4 +329,4 @@ The [reader](crates/sprintr-otap/src/browser/queries/canvas.rs) exposes two GET 
 
 For the append case, take `target` from a `watertown.io.target` occurrence for `2.parquet`. Compare `mode=uses&role=watertown.io.target` (799), `mode=virtual` (800) and `mode=uses&role=watertown.io.target&attr=watertown.io.bytes_read` (8). The [native fixtures](crates/sprintr-otap/src/browser/queries/canvas/tests.rs) reproduce those populations with tied timestamps and exercise the two-request walkthrough with real span endpoints. The original Watertown recording remains an external review input.
 
-**Recommended decisions for review:** Start in reading mode with shared elapsed time; use a time rail and an ordered burst reader; show missing values explicitly; count distinct records by default; keep trace expansion separate from filtering; defer unlocked scales. The key design question is whether a reader can move from a sentence to a relationship and back to its surrounding work without having to understand the underlying graph layout.
+**Prototype direction:** Start in one log lane with a shared reading lens, right-aligned time increments and a narrow time gutter. Show missing values explicitly; count distinct records by default; keep trace expansion separate from filtering; defer unlocked scales. The key design question is whether a reader can move from a sentence to a relationship and back to its surrounding work without having to understand the underlying graph layout.
