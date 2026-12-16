@@ -1,6 +1,6 @@
 # sprintr Log Canvas: design and implementation plan
 
-**Status:** Proposal for review, 2026-12-15. This is a design study, not a change to the viewer or the recording format. Source paths are relative to the sprintr repository root.
+**Status:** Gate 1, native selection queries for review. The viewer and recording format are unchanged. Source paths are relative to the sprintr repository root.
 
 **Goal:** Read a log chronologically, notice a relationship expressed by a sentence or its context, then compare the activities connected by that relationship without losing the explanation for it.
 
@@ -300,5 +300,24 @@ Each increment should be independently reviewable. The first implementation is a
 | 7 | Evaluate independent scales, statement anchors, optional summaries and whether to retire any older view. | Adopt each only when a concrete investigation is better than with the simpler controls. |
 
 **First prototype stops after 3.** Before writing it, review the lock walkthrough and the density sketches. Use the existing native browser fixtures for CI coverage: exact references, repeated role occurrences, malformed or missing targets, incomplete intervals, tied timestamps, empty windows, paging boundaries and equality of exact versus aggregated counts. Check small and spill-limited recordings. Review keyboard access, rapid zoom, resize and saved-state recovery using a strictly headless browser. Leave execution of tests and benchmarks to CI.
+
+### Gate 1: native query contract
+
+The [reader](crates/sprintr-otap/src/browser/queries/canvas.rs) exposes two GET requests on the existing `sprintr-serve` loopback address. URL-encode addresses, including the leading `#`.
+
+* `/api/canvas/occurrences?address=...` lists one record's [associations](crates/sprintr-otap/src/browser/canvas_entities.sql) and scalar values. `source`, `field`, `role` and `slot_owner` preserve where each came from. `entity_key` and optional execution `scope` identify the entity; `origin` locates the publication. A missing reference keeps its exact `target` with `resolved=false`. Advance `offset` by the number of rows received while `more` is true.
+* `/api/canvas/records?target=...&mode=...` accepts a qualified record or definition target. `matched` and `displayed` count distinct addresses before paging. Each row reports whether it matched, whether it defined the subject, and how many direct occurrences it carries (`uses`). For the next page, pass the last row's `time_ns` and `address` as `after_time` and `after_address`.
+
+| Mode | Seed | Display |
+| --- | --- | --- |
+| `highlight` | Current predicates | All seed records, with publication and use marks |
+| `uses` | Direct mentions, optionally restricted to `role` | Seed records |
+| `virtual` | Direct mentions or definitions | Seed records |
+| `expand` | Same as `uses`, retaining `role` and other predicates | Participating traces plus untraced seed records |
+| `interacting` | Fresh direct mentions in any role | Participating traces plus untraced seed records |
+
+`scope_guid`, `scope_trace` and the half-open absolute nanosecond range `[from_ns,to_ns)` restrict discovery and display together. Other predicates use Timeline's execution-qualified `statement`, `attr` or statement-local `slot`, and optional typed `val`. `interacting` requires clearing these predicates explicitly. A definition outside the search scope can still resolve a target inside it.
+
+For the append case, take `target` from a `watertown.io.target` occurrence for `2.parquet`. Compare `mode=uses&role=watertown.io.target` (799), `mode=virtual` (800) and `mode=uses&role=watertown.io.target&attr=watertown.io.bytes_read` (8). The [native fixtures](crates/sprintr-otap/src/browser/queries/canvas/tests.rs) reproduce those populations with tied timestamps and exercise the two-request walkthrough with real span endpoints. The original Watertown recording remains an external review input.
 
 **Recommended decisions for review:** Start in reading mode with shared elapsed time; use a time rail and an ordered burst reader; show missing values explicitly; count distinct records by default; keep trace expansion separate from filtering; defer unlocked scales. The key design question is whether a reader can move from a sentence to a relationship and back to its surrounding work without having to understand the underlying graph layout.

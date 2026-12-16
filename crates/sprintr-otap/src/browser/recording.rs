@@ -69,12 +69,18 @@ impl Recording {
                     })?;
                 let mut out = StringBuilder::new();
                 for value in input {
-                    if let Some(value) = value {
+                    let value = value.ok_or_else(|| {
+                        DataFusionError::Execution("missing qualified $ref".into())
+                    })?;
+                    if value.contains("/defs/") {
                         let entity = value
                             .parse::<sprintr_prototype::GlobalEntityRef>()
                             .map_err(|e| DataFusionError::Execution(e.to_string()))?;
                         out.append_value(format!("defs.{}", entity.key));
                     } else {
+                        value
+                            .parse::<sprintr_prototype::GlobalRecordRef>()
+                            .map_err(|e| DataFusionError::Execution(e.to_string()))?;
                         out.append_null();
                     }
                 }
@@ -323,20 +329,20 @@ impl Recording {
         // A small live payload can otherwise retain buffers from hundreds of files.
         self.materialize(
             "ref_rows",
-            "SELECT part,rid,key AS field,sprintr_ref(raw) AS target,
-            starts_with(key,'context.') AS entity FROM attrs WHERE
-            (starts_with(key,'args.') OR starts_with(key,'context.')) AND type=5",
+            "SELECT *,sprintr_entity_field(target) AS definition FROM (
+                SELECT part,rid,key AS field,sprintr_ref(raw) AS target FROM attrs WHERE
+                (starts_with(key,'args.') OR starts_with(key,'context.')) AND type=5
+            ) targets",
         )
         .await?;
         self.materialize(
             "refs",
-            "SELECT r.address AS source,x.field,x.target,
-                CASE WHEN x.entity THEN d.origin ELSE x.target END AS target_record
+            "SELECT r.address AS source,x.field,x.target,x.definition,
+                CASE WHEN x.definition IS NULL THEN x.target ELSE d.origin END AS target_record
               FROM ref_rows x JOIN records r ON x.part=r.part AND x.rid=r.rid
               LEFT JOIN definitions d
-                ON d.origin=split_part(x.target,'/defs/',1)
-                AND d.field=sprintr_entity_field(CASE WHEN x.entity THEN x.target END)
-              WHERE x.target IS NOT NULL ORDER BY x.target,r.address",
+                ON d.origin=split_part(x.target,'/defs/',1) AND d.field=x.definition
+              ORDER BY x.target,r.address",
         )
         .await?;
         self.ctx.deregister_table("ref_rows").map_err(err)?;
@@ -371,12 +377,12 @@ impl Recording {
             .await?;
         // Assign equal long values a single exact token in a spillable sort.
         // Interactive aggregates need only the short token, never the bulk text.
-        self.materialize("attribute_values", "SELECT address,name,slot_owner,arg_label,ty,
+        self.materialize("attribute_values", "SELECT address,name,slot_owner,arg_label,field,ty,
             concat(CASE ty WHEN 1 THEN 's:' WHEN 2 THEN 'i:' ELSE 'r:' END,val) AS value,
             substr(val,1,128) AS label,length(val)>128 AS shortened
             FROM attr_occurrences WHERE length(val)<=256
             UNION ALL
-            SELECT address,name,slot_owner,arg_label,ty,concat('at:',min(occurrence) OVER (PARTITION BY slot_owner,name,ty,val)) AS value,
+            SELECT address,name,slot_owner,arg_label,field,ty,concat('at:',min(occurrence) OVER (PARTITION BY slot_owner,name,ty,val)) AS value,
             substr(val,1,128) AS label,true AS shortened FROM attr_occurrences WHERE length(val)>256").await?;
         self.ctx.deregister_table("attr_occurrences").map_err(err)?;
         std::fs::remove_file(self._scratch.path().join("attr_occurrences.parquet"))?;
@@ -387,6 +393,18 @@ impl Recording {
                 encode(arrow_cast(s.parent_span_id,'Binary'),'hex') AS parent,
                 substr(s.name,1,512) AS name,s.start_time_unix_nano AS t0,s.end_time_unix_nano AS t1,
                 s.duration_ns,s.start_record,s.end_record,s.starts,s.ends FROM otel_spans s").await?;
+        self.materialize(
+            "global_types",
+            "WITH declarations AS (
+                SELECT DISTINCT r.guid,concat(substr(a.key,length('defs.log.relation:')+1),':',encode(a.raw,'hex')) AS declaration
+                FROM attrs a JOIN records r ON r.part=a.part AND r.rid=a.rid
+                WHERE starts_with(a.key,'defs.log.relation:')
+            ), schemas AS (
+                SELECT guid,array_agg(arrow_cast(declaration,'Utf8')) AS entries FROM declarations GROUP BY guid
+            )
+            SELECT guid,unnest(sprintr_global_types(entries)) AS name FROM schemas",
+        ).await?;
+        self.ddl(include_str!("canvas_entities.sql")).await?;
         self.ddl("CREATE VIEW chart_spans AS SELECT * FROM chart_endpoints UNION ALL
             SELECT DISTINCT r.trace_id,r.span_id,NULL,NULL,NULL,NULL,NULL,NULL,NULL,0 AS starts,0 AS ends
             FROM records r LEFT ANTI JOIN span_intervals i ON i.trace_id=r.trace_id AND i.span_id=r.span_id
@@ -398,9 +416,7 @@ impl Recording {
         self.ddl(
             r#"CREATE VIEW named_refs AS SELECT x.*,t.name AS target_name FROM refs x
             LEFT JOIN chart_endpoints t ON t.start_record=x.target_record AND
-            (NOT starts_with(x.field,'context.') OR
-             sprintr_entity_field(CASE WHEN starts_with(x.field,'context.') THEN x.target END)
-                = concat('defs.span:[["',t.trace_id,'"],["',t.span_id,'"]]'))"#,
+            (x.definition IS NULL OR x.definition=concat('defs.span:[["',t.trace_id,'"],["',t.span_id,'"]]'))"#,
         )
         .await?;
         self.materialize(

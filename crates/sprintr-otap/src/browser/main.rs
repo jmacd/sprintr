@@ -90,6 +90,19 @@ async fn detail(State(app): State<App>, Query(q): Query<Details>) -> Reply {
     run(app.clone(), app.recording.detail(q)).await
 }
 
+async fn canvas_records(
+    State(app): State<App>,
+    Query(q): Query<queries::canvas::CanvasQuery>,
+) -> Reply {
+    run(app.clone(), app.recording.canvas_records(q)).await
+}
+async fn canvas_occurrences(
+    State(app): State<App>,
+    Query(q): Query<queries::canvas::Occurrences>,
+) -> Reply {
+    run(app.clone(), app.recording.canvas_occurrences(q)).await
+}
+
 async fn spans(State(app): State<App>, Query(q): Query<Selection>) -> Reply {
     run(app.clone(), app.recording.spans(q)).await
 }
@@ -159,6 +172,8 @@ async fn main() -> io::Result<()> {
             }),
         )
         .route("/api/timeline", get(timeline))
+        .route("/api/canvas/records", get(canvas_records))
+        .route("/api/canvas/occurrences", get(canvas_occurrences))
         .route("/api/frequency", get(frequency))
         .route("/api/spans", get(spans))
         .route("/api/waterfall", get(waterfall))

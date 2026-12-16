@@ -2,7 +2,9 @@
 
 use datafusion::{
     arrow::{
-        array::{Array, BinaryArray, ListBuilder, StringBuilder, StructBuilder},
+        array::{
+            Array, BinaryArray, ListArray, ListBuilder, StringArray, StringBuilder, StructBuilder,
+        },
         datatypes::{DataType, Field, Fields},
     },
     common::DataFusionError,
@@ -10,7 +12,7 @@ use datafusion::{
     prelude::SessionContext,
 };
 use sprintr_prototype::{
-    StatementTemplate,
+    RelationDefinition, StatementTemplate,
     format::{self, Part},
     otap::otap_arg_key,
 };
@@ -22,6 +24,62 @@ use std::{
 /// Read names from the statement, not from example data or from the position
 /// alone: args.0 may have a different role at every callsite.
 pub fn register(ctx: &SessionContext) {
+    let strings = DataType::new_list(DataType::Utf8, true);
+    ctx.register_udf(create_udf(
+        "sprintr_global_types",
+        vec![strings.clone()],
+        strings,
+        Volatility::Immutable,
+        Arc::new(|args| {
+            let arrays = ColumnarValue::values_to_arrays(args)?;
+            let schemas = arrays[0]
+                .as_any()
+                .downcast_ref::<ListArray>()
+                .ok_or_else(|| DataFusionError::Execution("expected relation schemas".into()))?;
+            let mut out = ListBuilder::new(StringBuilder::new());
+            for schema in schemas.iter() {
+                let schema = schema
+                    .ok_or_else(|| DataFusionError::Execution("missing relation schema".into()))?;
+                let entries = schema
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .ok_or_else(|| {
+                        DataFusionError::Execution("expected relation declarations".into())
+                    })?;
+                let mut relations = BTreeMap::new();
+                for entry in entries {
+                    let entry = entry.ok_or_else(|| {
+                        DataFusionError::Execution("missing relation declaration".into())
+                    })?;
+                    // Relation names cannot contain ':'. The rest is the complete CBOR declaration.
+                    let (name, raw) = entry.split_once(':').ok_or_else(|| {
+                        DataFusionError::Execution("missing relation name".into())
+                    })?;
+                    let bytes =
+                        hex::decode(raw).map_err(|e| DataFusionError::Execution(e.to_string()))?;
+                    let def: RelationDefinition = serde_cbor::from_slice(&bytes)
+                        .map_err(|e| DataFusionError::Execution(e.to_string()))?;
+                    def.validate(name)
+                        .map_err(|e| DataFusionError::Execution(e.to_string()))?;
+                    if relations.get(name).is_some_and(|old| old != &def) {
+                        return Err(DataFusionError::Execution(format!(
+                            "conflicting declarations for {name}"
+                        )));
+                    }
+                    relations.insert(name.to_owned(), def);
+                }
+                for name in relations.keys() {
+                    if RelationDefinition::global_identity(name, &relations)
+                        .map_err(|e| DataFusionError::Execution(e.to_string()))?
+                    {
+                        out.values().append_value(name);
+                    }
+                }
+                out.append(true);
+            }
+            Ok(ColumnarValue::Array(Arc::new(out.finish())))
+        }),
+    ));
     let properties = Fields::from(vec![
         Field::new("name", DataType::Utf8, false),
         Field::new("value", DataType::Utf8, false),

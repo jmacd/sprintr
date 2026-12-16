@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+pub(super) mod canvas;
+
 use super::recording::Recording;
 use datafusion::common::ScalarValue;
 use serde::Deserialize;

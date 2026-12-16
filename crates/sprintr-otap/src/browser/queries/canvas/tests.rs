@@ -1,0 +1,304 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use super::*;
+use sprintr_otap::{
+    BatchSink, Logger,
+    recording::{create_tables, write_partition},
+};
+use sprintr_prototype::{
+    Context, attributes, context, entities, info,
+    otap::{LogRow, Sink},
+    span,
+};
+use std::{collections::BTreeSet, num::NonZeroU128};
+
+entities! {
+    /// A shared resource in the canvas fixtures
+    #[anonymous]
+    resource = "canvas.resource";
+}
+attributes! {
+    /// Resource used by this operation
+    held: entity(resource) = "canvas.held";
+    /// Resource blocking the requester
+    contested: entity(resource) = "canvas.contested";
+    /// A second role for the same resource
+    observed: entity(resource) = "canvas.observed";
+    /// A recorded predecessor
+    previous: entity(sprintr_prototype::schema::log_record) = "canvas.previous";
+    /// Bytes returned by this operation
+    bytes: u64 = "canvas.bytes";
+}
+
+const GUID: NonZeroU128 = NonZeroU128::new(17).unwrap();
+
+struct Clock<S> {
+    sink: S,
+    now: i64,
+    step: i64,
+}
+
+impl<S: Sink> Sink for Clock<S> {
+    fn accept(&mut self, mut row: LogRow<'_>) -> io::Result<()> {
+        row.timestamp_ns = self.now;
+        self.sink.accept(row)?;
+        self.now += self.step;
+        Ok(())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.sink.flush()
+    }
+}
+
+async fn recording<T>(step: i64, write: impl FnOnce() -> T) -> (tempfile::TempDir, Recording, T) {
+    let dir = tempfile::tempdir().unwrap();
+    create_tables(dir.path()).unwrap();
+    let budget = (1usize << 20).try_into().unwrap();
+    let sink = BatchSink::new(
+        GUID,
+        "canvas".into(),
+        128u16.try_into().unwrap(),
+        budget,
+        |batch| write_partition(dir.path(), batch),
+    )
+    .unwrap();
+    let mut logger = Logger::new(
+        Clock {
+            sink,
+            now: 1_700_000_000_000_000_001,
+            step,
+        },
+        budget,
+    );
+    logger.start().unwrap();
+    let fixture = logger.with_default(write);
+    logger.flush().unwrap();
+    drop(logger);
+    let db = Recording::open(dir.path(), None, 32 << 20).await.unwrap();
+    (dir, db, fixture)
+}
+
+fn address(cx: Context) -> GlobalRecordRef {
+    GlobalRecordRef {
+        guid: GUID,
+        record: cx.origin().unwrap(),
+    }
+}
+
+fn addresses(data: &Value) -> BTreeSet<GlobalRecordRef> {
+    data["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| serde_json::from_value(row["address"].clone()).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn lock_uses_publications_and_participating_traces() {
+    let (_dir, db, (lock, missing, request, a1, a2, a3, b1, b2, b3)) = recording(1_000_000, || {
+        let publish = || resource.publish(GUID, json!({"caption":"L"})).unwrap();
+        let lock = span!("registration only").in_scope(publish);
+        let other = publish();
+        span!("unrelated").in_scope(|| held.context(&other).unwrap().in_scope(|| info!("C0")));
+        let missing = GlobalEntityRef {
+            origin: other.origin,
+            key: lock.key.clone(),
+        };
+        held.context(&missing)
+            .unwrap()
+            .in_scope(|| info!("missing target"));
+
+        let holder = held.context(&lock).unwrap();
+        let a = span!("request A");
+        let request = a.export(GUID).unwrap();
+        let a1 = a.in_scope(|| holder.in_scope(|| address(context!("acquired"))));
+        let b = span!("request B");
+        let b1 = b.in_scope(|| {
+            let mut cx = Context::current();
+            cx.insert(contested.context(&lock).unwrap());
+            cx.insert(observed.context(&lock).unwrap());
+            cx.insert(held.context(&other).unwrap());
+            cx.in_scope(|| address(context!("waiting; registration {}", previous = lock.origin)))
+        });
+        let a2 = a.in_scope(|| span!("query").in_scope(|| address(context!("read metadata"))));
+        let a3 = a.in_scope(|| holder.in_scope(|| address(context!("released"))));
+        a.end();
+        let b2 = b.in_scope(|| {
+            holder.in_scope(|| {
+                address(context!(
+                    "acquired after {}; observed {}",
+                    previous = a3,
+                    previous = a3
+                ))
+            })
+        });
+        let b3 = b.in_scope(|| holder.in_scope(|| address(context!("released"))));
+        b.end();
+        (lock, missing, request, a1, a2, a3, b1, b2, b3)
+    })
+    .await;
+    let query = |q| db.canvas_records(serde_json::from_value(q).unwrap());
+    let target = lock.to_string();
+    let all = query(json!({"mode":"highlight","target":target}))
+        .await
+        .unwrap();
+    assert_eq!(all["displayed"], db.total.to_string());
+    let rows = all["rows"].as_array().unwrap();
+    assert_eq!(rows.iter().filter(|r| r["uses"] != 0).count(), 5);
+    assert_eq!(rows.iter().filter(|r| r["defined"] == true).count(), 1);
+    let waiter = rows
+        .iter()
+        .find(|r| r["address"] == b1.to_string())
+        .unwrap();
+    assert_eq!(waiter["uses"], 2);
+    let facts = db
+        .canvas_occurrences(serde_json::from_value(json!({"address":b1})).unwrap())
+        .await
+        .unwrap();
+    let occurrences = facts["rows"].as_array().unwrap();
+    let roles: BTreeSet<_> = occurrences
+        .iter()
+        .filter(|r| r["target"] == target)
+        .map(|r| (r["source"].as_str().unwrap(), r["role"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        roles,
+        BTreeSet::from([
+            ("context", "canvas.contested"),
+            ("context", "canvas.observed")
+        ])
+    );
+    assert!(occurrences.iter().any(|r| r["field"] == "args.0"
+        && r["role"] == "canvas.previous"
+        && r["target"] == lock.origin.to_string()));
+    let acquisition = db
+        .canvas_occurrences(serde_json::from_value(json!({"address":a1})).unwrap())
+        .await
+        .unwrap();
+    assert!(
+        acquisition["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["source"] == "native" && r["target"] == request.to_string())
+    );
+    let uses = query(json!({"mode":"uses","role":"canvas.held","target":target}))
+        .await
+        .unwrap();
+    assert_eq!(addresses(&uses), BTreeSet::from([a1, a3, b2, b3]));
+    let wait = json!({"mode":"uses","role":"canvas.contested","target":target});
+    assert_eq!(
+        addresses(&query(wait.clone()).await.unwrap()),
+        BTreeSet::from([b1])
+    );
+    let mut expand = wait;
+    expand["mode"] = json!("expand");
+    let waiting = query(expand).await.unwrap();
+    assert_eq!(waiting["matched"], "1");
+    assert_eq!(waiting["displayed"], "5"); // B1-B3 plus the request endpoints.
+    assert!(
+        waiting["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["trace_id"] == waiter["trace_id"])
+    );
+    let members = query(json!({"mode":"virtual","target":target}))
+        .await
+        .unwrap();
+    assert_eq!(
+        addresses(&members),
+        BTreeSet::from([lock.origin, a1, a3, b1, b2, b3])
+    );
+    let both = query(json!({"mode":"interacting","target":target}))
+        .await
+        .unwrap();
+    assert_eq!(both["matched"], "5");
+    assert_eq!(both["displayed"], "12"); // Six events plus A, B and query endpoints.
+    assert!(addresses(&both).is_superset(&BTreeSet::from([a1, a2, a3, b1, b2, b3])));
+    assert!(!addresses(&both).contains(&lock.origin));
+    let scoped =
+        query(json!({"mode":"interacting","target":target,"scope_trace":waiter["trace_id"]}))
+            .await
+            .unwrap();
+    assert_eq!(addresses(&scoped), addresses(&waiting));
+    let time = waiter["time_ns"].as_str().unwrap().parse::<i64>().unwrap();
+    let slice =
+        query(json!({"mode":"interacting","target":target,"from_ns":time,"to_ns":time+1_000_000}))
+            .await
+            .unwrap();
+    assert_eq!(addresses(&slice), BTreeSet::from([b1]));
+    let parent = query(json!({"mode":"virtual","target":request.to_string()}))
+        .await
+        .unwrap();
+    assert!(addresses(&parent).is_superset(&BTreeSet::from([request.origin, a1, a3])));
+    assert!(!addresses(&parent).contains(&a2));
+    assert!(
+        parent["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["defined"] == true && r["uses"] == 1)
+    );
+    let record = query(json!({"mode":"virtual","target":lock.origin}))
+        .await
+        .unwrap();
+    assert_eq!(addresses(&record), BTreeSet::from([lock.origin, b1]));
+    let release = query(json!({"mode":"uses","target":a3,"role":"canvas.previous"}))
+        .await
+        .unwrap();
+    assert_eq!(addresses(&release), BTreeSet::from([b2]));
+    assert_eq!(release["rows"][0]["uses"], 2);
+    let dangling = query(json!({"mode":"virtual","target":missing.to_string()}))
+        .await
+        .unwrap();
+    assert_eq!(dangling["resolved"], false);
+    assert_eq!(dangling["displayed"], "1");
+    assert!(addresses(&dangling).is_disjoint(&addresses(&members)));
+}
+
+#[tokio::test]
+async fn untraced_object_counts_are_distinct_before_paging() {
+    // The entire recording shares a timestamp, including the page boundary.
+    let (_dir, db, object) = recording(0, || {
+        let object = resource.publish(GUID, json!({"path":"2.parquet"})).unwrap();
+        held.context(&object).unwrap().in_scope(|| {
+            for _ in 0..791 {
+                info!("metadata");
+            }
+            for _ in 0..8 {
+                info!("returned {} bytes", bytes = 81_u64);
+            }
+        });
+        info!("cached 2.parquet");
+        object.to_string()
+    })
+    .await;
+    let query = |q| db.canvas_records(serde_json::from_value(q).unwrap());
+    let mut seed = json!({"target":object,"mode":"uses","role":"canvas.held"});
+    let first = query(seed.clone()).await.unwrap();
+    assert_eq!(first["matched"], "799");
+    assert_eq!(first["more"], true);
+    let last = first["rows"].as_array().unwrap().last().unwrap();
+    let mut next = seed.clone();
+    next["after_time"] = json!(last["time_ns"].as_str().unwrap().parse::<i64>().unwrap());
+    next["after_address"] = last["address"].clone();
+    let second = query(next).await.unwrap();
+    assert_eq!(second["matched"], "799");
+    assert!(addresses(&first).is_disjoint(&addresses(&second)));
+    let members = query(json!({"mode":"virtual","target":object}))
+        .await
+        .unwrap();
+    assert_eq!(members["matched"], "800");
+    let expanded = query(json!({"mode":"interacting","target":object}))
+        .await
+        .unwrap();
+    assert_eq!(expanded["displayed"], "799");
+    seed["attr"] = json!("canvas.bytes");
+    seed["val"] = json!("i:81");
+    assert_eq!(query(seed.clone()).await.unwrap()["matched"], "8");
+    seed["val"] = json!("s:81");
+    assert_eq!(query(seed).await.unwrap()["matched"], "0");
+}
