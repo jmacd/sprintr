@@ -35,7 +35,14 @@ impl Activate for EntityContext {
     }
 }
 
-/// Scope every poll and cancellation to a span or a role binding. Passing a
+impl private::Sealed for crate::Context {}
+impl Activate for crate::Context {
+    fn activate<R>(&self, f: impl FnOnce() -> R) -> R {
+        self.in_scope(f)
+    }
+}
+
+/// Scope every poll and cancellation to a span, context snapshot or role binding. Passing a
 /// `Span` carries its captured context; `SpanOwner` uses the worker's baggage.
 pub trait Instrument: Future + Sized {
     fn instrument<O: Activate>(self, owner: O) -> Instrumented<Self, O> {
@@ -48,8 +55,8 @@ pub trait Instrument: Future + Sized {
 impl<F: Future> Instrument for F {}
 
 pin_project! {
-    /// The span is active only during polling and destruction of the inner
-    /// future. Completion and cancellation both release the sole close right.
+    /// Activate the supplied context only while polling and dropping the
+    /// inner future. A snapshot borrows no close right from the span owner.
     #[must_use = "futures do nothing unless polled"]
     pub struct Instrumented<F, O: Activate> {
         #[pin]

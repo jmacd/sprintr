@@ -33,6 +33,45 @@ fn emit() {
     info!("ready");
 }
 
+#[test]
+fn snapshot_replaces_worker_roles_during_poll_and_cancellation() {
+    use sprintr_prototype::Instrument;
+    use std::task::{Context as TaskContext, Waker};
+
+    struct Cleanup;
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            emit();
+        }
+    }
+    let mut logger = common::started_logger();
+    logger.with_default(|| {
+        let input = session.new(json!({"name": "input"})).unwrap();
+        let snapshot = active.context(&input).unwrap().in_scope(Context::current);
+        let work = async {
+            let _cleanup = Cleanup;
+            emit();
+            std::future::pending::<()>().await;
+        };
+        env.context(&environment::PROD).unwrap().in_scope(|| {
+            let mut future = Box::pin(work.instrument(snapshot));
+            let mut cx = TaskContext::from_waker(Waker::noop());
+            assert!(future.as_mut().poll(&mut cx).is_pending());
+            emit();
+            drop(future);
+            emit();
+        });
+    });
+    let events = common::records(&logger.into_inner());
+    assert_eq!(events.len(), 4);
+    assert_eq!(events[0].context, events[2].context);
+    assert_eq!(events[1].context, events[3].context);
+    assert!(events[0].context.contains_key("request.session"));
+    assert!(!events[0].context.contains_key("deployment.env"));
+    assert!(events[1].context.contains_key("deployment.env"));
+    assert!(!events[1].context.contains_key("request.session"));
+}
+
 /// Scenario: one creation callsite is used both in a role scope and in an
 /// already-addressed context. Guarantees: each result inherits the bindings
 /// but gets its own origin; activation only changes the current bag.
