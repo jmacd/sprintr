@@ -130,7 +130,71 @@ function html(tag,cls,parent,text){
   const e=document.createElement(tag);e.className=cls;if(text!=null)e.textContent=text;parent.append(e);return e;
 }
 
-export async function entityCanvas(host,data,s,{load,geometry,detail,messages,save,open,related,signal}){
+// Join measurements by record address, never by message text, path or timing.
+async function objectReads(host,n,bars,root,measurements,waterfallHref,signal){
+  const note=html("p","meta",host,"Reading byte intervals…"),values=new Map();
+  const keys=["watertown.io.offset","watertown.io.bytes_read","watertown.io.size"];
+  let after="",field="",page;
+  do{
+    page=await measurements(n.reference,after,field,signal);
+    if(signal.aborted)return;
+    for(const r of page.rows){
+      after=r.address;field=r.field;
+      if(!keys.includes(field))continue;
+      if(r.occurrences!==1)throw Error(`Ambiguous ${field} on ${after}`);
+      if(!values.has(after))values.set(after,new Map());
+      values.get(after).set(field,BigInt(r.number));
+    }
+  }while(page.more);
+  const reads=[];
+  for(const {a,b,role} of n.adj){
+    if(b!==n||role!=="watertown.io.target"||!a.r?.span_id)continue;
+    const v=values.get(a.id);
+    if(!v?.has(keys[1]))continue;
+    const [start,len,size]=keys.map(k=>v.get(k));
+    if(start==null||size==null||start<0n||len<0n||start+len>size)throw Error(`Invalid byte interval on ${a.id}`);
+    if(len>0n)reads.push({a,start,len,size});
+  }
+  if(!reads.length){note.textContent="No returned bytes in this trace.";return;}
+  reads.sort((x,y)=>x.a.ts<y.a.ts?-1:x.a.ts>y.a.ts?1:x.a.id.localeCompare(y.a.id));
+  const last=new Map();
+  let lo=reads[0].a.ts,hi=reads.at(-1).a.ts,extent=0n,total=0n;
+  for(const r of reads){
+    const id=r.a.r.span_id,bar=bars.get(id);
+    // Stream chunks end at delivery. Only the first starts at request time.
+    const from=last.get(id)??(bar?.timed?BigInt(bar.lo):r.a.ts);
+    r.from=from<r.a.ts?from:r.a.ts;last.set(id,r.a.ts);
+    if(r.from<lo)lo=r.from;
+    if(r.size>extent)extent=r.size;
+    total+=r.len;
+  }
+  note.textContent=`${last.size} ${last.size===1?"request":"requests"} · ${total.toLocaleString()} logical bytes returned`;
+  const whole=reads.filter(r=>r.len===r.size).length;
+  html("p","meta",host,`Time → · Byte offset ↓ · ${whole} whole (teal), ${reads.length-whole} partial (amber)`);
+  const chart=svg("svg",{class:"object-reads",viewBox:"0 0 320 194",role:"group","aria-label":"Returned byte ranges over time"},host);
+  const ms=t=>`${+(Number(t-root)/1e6).toFixed(3)} ms`;
+  const x=t=>54+254*Number(t-lo)/(Number(hi-lo)||1),y=b=>12+148*Number(b)/Number(extent);
+  svg("rect",{x:54,y:12,width:254,height:148,class:"read-area"},chart);
+  for(const b of [0n,extent]){
+    const label=b<1000000n?b.toString():Number(b).toExponential(1);
+    svg("title",{},svg("text",{x:49,y:y(b)+4,"text-anchor":"end"},chart,label),`${b} bytes`);
+  }
+  svg("text",{x:54,y:181},chart,ms(lo));
+  svg("text",{x:308,y:181,"text-anchor":"end"},chart,ms(hi));
+  const list=html("details","read-links",host);
+  html("summary","",list,"Byte intervals · open in waterfall");
+  for(const {a,from,start,len,size} of reads){
+    const href=waterfallHref(a.r.span_id,a.id);
+    const desc=`${ms(a.ts)} · [${start}, ${start+len}) of ${size} bytes`;
+    const link=svg("a",{href,"aria-label":desc},chart);
+    svg("title",{},link,desc);
+    svg("rect",{x:x(from),y:y(start),width:Math.max(2,x(a.ts)-x(from)),height:Math.max(1,y(start+len)-y(start)),
+      class:len===size?"read-whole":"read-part"},link);
+    html("a","",list,desc).href=href;
+  }
+}
+
+export async function entityCanvas(host,data,s,{load,geometry,detail,messages,measurements,waterfallHref,save,open,related,signal}){
   const panel=html("div","trace-workspace graph-workspace",host),tools=html("div","map-tools",panel);
   const status=html("p","meta",panel,"Reading the selected trace…");
   const stage=html("div","graph-stage",panel),viewport=html("div","trace-scroll",stage);
@@ -220,7 +284,7 @@ export async function entityCanvas(host,data,s,{load,geometry,detail,messages,sa
   inspector.setAttribute("role","region");inspector.setAttribute("aria-label","Selection details");
   html("h3","",inspector,"Selection details");
   const badge=html("p","map-selection",inspector),meta=html("p","meta",inspector);
-  const shortcuts=html("div","graph-actions",inspector),properties=html("div","graph-properties",inspector);
+  const shortcuts=html("div","graph-actions",inspector),reads=html("div","",inspector),properties=html("div","graph-properties",inspector);
   const nav=html("div","graph-nav",inspector);
   const btn=(name,fn)=>{const b=html("button","",tools,name);b.type="button";b.onclick=fn;return b;};
   btn("Whole trace",fit);btn("Zoom out",()=>stepZoom(-1));btn("Zoom in",()=>stepZoom(1));
@@ -240,7 +304,15 @@ export async function entityCanvas(host,data,s,{load,geometry,detail,messages,sa
     entities=html("select","",field);entities.add(new Option("Choose an entity…",""));
     for(const t of appTypes){
       const group=html("optgroup","",entities);group.label=t;
-      for(const n of columns.get(t))if(n.body)group.append(new Option(titleOf(n),n.id));
+      const instances=columns.get(t).filter(n=>n.body),labels=new Set(),duplicates=new Set();
+      for(const n of instances){
+        if(labels.has(titleOf(n)))duplicates.add(titleOf(n));
+        labels.add(titleOf(n));
+      }
+      for(const n of instances){
+        const name=duplicates.has(titleOf(n))?`${n.key} · ${titleOf(n)}`:titleOf(n);
+        group.append(new Option(name,n.id));
+      }
     }
     entities.onchange=()=>pick(nodes.get(entities.value));
   }
@@ -281,7 +353,7 @@ export async function entityCanvas(host,data,s,{load,geometry,detail,messages,sa
   function selection(){
     lookup?.abort();lookup=new AbortController();details=null;
     eventsLink.disabled=!(selected?.r||selected?.origin);
-    nav.replaceChildren();shortcuts.replaceChildren();properties.replaceChildren();meta.textContent="";inspector.scrollTop=0;
+    nav.replaceChildren();shortcuts.replaceChildren();reads.replaceChildren();properties.replaceChildren();meta.textContent="";inspector.scrollTop=0;
     find.textContent=selected?"Zoom to selection":"Zoom to detail";
     if(!selected){badge.textContent="Click a point to zoom in and inspect it.";return;}
     const n=selected, time=n.ts==null?"Time not recorded":`${n.when||"Recorded"}: ${Number(n.ts-root)/1e6} ms relative to ${starts?"the trace root":"the first trace event"}`;
@@ -293,8 +365,14 @@ export async function entityCanvas(host,data,s,{load,geometry,detail,messages,sa
     };
     if(n.reference){
       const b=html("button","",shortcuts,"Related records");b.type="button";b.onclick=()=>{remember();related(n.reference);};
+      if(n.type==="object_store.object"){
+        const abort=AbortSignal.any([signal,lookup.signal]);
+        objectReads(reads,n,bars,root,measurements,waterfallHref,abort).catch(e=>{
+          if(!abort.aborted)reads.textContent=`Could not load byte ranges: ${e.message}`;
+        });
+      }
     }
-    for(const [role,title] of [["captured stack","Show stack"],["statement","Statement"],["type","Type schema"],["watertown.requested_by","Requester"]]){
+    for(const [role,title] of [["captured stack","Show stack"],["statement","Statement"],["type","Type schema"],["watertown.requested_by","Requester"],["watertown.io.request","I/O request"]]){
       const target=n.adj.find(e=>e.a===n&&e.role===role)?.b;
       if(target)shortcut(title,target);
     }

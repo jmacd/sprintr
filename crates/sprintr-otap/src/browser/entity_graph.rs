@@ -17,6 +17,7 @@ pub(super) struct GraphQuery {
     after_field: Option<String>,
     addresses: Option<String>,
     spans: Option<String>,
+    target: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -163,6 +164,12 @@ impl Recording {
             "events"=>("SELECT address,cast(ts AS VARCHAR) AS time_ns,span_id,guid,cast(tid AS VARCHAR) AS thread,
                 cast(stmt AS VARCHAR) AS stmt,cast(stack_id AS VARCHAR) AS stack FROM graph_events
                 WHERE trace_id=$1 AND address>$2 ORDER BY address",false),
+            "measurements"=>("SELECT a.address,a.name AS field,min(a.label) AS number,count(*) AS occurrences
+                FROM attribute_values a JOIN graph_events e ON e.address=a.address
+                WHERE e.trace_id=$1 AND a.ty=2 AND a.slot_owner IS NULL
+                AND a.address IN (SELECT source FROM refs WHERE target=$4 AND target_record IS NOT NULL)
+                AND (a.address>$2 OR (a.address=$2 AND a.name>$3))
+                GROUP BY a.address,a.name ORDER BY a.address,a.name",true),
             "links"=>("SELECT x.source AS address,x.field,x.target,x.target_record,r.guid,cast(t.ts AS VARCHAR) AS target_time,
                 coalesce(b.name,x.field) AS role FROM refs x JOIN graph_events r ON x.source=r.address
                 LEFT JOIN records t ON t.address=x.target_record
@@ -183,6 +190,15 @@ impl Recording {
         let mut args = vec![trace.into(), after.into()];
         if fields {
             args.push(second.into());
+        }
+        if q.layer == "measurements" {
+            let target = q
+                .target
+                .as_deref()
+                .unwrap_or("")
+                .parse::<sprintr_prototype::GlobalEntityRef>()
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            args.push(target.to_string().into());
         }
         let mut rows = self
             .rows(&format!("{sql} LIMIT {}", PAGE + 1), args)

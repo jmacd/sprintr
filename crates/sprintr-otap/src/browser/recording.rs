@@ -485,6 +485,8 @@ mod tests {
         attributes! {
             /// Actual table used by the operation
             uses: entity(fixture_table) = "test.uses_table";
+            /// Number of rows read
+            row_count: u64 = "test.rows";
         }
         let dir = tempfile::tempdir().unwrap();
         create_tables(dir.path()).unwrap();
@@ -510,7 +512,12 @@ mod tests {
             (target, role)
         });
         std::thread::spawn(move || {
-            logger.with_default(|| role.in_scope(|| span!("scan").in_scope(|| info!("read"))));
+            logger.with_default(|| {
+                span!("scan").in_scope(|| {
+                    role.in_scope(|| info!("read {} rows", row_count = 17_u64));
+                    info!("read {} rows", row_count = 99_u64);
+                });
+            });
             logger.flush().unwrap();
         })
         .join()
@@ -529,6 +536,22 @@ mod tests {
                 .iter()
                 .all(|r| r["target_record"] == target.origin.to_string())
         );
+        let trace = db
+            .rows("SELECT trace_id FROM chart_endpoints", vec![])
+            .await
+            .unwrap();
+        let data = db
+            .entity_graph(
+                serde_json::from_value(json!({
+                    "chart":trace[0]["trace_id"],"layer":"measurements","target":target.to_string()
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(data["rows"].as_array().unwrap().len(), 1);
+        assert_eq!(data["rows"][0]["field"], "test.rows");
+        assert_eq!(data["rows"][0]["number"], "17");
     }
 
     #[cfg(feature = "recording")]

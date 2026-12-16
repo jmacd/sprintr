@@ -364,6 +364,14 @@ Use **Application entities** to find recorded instances by type without
 hunting for a dot. An entity's **Related records** opens its definition and
 uses in the selected trace when they share one exact definition reference.
 
+For `object_store.object` selections, the inspector plots returned byte
+intervals over time. It reads declared integer `watertown.io.offset`,
+`watertown.io.bytes_read` and `watertown.io.size` arguments on the same
+record as the `watertown.io.target` reference. Follow a rectangle or the
+interval list to the exact event in the waterfall. The vertical axis starts
+at byte zero and increases downward; teal covers a whole object, amber a
+partial range. Each streamed chunk ends at its delivery event.
+
 The line at zero marks the recorded root start, or the first trace event if
 the root definition is missing. Earlier definitions appear above it in a
 separately scaled time band. Definition time is the earliest publication in

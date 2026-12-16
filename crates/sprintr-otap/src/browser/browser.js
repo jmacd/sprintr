@@ -144,6 +144,8 @@ async function waterfall(s,data,signal) {
       },
       messages:addresses=>get("entity-graph",graphQuery({layer:"messages",addresses:JSON.stringify(addresses)}),signal),
       detail:(address,abort)=>get("record",new URLSearchParams({address}),abort),
+      measurements:(target,after,after_field,abort)=>get("entity-graph",graphQuery({layer:"measurements",target,after,after_field}),abort),
+      waterfallHref:(pick,mark)=>href(new URLSearchParams(),{view:"waterfall",chart:s.get("chart"),pick,mark,focus:mark}),
       save:camera=>{if(!signal.aborted)history.replaceState(history.state,"",href(current(),camera));},
       related:target=>{location.hash=href(new URLSearchParams(),{trace:s.get("chart"),target});},
       open:address=>{location.hash=href(current(),{...switchView(null),focus:address});}

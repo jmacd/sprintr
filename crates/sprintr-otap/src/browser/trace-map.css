@@ -45,6 +45,14 @@
 .graph-inspector .meta { margin:.4rem 0; }
 .graph-actions { display:flex; gap:.3rem; flex-wrap:wrap; margin:.4rem 0; }
 .graph-inspector button { padding:.25rem .45rem; }
+.object-reads { display:block;width:100%;font:13px ui-monospace,monospace;fill:var(--muted); }
+.object-reads .read-area { fill:var(--tint);stroke:var(--line); }
+.object-reads a rect { fill-opacity:.78; }
+.object-reads .read-whole { fill:#39858c; }
+.object-reads .read-part { fill:#d89442; }
+.object-reads a:is(:hover,:focus) rect { fill-opacity:1;stroke:var(--ink);stroke-width:2; }
+.read-links { margin-bottom:.6rem; }
+.read-links a { display:block;font: .85rem/1.6 ui-monospace,monospace; }
 .graph-properties { max-height:16rem; overflow:auto; }
 .graph-properties dl,.graph-properties ol { margin:.4rem 0; }
 .graph-properties dd,.graph-properties li { font:.83rem/1.5 ui-monospace,monospace; }
