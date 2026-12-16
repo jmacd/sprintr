@@ -90,6 +90,7 @@ impl Recording {
         ));
         for (name, fields) in [
             ("sprintr_ref", &["$ref"][..]),
+            ("sprintr_entity_type", &["type", "entity"]),
             ("sprintr_display_name", &["display.name"]),
             ("sprintr_format", &["msg"]),
             ("sprintr_kind", &["attrs", "log.kind"]),
@@ -392,11 +393,27 @@ impl Recording {
         self.materialize(
             "declarations",
             "SELECT DISTINCT r.guid,substr(a.key,length('defs.log.relation:')+1) AS name,
-                    sprintr_json(a.raw) AS declaration
+                    sprintr_json(a.raw) AS declaration,sprintr_entity_type(a.raw) AS entity_type
              FROM attrs a JOIN records r ON a.part=r.part AND a.rid=r.rid
              WHERE starts_with(a.key,'defs.log.relation:')",
         )
         .await?;
+        // A qualified definition argument needs a matching statement binding.
+        // A record argument may also be an unbound slot in an older recording.
+        if let Some(bad) = self.rows(
+            "SELECT x.source,x.field FROM refs x JOIN records r ON r.address=x.source
+             LEFT JOIN bindings b ON b.guid=r.guid AND b.field=concat('defs.log.statement:',cast(r.stmt AS VARCHAR))
+                 AND b.slot=x.field AND b.arg_label IS NULL
+             LEFT JOIN declarations d ON d.guid=r.guid AND d.name=b.name
+             WHERE starts_with(x.field,'args.') AND (
+                 (x.definition IS NOT NULL AND (d.entity_type IS NULL OR d.entity_type='log.record'
+                     OR d.entity_type<>split_part(substr(x.definition,6),':',1)))
+                 OR (x.definition IS NULL AND d.name IS NOT NULL AND
+                     (d.entity_type IS NULL OR d.entity_type<>'log.record')))
+             LIMIT 1",vec![]).await?.first() {
+            return Err(err(format!("reference at {} {} does not match its declared role",
+                bad["source"],bad["field"])));
+        }
         self.materialize("span_attributes", include_str!("span_attributes.sql"))
             .await?;
         // Assign equal long values a single exact token in a spillable sort.

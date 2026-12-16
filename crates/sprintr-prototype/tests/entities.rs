@@ -27,6 +27,41 @@ fn target(record: &Message) -> &str {
     target
 }
 
+/// A published argument and the same context binding share an exact definition.
+#[test]
+fn published_argument_is_a_reference_not_a_second_definition() {
+    sprintr_prototype::attributes! {
+        /// Session resumed by the worker
+        resumed: entity(session) = "test.resumed";
+    }
+    let guid = std::num::NonZeroU128::new(17).unwrap();
+    let mut logger = started_logger();
+    let published = logger
+        .with_default(|| session.publish(guid, json!({"user":"Ada"})))
+        .unwrap();
+    logger.with_default(|| {
+        resumed
+            .context(&published)
+            .unwrap()
+            .in_scope(|| info!("resumed {}", resumed = &published))
+    });
+    let output = logger.into_inner();
+    let events = records(&output);
+    assert_eq!(events.len(), 2);
+    assert!(events[0].defs.contains_key(&published.key));
+    assert!(!events[1].defs.contains_key(&published.key));
+    assert_eq!(target(&events[1]), published.to_string());
+    assert_eq!(
+        common::template(&events[1]).refs[0]["test.resumed"].argument,
+        0
+    );
+    assert_eq!(
+        events[1].context["test.resumed"].external().unwrap(),
+        Some(published.clone())
+    );
+    assert!(replayed(&output).contains(&format!("resumed {published}")));
+}
+
 /// First use of a handle, not the callsite, determines where its object lives.
 #[test]
 fn defines_and_reuses_application_values() {

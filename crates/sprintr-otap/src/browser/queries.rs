@@ -531,7 +531,7 @@ impl Recording {
         let mut fields=self.rows(&format!("SELECT key,type,b.name AS binding,b.arg_label,substr(textval,1,16384) AS txt,length(textval)>16384 AS shortened,
             CASE WHEN length(textval)>{INLINE_TEXT_CHARS} THEN length(textval) END AS long_chars,
             cast(intval AS VARCHAR) AS num, sprintr_json(raw) AS object,
-            x.target,x.target_record,x.target_name
+            x.target,x.target_record,coalesce(x.target_name,x.display_name) AS target_name
             FROM attrs LEFT JOIN (SELECT slot,min(name) AS name,min(arg_label) AS arg_label FROM bindings
               WHERE guid=$4 AND field=$5 AND slot IS NOT NULL GROUP BY slot) b ON key=b.slot
             LEFT JOIN named_refs x ON x.source=$6 AND x.field=key

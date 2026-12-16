@@ -162,14 +162,16 @@ In the native viewer, **Frequency → callsite** groups these records by source
 and opens the individual occurrences. No global logger is installed by the SDK.
 
 The existing logging macros can write directly into the four OTAP **logs**
-tables. The first implementation accepts unscoped strings, unsigned
-integers (through `i64::MAX`), and qualified references to accepted records.
+tables. The writer accepts strings, unsigned integers (through `i64::MAX`),
+qualified record addresses and declared references to published entities.
 It captures the native call stack and publishes statement and schema
 definitions on first accepted use. `span!` starts and ends are log records;
 ordinary records inside a span carry its native trace/span IDs and flags.
-An entity-valued context role bound to an exported `GlobalEntityRef` becomes
-a `context.<role>` map with a `$ref` to the exact definition. The native browser
-resolves both its record address and entity key. Unrecorded local handles,
+Pass a `GlobalEntityRef` to a declared entity role in a sentence, e.g.
+`info!("waiting for {}", contested = &shared)`, or use
+`contested.context(&shared)?` to carry it in context. Both `args.<slot>` and
+`context.<role>` store a `$ref` map with the exact definition address.
+The native browser resolves both its record address and entity key. Unrecorded local handles,
 general structured arguments and exceptions still report errors on this output.
 
 ```sh
@@ -261,8 +263,10 @@ output directory:
 "$bin/sprintr-serve" target/lock-demo-0001
 ```
 
-In **Log Canvas**, select `recording.contested = metadata` on “B waiting
-for the lock”. **Highlight** keeps the whole log. **Filter by
+In **Log Canvas**, select `metadata` in “waiting for metadata” or in the
+`recording.contested` context below it. The active span identifies request B.
+Both occurrences open the same actions and count as one record.
+**Highlight** keeps the whole log. **Filter by
 recording.contested** selects just the waiter; **Expand current matches
 to traces** brings back request B. **Virtual log** gives the five uses and
 the publication. **Show interacting traces → Search loaded traces** starts
@@ -290,9 +294,8 @@ refer to an existing record, including one from another execution.
 `--scratch DIR` selects the disk for temporary indexes and query spill.
 Allow space for both; indexes are recreated on open and removed on graceful
 shutdown. Messages and field previews are bounded; the Parquet files
-retain complete values. This native view currently handles the direct
-writer's scalar arguments and qualified record references, not all the
-entity/span/stack presentation features of the static browser.
+retain complete values. This native view handles the direct writer's
+scalar arguments and qualified record and entity references.
 
 **DFE wire path.** The generator uses the pinned DFE exporter's ID and
 schema transforms, starting a fresh `_part_id` per batch. To exercise a

@@ -234,13 +234,15 @@ mod tests {
         proto::opentelemetry::{common::v1::any_value::Value, logs::v1::LogsData},
     };
     use prost::Message as _;
-    use sprintr_prototype::{Context, GlobalRecordRef, attributes, context};
+    use sprintr_prototype::{Context, GlobalRecordRef, attributes, context, span};
 
     attributes! {
         /// Previous record in this example
         previous: entity(sprintr_prototype::schema::log_record) = "test.previous";
         /// Thread (not a record)
         thread_role: entity(sprintr_prototype::schema::log_thread) = "test.thread";
+        /// Operation published before the linked event
+        operation: entity(sprintr_prototype::schema::span) = "test.operation";
     }
 
     fn emit(n: u64) -> Context {
@@ -265,7 +267,10 @@ mod tests {
         .unwrap();
         let mut logger = Logger::new(sink, budget);
         logger.start().unwrap();
-        let (first, second) = logger.with_default(|| {
+        let (first, second, published) = logger.with_default(|| {
+            let owner = span!("published operation");
+            let published = owner.export(guid).unwrap();
+            owner.end();
             let first = GlobalRecordRef {
                 guid,
                 record: emit(1).origin().unwrap(),
@@ -275,12 +280,23 @@ mod tests {
                 record: emit(2).origin().unwrap(),
             };
             assert!(context!("bad {}", thread_role = first).origin().is_none());
+            assert!(
+                context!("bad {}", thread_role = &published)
+                    .origin()
+                    .is_none()
+            );
+            assert!(context!("bad {}", previous = &published).origin().is_none());
             let text = first.to_string();
-            let linked = context!("{} {text:s} {}", previous = first, second)
-                .origin()
-                .unwrap();
+            let linked = context!(
+                "{} {text:s} {} {}",
+                previous = first,
+                operation = &published,
+                second
+            )
+            .origin()
+            .unwrap();
             assert_eq!(linked.sequence(), second.record.sequence() + 1);
-            (first, second)
+            (first, second, published)
         });
         logger.flush().unwrap();
         drop(logger);
@@ -303,7 +319,16 @@ mod tests {
                 .as_ref()
                 .unwrap()
         };
-        for (key, target) in [("args.0", first), ("args.2", second)] {
+        assert!(
+            !attrs
+                .iter()
+                .any(|kv| kv.key == format!("defs.{}", published.key))
+        );
+        for (key, target) in [
+            ("args.0", first.to_string()),
+            ("args.2", published.to_string()),
+            ("args.3", second.to_string()),
+        ] {
             let Value::KvlistValue(kv) = arg(key) else {
                 panic!("expected OTLP Kvlist")
             };
@@ -313,7 +338,7 @@ mod tests {
             assert_eq!(entry.key, "$ref");
             assert_eq!(
                 entry.value.as_ref().unwrap().value.as_ref(),
-                Some(&Value::StringValue(target.to_string()))
+                Some(&Value::StringValue(target))
             );
         }
         assert_eq!(arg("args.1"), &Value::StringValue(first.to_string()));

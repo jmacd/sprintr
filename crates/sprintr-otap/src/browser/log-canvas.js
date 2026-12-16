@@ -253,9 +253,10 @@ export async function logCanvas(host,s,{signal,get,el,href,link,ts,duration,swit
     return [f.name,f.field??"statement",typeName(f.declaration?.type),f.declaration?.desc,
       f.target??f.label,f.target&&!f.origin?"Unresolved reference":null].filter(Boolean).join("\n");
   }
-  function reference(f){
-    if(!f?.origin)return el("span",`[unresolved: ${f?.target??"reference"}]`,"lc-warning");
-    const a=link(caption(f),s,{...choose(f.origin),panel:f.entity_key?"record":null});
+  function reference(r,f){
+    if(!f?.target)return el("span","[reference unavailable]","lc-warning");
+    if(!f.origin && !f.entity_key)return el("span",`[unresolved: ${f.target}]`,"lc-warning");
+    const a=link(f.origin?caption(f):`Unresolved: ${f.target}`,s,f.entity_key?explore(r,f):choose(f.origin));
     a.className="lc-ref";
     return a;
   }
@@ -265,10 +266,10 @@ export async function logCanvas(host,s,{signal,get,el,href,link,ts,duration,swit
     for(const run of r.runs){
       if(run.slot==null){line.append(run.text);continue;}
       const field=r.fields.find(f=>f.field===`args.${run.slot}`);
-      const value=run.target?reference(field):link(run.text,s,field?explore(r,field):{focus:r.address,panel:"record"});
+      const value=run.target?reference(r,field):link(run.text,s,field?explore(r,field):{focus:r.address,panel:"record"});
       if(!run.target)value.className="lc-arg";
       if(r.marked_fields?.includes(field?.field))value.classList.add("lc-mark");
-      const type=run.type===2?"u64":run.type===1?"string":"reference";
+      const type=run.type===2?"u64":run.type===1?"string":typeName(field?.declaration?.type)??(field?.entity_key?"entity":"record");
       const detail=[run.name||field?.name||`args.${run.slot}`,`${type} · argument ${run.slot}${run.format?` · :${run.format}`:""}`,
         field?.declaration?.desc,run.type===1 && run.value!=null?JSON.stringify(run.value):run.value??run.target??`${run.chars} characters · Inspect for preview`,
         run.shortened?"Shortened for display":null].filter(Boolean).join("\n");
@@ -282,9 +283,7 @@ export async function logCanvas(host,s,{signal,get,el,href,link,ts,duration,swit
       if(f.field?.startsWith("args."))continue;
       const item=el("span",f.name==="log.level"?"":`${f.name} = `);
       if(f.target){
-        const a=link(f.origin?caption(f):`Unresolved: ${f.target}`,s,explore(r,f));
-        a.className="lc-ref";
-        item.append(a);
+        item.append(reference(r,f));
         if(r.marked_fields?.includes(f.field))item.classList.add("lc-mark");
         inspect(item,fieldDetail(f),active);
       }else{

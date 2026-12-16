@@ -657,9 +657,12 @@ process is distinct from exporting a reference to a particular recorded definiti
 For cross-thread observation in native OTAP or JSON Lines, use
 `session.publish(execution_guid, object)?` on a started output. This assigns
 a fresh identity and returns a `GlobalEntityRef` only after the definition
-record is accepted. Bind that reference to a declared `entity(session)` role
-with `role.context(&reference)?`. Records in that scope carry the reference,
-including on another worker; the object's payload is not repeated.
+record is accepted. With a declared `entity(session)` role, use
+`info!("resumed {}", role = &reference)` to mention it in the sentence
+or `role.context(&reference)?` to carry it on records throughout a scope.
+Both forms check the resolved declaration and refer to the same published
+object, including on another worker. The argument contains the exact
+qualified `$ref`; the statement binds the role to its argument slot.
 
 ### Collisions
 

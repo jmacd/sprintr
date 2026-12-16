@@ -183,7 +183,7 @@ fn lock_workload(guid: NonZeroU128) -> io::Result<()> {
     let a = span!("request A");
     a.in_scope(|| holder.in_scope(|| info!("A acquired the lock")));
     let b = span!("request B");
-    b.in_scope(|| waiter.in_scope(|| info!("B waiting for the lock")));
+    b.in_scope(|| waiter.in_scope(|| info!("waiting for {}", contested = &shared)));
     a.in_scope(|| span!("query").in_scope(|| info!("A read metadata")));
     let release = a.in_scope(|| holder.in_scope(|| context!("A released the lock")));
     a.end();
@@ -192,10 +192,8 @@ fn lock_workload(guid: NonZeroU128) -> io::Result<()> {
         .ok_or_else(|| io::Error::other("release was not accepted"))?;
     let link = GlobalRecordRef { guid, record };
     b.in_scope(|| {
-        holder.in_scope(|| {
-            info!("B acquired the lock after {}", released = link);
-            info!("B released the lock");
-        })
+        info!("acquired {} after {}", held = &shared, released = link);
+        holder.in_scope(|| info!("B released the lock"));
     });
     b.end();
     println!("Shared lock: {shared}");

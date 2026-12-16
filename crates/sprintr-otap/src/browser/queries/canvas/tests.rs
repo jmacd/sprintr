@@ -108,7 +108,7 @@ async fn lock_uses_publications_and_participating_traces() {
         };
         held.context(&missing)
             .unwrap()
-            .in_scope(|| info!("missing target"));
+            .in_scope(|| info!("missing target {}", held = &missing));
 
         let holder = held.context(&lock).unwrap();
         let a = span!("request A");
@@ -120,7 +120,13 @@ async fn lock_uses_publications_and_participating_traces() {
             cx.insert(contested.context(&lock).unwrap());
             cx.insert(observed.context(&lock).unwrap());
             cx.insert(held.context(&other).unwrap());
-            cx.in_scope(|| address(context!("waiting; registration {}", previous = lock.origin)))
+            cx.in_scope(|| {
+                address(context!(
+                    "waiting for {}; registration {}",
+                    contested = &lock,
+                    previous = lock.origin
+                ))
+            })
         });
         let a2 = a.in_scope(|| span!("query").in_scope(|| address(context!("read metadata"))));
         let a3 = a.in_scope(|| holder.in_scope(|| address(context!("released"))));
@@ -134,7 +140,7 @@ async fn lock_uses_publications_and_participating_traces() {
                 ))
             })
         });
-        let b3 = b.in_scope(|| holder.in_scope(|| address(context!("released"))));
+        let b3 = b.in_scope(|| address(context!("released {}", held = &lock)));
         b.end();
         (lock, missing, request, a1, a2, a3, b1, b2, b3)
     })
@@ -152,7 +158,7 @@ async fn lock_uses_publications_and_participating_traces() {
         .iter()
         .find(|r| r["address"] == b1.to_string())
         .unwrap();
-    assert_eq!(waiter["uses"], 2);
+    assert_eq!(waiter["uses"], 3);
     let facts = db
         .canvas_occurrences(serde_json::from_value(json!({"address":b1})).unwrap())
         .await
@@ -166,11 +172,12 @@ async fn lock_uses_publications_and_participating_traces() {
     assert_eq!(
         roles,
         BTreeSet::from([
+            ("argument", "canvas.contested"),
             ("context", "canvas.contested"),
             ("context", "canvas.observed")
         ])
     );
-    assert!(occurrences.iter().any(|r| r["field"] == "args.0"
+    assert!(occurrences.iter().any(|r| r["field"] == "args.1"
         && r["role"] == "canvas.previous"
         && r["target"] == lock.origin.to_string()));
     let acquisition = db
@@ -266,14 +273,17 @@ async fn lock_uses_publications_and_participating_traces() {
     assert_eq!(row(a3)["backlinks"].as_array().unwrap().len(), 2);
     assert_eq!(row(b2)["runs"][1]["target"], a3.to_string());
     assert_eq!(row(b2)["runs"][3]["slot"], 1);
-    assert!(
-        row(b1)["fields"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|field| field["name"] == "canvas.contested"
-                && field["origin"] == lock.origin.to_string())
-    );
+    assert_eq!(row(b1)["runs"][1]["target"], target);
+    assert_eq!(row(b1)["runs"][3]["target"], lock.origin.to_string());
+    let fields = row(b1)["fields"].as_array().unwrap();
+    for key in ["args.0", "context.canvas.contested"] {
+        let field = fields.iter().find(|f| f["field"] == key).unwrap();
+        assert_eq!(field["name"], "canvas.contested");
+        assert_eq!(field["origin"], lock.origin.to_string());
+        assert_eq!(field["entity_key"], lock.key);
+        assert_eq!(field["target_name"], "L");
+    }
+    assert!(fields.iter().find(|f| f["field"] == "args.1").unwrap()["entity_key"].is_null());
     let child = row(a2);
     let scope = db
         .canvas_scope(
@@ -354,7 +364,24 @@ async fn lock_uses_publications_and_participating_traces() {
         .unwrap();
     assert_eq!(
         wait_row["marked_fields"],
-        json!(["context.canvas.contested", "context.canvas.observed"])
+        json!([
+            "args.0",
+            "context.canvas.contested",
+            "context.canvas.observed"
+        ])
+    );
+    let coalesced = canvas(json!({"group":"role","by":"canvas.contested","focus":b1}))
+        .await
+        .unwrap();
+    assert_eq!(coalesced["placements"], coalesced["visible"]);
+    assert_eq!(
+        coalesced["lanes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["target"] == target)
+            .unwrap()["records"],
+        "1"
     );
     let repeated = canvas(json!({"group":"role","by":"canvas.previous","focus":b2}))
         .await
@@ -373,6 +400,7 @@ async fn lock_uses_publications_and_participating_traces() {
         .unwrap();
     assert_eq!(dangling["resolved"], false);
     assert_eq!(dangling["displayed"], "1");
+    assert_eq!(dangling["rows"][0]["uses"], 2);
     assert!(addresses(&dangling).is_disjoint(&addresses(&members)));
 }
 

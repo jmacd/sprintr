@@ -1,6 +1,6 @@
 # sprintr Log Canvas: design and implementation plan
 
-**Status:** Gate 4, [comparing traces and roles](#gate-4-comparing-traces-and-roles) for review. Source paths are relative to the sprintr repository root.
+**Status:** Gate 5, [published entities in sentences](#gate-5-published-entities-in-sentences) for review. Source paths are relative to the sprintr repository root.
 
 **Goal:** Read a log chronologically, notice a relationship expressed by a sentence or its context, then compare the activities connected by that relationship without losing the explanation for it.
 
@@ -154,7 +154,7 @@ The file path is a declared string; the target is an entity reference. Offer the
 
 The application supplies the semantics. In `waiting for [L]` the waiter may be implicit in the active request span. Do not require the message to repeat it. Draw a directional connector only for a recorded, resolvable reference, on demand. Label it with the declared role. A common entity can justify highlighting; inferring a release-to-acquire handoff requires additional evidence.
 
-**OTAP prerequisite.** The current scalar writer supports strings, unsigned integers and qualified record arguments. Published entity references work in context. A path in a sentence is not yet a positional reference to the storage object. First show the real distinction. Then add a focused SDK/reader change for declared positional references to already published entities. Defer arbitrary local handles and nested structured arguments. Preserve accepted-definition ordering, type checks, bounded staging and old recordings. The reader must distinguish record versus definition targets from the reference itself, not merely `args.*` versus `context.*`.
+**OTAP arguments.** The scalar writer supports strings, unsigned integers, qualified records and published entities supplied through declared roles. A path string and a reference to a storage object remain distinct. The reader distinguishes record and definition targets by the reference itself. Arbitrary local handles and nested structured arguments remain outside the native writer's scope.
 
 ## 4. Four investigations to design against
 
@@ -342,3 +342,9 @@ Use the [native browser walkthrough](README.md#browse-a-recording-larger-than-th
 The window query shares Gate 1 selection semantics. `subject` names the exact seed target, `mode` and `role` choose the matching rule, and `highlight` independently marks an entity without changing the population. `scope_guid` and `scope_trace` apply to discovery and surrounding work together. The camera's `from_ns` and `to_ns` restrict visibility after expansion.
 
 `group=trace` and `group=role&by=NAME` return up to three lanes ordered by first occurrence and identity. `lane_search`, `lane_offset` and `pin` control the horizontal page. `Missing` and `No trace` are explicit lanes. The server computes each placement's previous timestamp across the complete lane before paging. `summary=true` ranks up to eight statements and eight directly used application entities by distinct records in the visible lanes and time range. Use `summary_lane` for one visible lane and `builtins=true` to include native spans and record references. Definition counts are separate.
+
+### Gate 5: published entities in sentences
+
+The `--locks` example prints the lock in `waiting for {}` with `contested = &shared`. Request B is implicit in the active span. The same event carries `recording.contested` in context. Select either occurrence to inspect the same definition, filter by role, open the virtual log or find interacting traces. Highlight marks both occurrences; the counts from Gate 4 stay the same.
+
+On the next acquisition, `acquired {} after {}` has two different reference targets. The lock argument opens the entity actions. The release argument navigates directly to the predecessor record. The reader also accepts earlier context-only observations and unbound qualified record arguments.
