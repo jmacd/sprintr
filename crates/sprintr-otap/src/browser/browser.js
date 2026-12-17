@@ -32,28 +32,16 @@ function ts(ns) {
   return new Date(Number(n/1000000n)).toISOString().slice(0,19).replace("T"," ") + "." + (n%1000000000n).toString().padStart(9,"0") + " UTC";
 }
 const recordLink = (name,s,address) => link(name,s,{focus:address,after:null});
-function pivot(s,key,value) {
-  return {...cursor,view:null,chart:null,[key]:value,focus:null,after:null};
-}
 const mapState={pick:null,mark:null,x0:null,x1:null,y0:null,y1:null,layout:null,gz:null,gx:null,gy:null,entity:null,wt0:null,wt1:null,wl0:null,wl1:null,wr0:null,wr1:null};
-const switchView = view => ({...cursor,...mapState,view,chart:null,focus:null,after:null,prefix:null,
-  from_ns:null,to_ns:null,relative:null,focus_ns:null,bins:null,panel:null,mode:null,role:null,subject:null,highlight:null,highlight_attr:null,
-  group:null,by:null,lane_offset:null,lane_search:null,pin:null,summary_lane:null,measure:null,builtins:null,field:null});
+// Changing presentation keeps the log's selection, lane layout and reading position.
+const presentation = view => ({...cursor,...mapState,view,chart:null,after:null,prefix:null,facet:null,label_role:null});
+const pivot = (s,key,value,view="log") => ({...presentation(view),[key]:value,focus:null,focus_ns:null,
+  panel:null,field:null,lane_offset:null,summary_lane:null,bins:null,
+  mode:s.get("mode")==="interacting"?"expand":s.get("mode")});
 const clearArg = {slot:null,slot_label:null,val:null};
 const slotName=(slot,label)=>label?`${label} (args.${slot})`:`args.${slot}`;
-const waterfallLink = (s,trace,pick,record=null) => link("Trace waterfall",s,{...switchView("waterfall"),chart:trace,pick,mark:record,focus:record});
-function timeline(s,data) {
-  for (const r of data.rows) {
-    const node=el("div",undefined,"entry");
-    if (r.address===s.get("focus")) node.dataset.selected="";
-    const source=r.source_name==="Recording"?"":`${r.source_name} · `;
-    node.append(el("span",`${source}${r.logger} · thread ${r.thread} · record ${r.seq} · ${ts(r.time_ns)}`,"meta"),
-      recordLink(r.message,s,r.address));
-    $("rows").append(node);
-  }
-  const last=data.rows.at(-1);
-  if(data.more) $("pages").append(link("Next page",s,{after_time:last.time_ns,after_address:last.address,focus:null,after:null}));
-}
+const waterfallLink = (s,trace,pick,record=null,layout=null) => link(layout==="graph"?"Entity graph":"Trace waterfall",s,
+  {...presentation("waterfall"),chart:trace,pick,mark:record,focus:record,focus_ns:null,layout});
 const facets={attribute:"attr",process:"guid",thread:"thread",statement:"statement",callsite:"statement",trace:"trace",span:"span",definition:"definition",reference:"target"};
 function frequency(s,data) {
   const facet=s.get("facet")||"process", nav=el("nav",undefined,"entity-refs");
@@ -72,17 +60,17 @@ function frequency(s,data) {
     if(facet==="attribute"){
       const slot=r.positional?r.value.slice("args.".length):null;
       const label=r.positional?slotName(slot,r.label):r.value;
-      node.append(link(`${label} · ${r.records} records`,s,{...switchView("frequency"),facet:"value",
-        attr:r.positional?null:r.value,slot,slot_label:r.label||null,val:null}));
+      node.append(link(`${label} · ${r.records} records`,s,{...pivot(s,"attr",r.positional?null:r.value,"frequency"),
+        facet:"value",slot,slot_label:r.label||null,val:null}));
     }else if(facet==="callsite"){
-      node.append(link(`${r.label} · ${r.records} records`,s,{...switchView(null),statement:r.value, ...clearArg}));
+      node.append(link(`${r.label} · ${r.records} records`,s,{...pivot(s,"statement",r.value),...clearArg}));
     }else if(facet==="statement"){
-      const pick={...switchView("frequency"),facet:"attribute",statement:r.value};
+      const pick={...pivot(s,"statement",r.value,"frequency"),facet:"attribute"};
       if(s.has("slot")&&s.get("statement")!==r.value)Object.assign(pick,clearArg);
       node.append(link(`${r.label||r.value} · ${r.records} records`,s,pick));
     }else if(facet==="value"){
       const label=r.ty===1?JSON.stringify(r.label):r.label;
-      node.append(link(`${label}${r.shortened?"…":""} · ${r.records} record${r.records==="1"?"":"s"}`,s,{...switchView("spans"),val:r.value}));
+      node.append(link(`${label}${r.shortened?"…":""} · ${r.records} record${r.records==="1"?"":"s"}`,s,pivot(s,"val",r.value)));
     }else node.append(link(`${r.value} · ${r.records} records`,s,pivot(s,facets[facet],r.value)));
     $("rows").append(node);
   }
@@ -97,7 +85,7 @@ function duration(ns) {
   return `${(Number(n)/1e6).toLocaleString(undefined,{maximumFractionDigits:3})} ms`;
 }
 const spanKey=r=>`${r.trace_id}/${r.span_id}`;
-const spanLog=r=>({...switchView(null),span:spanKey(r),focus:r.start_record||r.end_record});
+const spanLog=r=>({view:"log",span:spanKey(r),focus:r.start_record||r.end_record});
 function spans(s,data) {
   $("rows").append(el("h3","Matching spans"));
   if(!data.rows.length)$("rows").append(el("p","No matching records have a span context."));
@@ -151,8 +139,8 @@ async function waterfall(s,data,signal) {
       measurements:(target,after,after_field,abort)=>get("entity-graph",graphQuery({layer:"measurements",target,after,after_field}),abort),
       waterfallHref:(pick,mark)=>href(new URLSearchParams(),{view:"waterfall",chart:s.get("chart"),pick,mark,focus:mark}),
       save:camera=>{if(!signal.aborted)history.replaceState(history.state,"",href(current(),camera));},
-      related:target=>{location.hash=href(new URLSearchParams(),{trace:s.get("chart"),target});},
-      open:address=>{location.hash=href(current(),{...switchView(null),focus:address});}
+      related:target=>{location.hash=href(new URLSearchParams(),{view:"log",trace:s.get("chart"),target});},
+      open:address=>{location.hash=href(new URLSearchParams(),{view:"log",focus:address,panel:"record"});}
     });
     return;
   }
@@ -183,7 +171,7 @@ async function waterfall(s,data,signal) {
   const lo=BigInt(data.window.lo), hi=BigInt(data.window.hi);
   const width=lo==null||hi==null?0n:hi-lo;
   const pct=ns=>width>0n?Math.max(0,Math.min(100,Number(ns*100000n/width)/1000)):0;
-  const hasSelection=filterKeys.some(k=>s.has(k));
+  const hasSelection=s.has("subject")||filterKeys.some(k=>s.has(k));
   list.append(el("p",`${data.trace} · ${extent.spans} spans`,"address"));
   const byId=new Map(rows.map(r=>[r.span_id,r]));
   for(const r of rows){
@@ -250,7 +238,7 @@ function details(s,d) {
       const token=f.type===2?`i:${f.num}`:`s:${f.txt}`;
       const pick=f.pivot_slot!=null?{statement:`${r.guid}:${r.stmt}`,slot:f.pivot_slot,slot_label:f.label||null,attr:null}
         :{slot:null,slot_label:null,attr:f.pivot_name};
-      item(name,link(String(value),s,{...switchView("spans"),...pick,val:token}));
+      item(name,link(String(value),s,{...pivot(s,"val",token),...pick}));
     }else item(name,value);
   }
   panel.append(kv);
@@ -259,16 +247,41 @@ function details(s,d) {
   if(d.backlinks.length) {
     panel.append(el("h3","Referenced by"));
     for (const b of d.backlinks) {const p=el("p");p.append(recordLink(`${b.source} · ${b.field}`,s,b.source));panel.append(p);}
-    panel.append(link(d.more_backlinks?"All mentions":"Open record timeline",s,pivot(s,"target",r.address)));
+    panel.append(link(d.more_backlinks?"All mentions":"Open record log",s,pivot(s,"target",r.address)));
   }
 }
 let controller;
+function navigation(s,view){
+  for(const id of ["log","frequency","spans"]){
+    const tab=$(id==="spans"?"span-pivot":id), updates=presentation(id);
+    if(id==="frequency")updates.facet=s.has("attr")||s.has("slot")?"value":"attribute";
+    tab.href=href(s,view===id?{}:updates);
+    if(view===id)tab.setAttribute("aria-current","page");else tab.removeAttribute("aria-current");
+  }
+  $("span-pivot").hidden=view==="spans" || !(s.has("subject")||filterKeys.some(k=>s.has(k)));
+}
+async function legacyPage(s,signal){
+  // Older Timeline bookmarks point just before the first record on the page.
+  if(!s.has("focus")){
+    const data=await get("timeline",s,signal);
+    if(signal.aborted)return;
+    if(!data.rows.length)throw Error("Saved log page is no longer available.");
+    s.set("focus",data.rows[0].address);
+  }
+  s.delete("after_time");s.delete("after_address");
+  history.replaceState(history.state,"",href(s,{}));
+}
 async function draw() {
   const restoreMapFocus=document.activeElement?.classList.contains("trace-scroll");
   controller?.abort();controller=new AbortController();const {signal}=controller;
-  const s=new URLSearchParams(location.hash.slice(1)), view=s.get("view")||"timeline";
+  const s=new URLSearchParams(location.hash.slice(1)), requested=s.get("view");
+  const view=!requested||requested==="timeline"||requested==="canvas"?"log":requested;
+  if(view==="log"){
+    s.set("view","log");
+    if((!requested || requested==="timeline") && s.has("focus") && !s.has("panel"))s.set("panel","record");
+  }
   document.body.classList.toggle("waterfall-view",view==="waterfall");
-  document.body.classList.toggle("log-view",view==="canvas");
+  document.body.classList.toggle("log-view",view==="log");
   const graph=s.get("layout")==="graph"||(!s.has("layout")&&s.has("entity"));
   document.body.classList.toggle("entity-view",view==="waterfall"&&graph);
   document.body.classList.toggle("region-view",view==="waterfall"&&!graph&&(!s.has("layout")||s.get("layout")==="regions"));
@@ -276,20 +289,21 @@ async function draw() {
   canvasRoot.hidden=!document.body.classList.contains("region-view");
   canvasRoot.textContent=canvasRoot.hidden?"":"Loading trace…";
   document.body.classList.toggle("has-record",s.has("focus"));
-  for(const [id,v] of [["timeline",null],["frequency","frequency"]]){
-    $(id).href=href(s,{...switchView(v),facet:s.has("attr")||s.has("slot")?"value":"attribute"});
-    if(view===id) $(id).setAttribute("aria-current","page");else $(id).removeAttribute("aria-current");
-  }
-  $("log-canvas").href=href(s,{...switchView("canvas"),focus:s.get("focus")});
-  if(view==="canvas")$("log-canvas").setAttribute("aria-current","page");else $("log-canvas").removeAttribute("aria-current");
-  $("span-pivot").href=href(s,switchView("spans"));
-  if(view==="spans")$("span-pivot").setAttribute("aria-current","page");else $("span-pivot").removeAttribute("aria-current");
-  $("span-pivot").hidden=!filterKeys.some(k=>s.has(k))&&view!=="spans";
+  navigation(s,view);
   $("chips").replaceChildren();
+  if(s.has("subject")){
+    const subject=s.get("subject"), action=s.get("mode")==="virtual"?"Virtual log":
+      s.get("mode")==="interacting"?"Interacting traces":s.get("role")||"Direct uses";
+    const chip=link(`${action}: ${subject.split("/defs/").at(-1)} ×`,s,
+      {...cursor,mode:null,role:null,subject:null,lane_offset:null,summary_lane:null});
+    chip.title=subject;
+    $("chips").append(chip);
+  }
+  if(s.get("mode")==="expand")$("chips").append(link("Expanded to traces ×",s,
+    {...cursor,mode:s.has("subject")?"uses":null,lane_offset:null,summary_lane:null}));
   for(const k of filterKeys) if(s.has(k)){
-    const remove={...cursor,[k]:null};
-    if(view==="canvas")Object.assign(remove,{lane_offset:null,summary_lane:null});
-    if(view==="canvas" && (k==="source"||k==="guid"))Object.assign(remove,{focus_ns:null,from_ns:null,to_ns:null});
+    const remove={...cursor,[k]:null,lane_offset:null,summary_lane:null};
+    if(k==="source"||k==="guid")Object.assign(remove,{focus_ns:null,from_ns:null,to_ns:null});
     if(k==="attr"||k==="slot"||(k==="statement"&&s.has("slot"))){
       Object.assign(remove,clearArg,{facet:"attribute",prefix:null});
     }
@@ -299,22 +313,27 @@ async function draw() {
   }
   $("rows").replaceChildren();$("pages").replaceChildren();$("details").textContent="Select a record.";$("status").textContent="Loading...";
   try{
-    if(view==="canvas"){
-      await logCanvas($("rows"),s,{signal,get,el,href,link,ts,duration,switchView,waterfallLink,filterKeys,status:$("status")});
+    if(view==="log"){
+      if(s.has("after_time")||s.has("after_address")){
+        await legacyPage(s,signal);
+        if(signal.aborted)return;
+      }
+      await logCanvas($("rows"),s,{signal,get,el,href,link,ts,duration,waterfallLink,filterKeys,status:$("status")});
+      if(!signal.aborted)navigation(s,view);
       return;
     }
-    const render=new Map([["timeline",timeline],["frequency",frequency],["spans",spans],["waterfall",waterfall]]).get(view);
+    const render=new Map([["frequency",frequency],["spans",spans],["waterfall",waterfall]]).get(view);
     if(!render)throw Error("Unknown view");
     const canvas=view==="waterfall"&&s.get("layout")!=="list";
     const query=new URLSearchParams(s);
     if(canvas)query.set("canvas","true");
     if(document.body.classList.contains("region-view"))query.set("regional","true");
     const data=await get(canvas?"trace-map":view,query,signal);if(signal.aborted)return;
-    if(s.has("after_time")||s.has("after_count")||s.has("after_span")) $("pages").append(link("First page",s,{...cursor,focus:null,after:null})," · ");
+    if(s.has("after_time")||s.has("after_count")||s.has("after_span")) $("pages").append(link("First page",s,cursor)," · ");
     await render(s,data,signal);if(signal.aborted)return;
     if(restoreMapFocus)document.querySelector(".trace-scroll")?.focus({preventScroll:true});
-    $("status").textContent=view==="waterfall"?`Trace contains ${canvas?data.world.end:data.extent.spans} spans`:`${filterKeys.some(k=>s.has(k))?`${data.matched} of `:""}${data.total} records`;
-    if(s.has("focus")&&!document.body.classList.contains("entity-view")&&!document.body.classList.contains("region-view")){
+    $("status").textContent=view==="waterfall"?`Trace contains ${canvas?data.world.end:data.extent.spans} spans`:`${data.matched} of ${data.total} records`;
+    if(view==="waterfall"&&s.has("focus")&&!document.body.classList.contains("entity-view")&&!document.body.classList.contains("region-view")){
       const p=new URLSearchParams({address:s.get("focus")});if(s.has("after"))p.set("after",s.get("after"));
       try {const d=await get("record",p,signal);if(!signal.aborted)details(s,d);}
       catch(e){if(!signal.aborted)$("details").textContent=e.message;}

@@ -18,16 +18,13 @@ function typeName(type){
   return type?.entity?`entity<${type.entity}>`:type;
 }
 
-export async function logCanvas(host,s,{signal,get,el,href,link,ts,duration,switchView,waterfallLink,filterKeys,status}){
+export async function logCanvas(host,s,{signal,get,el,href,link,ts,duration,waterfallLink,filterKeys,status}){
   const top=s.get("panel")==="top", mode=s.get("mode"), grouped=s.has("group");
   const expanded=mode==="expand" || mode==="interacting";
   const query=new URLSearchParams(s);
   query.delete("panel");
   query.delete("field");
-  for(const k of ["guid","source"])if(query.has(k)){
-    query.set(`scope_${k}`,query.get(k));
-    query.delete(k);
-  }
+  query.delete("after");
   if(top)query.set("summary","true");
   else query.delete("measure");
   const key=new URLSearchParams(query);
@@ -58,14 +55,14 @@ export async function logCanvas(host,s,{signal,get,el,href,link,ts,duration,swit
   const list=el("div",undefined,"lc-list"), tip=el("div",undefined,"lc-tip");
   tip.hidden=true;tip.setAttribute("role","tooltip");
   const all={bins:null,from_ns:null,to_ns:null};
-  const choose=address=>({...all,focus:address,focus_ns:null,panel:null,field:null});
-  const step=(address,clock)=>({focus:address,focus_ns:relative?clock:null,field:null});
+  const choose=address=>({...all,focus:address,focus_ns:null,panel:null,field:null,after:null});
+  const step=(address,clock)=>({focus:address,focus_ns:relative?clock:null,field:null,after:null});
   const resetLanes={lane_offset:null,lane_search:null,pin:null,summary_lane:null};
   const group=(group,by=null)=>({...resetLanes,group,by,focus_ns:null,
     ...(relative?{from_ns:null,to_ns:null,relative:group?true:null}:{})});
   const clearSeed={mode:null,role:null,subject:null};
   const predicateChange={lane_offset:null,summary_lane:null,mode:mode==="interacting"?"expand":mode};
-  const fresh={...clearSeed,...group(null),...all,panel:null,field:null,slot_label:null,highlight_attr:null};
+  const fresh={...clearSeed,...group(null),...all,panel:null,field:null,after:null,slot_label:null,highlight_attr:null};
   const predicates=filterKeys.filter(k=>k!=="guid" && k!=="source");
   for(const k of predicates)fresh[k]=null;
   const statementFilter=statement=>({...predicateChange,statement,
@@ -76,11 +73,6 @@ export async function logCanvas(host,s,{signal,get,el,href,link,ts,duration,swit
   const stats=lane=>({panel:"top",summary_lane:lane,field:null});
   const describe=target=>target.includes("/defs/")?target.split("/defs/")[1]:shortAddress(target);
   const banner=el("div",undefined,"lc-tools lc-selection");
-  if(s.has("subject")){
-    const subject=describe(s.get("subject"));
-    const action=mode==="virtual"?"Virtual log":mode==="interacting"?"Interacting traces":s.get("role")||"Direct uses";
-    banner.append(link(`${action}: ${subject} ×`,s,{...clearSeed,lane_offset:null,summary_lane:null}));
-  }
   if(s.has("highlight"))banner.append(link(`Highlight: ${describe(s.get("highlight"))} ×`,s,{highlight:null}));
   if(s.has("highlight_attr"))banner.append(link(`Highlight: ${s.get("highlight_attr")} ×`,s,{highlight_attr:null}));
   if(expanded){
@@ -109,7 +101,8 @@ export async function logCanvas(host,s,{signal,get,el,href,link,ts,duration,swit
     sources.onchange=()=>{location.hash=href(s,{...all,...resetLanes,source:sources.value||null,focus_ns:null});};
     tools.append(sources);
   }
-  for(const [name,label] of [[null,"One lane"],["source","By source"],["trace","By trace"]]){
+  tools.append(el("span","Group by","meta"));
+  for(const [name,label] of [[null,"None"],["source","Source"],["trace","Trace"]]){
     const option=link(label,s,group(name));
     if(s.get("group")===name)option.setAttribute("aria-current","true");
     tools.append(option);
@@ -137,7 +130,7 @@ export async function logCanvas(host,s,{signal,get,el,href,link,ts,duration,swit
     input.setAttribute("aria-label","Search lanes");
     search.append(input,el("button","Find"));
     search.onsubmit=e=>{e.preventDefault();location.hash=href(s,{lane_search:input.value||null,lane_offset:null,summary_lane:null});};
-    const offset=Number(s.get("lane_offset")||0), size=data.lanes.some(l=>l.pinned)?2:3;
+    const offset=Number(s.get("lane_offset")??((data.lanes[0]?.pos??1)-1)), size=data.lanes.some(l=>l.pinned)?2:3;
     nav.append(el("strong",`${s.get("by")||s.get("group")} · ${data.lane_count} lanes`),search);
     if(relative)nav.append(el("span","Aligned by elapsed time, not simultaneity","meta"));
     if(offset)nav.append(link("Previous lanes",s,{lane_offset:Math.max(0,offset-size),summary_lane:null}));
@@ -147,7 +140,7 @@ export async function logCanvas(host,s,{signal,get,el,href,link,ts,duration,swit
   }
   if(focus && (s.has("bins")?data.outside:!selected)){
     const outside=el("div","Selected record is outside this window or unavailable. ","lc-warning");
-    outside.append(link("Locate in recording",new URLSearchParams(),{view:"canvas",focus})," · ",
+    outside.append(link("Locate in recording",new URLSearchParams(),{view:"log",focus,panel:"record"})," · ",
       link("Clear selection",s,{focus:null,focus_ns:null,panel:null}));
     host.append(outside);
   }
@@ -226,9 +219,9 @@ export async function logCanvas(host,s,{signal,get,el,href,link,ts,duration,swit
     body.append(list);host.append(body);
     return;
   }
+  const previousOffset=page?.selected===focus?page.offset:null;
   if(!reuse)page={key:key.toString(),camera:camera.toString(),anchor:query.get("focus"),anchorNs:query.get("focus_ns"),data,
     top:sameWindow?page.top:0,left:sameWindow?page.left:0};
-  signal.addEventListener("abort",()=>{page.top=list.scrollTop;page.left=list.scrollLeft;},{once:true});
   const related=new Set();
   const outgoing=selected?.fields.filter(f=>f.target && !f.entity_key && f.origin)??[];
   const incoming=selected?.backlinks??[];
@@ -250,7 +243,7 @@ export async function logCanvas(host,s,{signal,get,el,href,link,ts,duration,swit
     links.append(el("strong",shortAddress(selected.address)));
     neighbors("Referenced by",incoming,"source");
     if(selected.more_backlinks){
-      links.append(link("All mentions",new URLSearchParams(),{target:selected.address}));
+      links.append(link("All mentions",new URLSearchParams(),{view:"log",target:selected.address}));
     }
     links.append(el("span",`${selected.source_name} · ${time(selected.clock_ns)} ${relative?"lane ":""}elapsed`,"meta"));
     tools.insertBefore(link("Inspect",s,{panel:"record"}),tools.lastChild);
@@ -389,14 +382,22 @@ export async function logCanvas(host,s,{signal,get,el,href,link,ts,duration,swit
   if(!top && s.has("panel") && selected)body.append(panel);
   body.append(list);host.append(body);
   list.scrollLeft=page.left;
+  const rowOffset=()=>activeRow.getBoundingClientRect().top-list.getBoundingClientRect().top;
+  signal.addEventListener("abort",()=>{
+    page.top=list.scrollTop;
+    page.left=list.scrollLeft;
+    page.selected=selected?.address;
+    page.offset=activeRow?rowOffset():null;
+  },{once:true});
   if(activeRow){
-    const instant=activeRow.closest(".lc-instant");
     list.scrollTop=page.top;
+    if(previousOffset!=null && !sameWindow)list.scrollTop+=rowOffset()-previousOffset;
     const column=activeRow.closest(".lc-column");
     if(column && (column.offsetLeft<list.scrollLeft || column.offsetLeft+column.offsetWidth>list.scrollLeft+list.clientWidth))
       list.scrollLeft=column.offsetLeft;
-    if(instant.offsetTop<list.scrollTop+head.offsetHeight || instant.offsetTop+instant.offsetHeight>list.scrollTop+list.clientHeight)
-      list.scrollTop=activeRow.offsetTop+instant.offsetTop-list.clientHeight/2;
+    if(!(sameWindow && page.selected===focus) &&
+        (rowOffset()<head.offsetHeight || rowOffset()+activeRow.offsetHeight>list.clientHeight))
+      list.scrollTop+=rowOffset()-Math.max(head.offsetHeight,(list.clientHeight-activeRow.offsetHeight)/2);
     activeRow.querySelector(".lc-id").focus({preventScroll:true});
   }
   host.addEventListener("keydown",e=>{
@@ -414,9 +415,10 @@ export async function logCanvas(host,s,{signal,get,el,href,link,ts,duration,swit
   if(top || !selected || !s.has("panel"))return;
   const r=selected;
   const actions=el("nav",undefined,"lc-tools");
-  actions.append(link("Record",s,{panel:"record"}),link("Stack",s,{panel:"stack"}),
-    link("Timeline",s,{...switchView(null),focus:r.address}),link("Close",s,{panel:null}));
-  if(r.span_id)actions.append(waterfallLink(s,r.trace_id,r.span_id,r.address));
+  actions.append(link("Record",s,{panel:"record"}),link("Stack",s,{panel:"stack"}));
+  if(r.span_id)actions.append(waterfallLink(s,r.trace_id,r.span_id,r.address),
+    waterfallLink(s,r.trace_id,r.span_id,r.address,"graph"));
+  actions.append(link("Close",s,{panel:null,field:null,after:null}));
   panel.append(actions,el("strong",`${r.source_name} · ${ts(r.time_ns)}`),el("p",r.address,"address"),el("p",r.message,"message"));
   const load=(path,params)=>get(path,new URLSearchParams(params),signal);
   function table(items){
@@ -438,6 +440,21 @@ export async function logCanvas(host,s,{signal,get,el,href,link,ts,duration,swit
       if(!capture.frames.length)panel.append(el("p","No caller frames recorded."));
       return;
     }
+    const identity=[
+      ["Logger",r.logger],
+      ["Execution",link(r.guid,s,{...resetLanes,...all,guid:r.guid,focus_ns:null})],
+      ["Thread",link(r.thread,s,{...predicateChange,thread:`${r.guid}:${r.thread}`})],
+      ["Record",link(r.seq,s,{...fresh,target:r.address})]
+    ];
+    if(r.trace_id)identity.push(["Trace",link(r.trace_id,s,{...predicateChange,trace:r.trace_id})]);
+    if(r.span_id){
+      identity.push(["Span",link(r.span_id,s,{...predicateChange,span:`${r.trace_id}/${r.span_id}`})],
+        ["Duration",duration(r.duration_ns)]);
+      for(const [label,address] of [["Span start",r.start_record],["Span end",r.end_record]]){
+        if(address)identity.push([label,link(shortAddress(address),new URLSearchParams(),{view:"log",focus:address,panel:"record"})]);
+      }
+    }
+    if(r.callsite)identity.push(["Callsite",r.callsite]);
     panel.append(el("h3","Statement"),el("p",r.template??"Missing statement","message"),
       el("p",`${r.source_file??r.logger}:${r.source_line??"?"} · ${r.guid}:${r.stmt}`,"address"));
     const statement=`${r.guid}:${r.stmt}`;
@@ -465,11 +482,11 @@ export async function logCanvas(host,s,{signal,get,el,href,link,ts,duration,swit
         link(`Group by ${field.name}`,s,group("role",field.name)));
       panel.append(menu);
     }
-    panel.append(el("h3","On this record"),table(r.fields.map(f=>[f.name,
+    panel.append(el("h3","Record context"),table(identity),el("h3","On this record"),table(r.fields.map(f=>[f.name,
       link(f.target?caption(f):f.label+(f.shortened?"…":""),s,explore(r,f))])));
     const fields=el("div"), more=el("button","Load fields and definitions");
     fields.append(more);panel.append(fields);
-    let after="";
+    let after=s.get("after")||"";
     more.onclick=async()=>{
       more.disabled=true;
       try{
@@ -482,7 +499,11 @@ export async function logCanvas(host,s,{signal,get,el,href,link,ts,duration,swit
       }catch(e){if(!signal.aborted)fields.append(el("p",e.message,"lc-warning"));}
       finally{more.disabled=false;}
     };
-    if(!r.span_id)return;
+    if(after){
+      fields.prepend(link("First fields",s,{after:null}));
+      await more.onclick();
+    }
+    if(signal.aborted || !r.span_id)return;
     panel.append(el("h3","Span and ancestors"));
     const scope=await load("canvas/scope",{chart:r.trace_id,pick:r.span_id});
     if(signal.aborted)return;

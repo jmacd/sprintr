@@ -109,7 +109,7 @@ impl Recording {
                JOIN displayed d ON d.address=m.address)"));
         let headings = if q.group.as_deref() == Some("source") {
             "SELECT l.lane,l.lane AS label,cast(NULL AS VARCHAR) AS target,l.first_ns,
-                coalesce(c.records,'0') AS records,coalesce(c.visible,'0') AS visible
+                coalesce(c.records,'0') AS records,coalesce(c.visible,'0') AS visible,c.has_focus
              FROM origins l
              LEFT JOIN counts c ON c.lane=l.lane"
         } else {
@@ -118,19 +118,27 @@ impl Recording {
         let mut args = bind.clone();
         let pin = args.text(q.pin.as_deref().unwrap_or(""));
         let search = args.text(q.lane_search.as_deref().unwrap_or(""));
-        let offset = q.lane_offset.unwrap_or_default();
+        // Regroup around the selected record; explicit paging takes precedence.
+        let focus = args.text(q.focus.as_deref().unwrap_or(""));
+        let offset = match (q.lane_offset, &q.focus, &q.pin, &q.lane_search) {
+            (None, Some(_), None, None) => format!("coalesce(anchor - (anchor % {LANES}),0)"),
+            _ => q.lane_offset.unwrap_or_default().to_string(),
+        };
         let mut lanes=self.rows(&format!(
             "{sql}, counts AS (
                 SELECT lane,min(label) AS label,min(lane_target) AS target,min(origin_ns) AS first_ns,
                        cast(count(*) AS VARCHAR) AS records,
-                       cast(count(*) FILTER (WHERE {window}) AS VARCHAR) AS visible
+                       cast(count(*) FILTER (WHERE {window}) AS VARCHAR) AS visible,
+                       bool_or(r.address={focus} AND {window}) AS has_focus
                 FROM placed r GROUP BY lane
             ), headings AS ({headings}), ranked AS (
                 SELECT *,lane={pin} AS pinned,count(*) OVER () AS total,
                     row_number() OVER (PARTITION BY lane={pin} ORDER BY first_ns,lane) AS pos
                 FROM headings WHERE lane={pin} OR {search}='' OR strpos(lower(label),lower({search}))>0
+            ), pages AS (
+                SELECT *,min(CASE WHEN has_focus THEN cast(pos AS BIGINT)-1 END) OVER () AS anchor FROM ranked
             )
-            SELECT lane,label,target,records,visible,pinned,total,cast(first_ns AS VARCHAR) AS origin_ns FROM ranked
+            SELECT lane,label,target,records,visible,pinned,total,pos,cast(first_ns AS VARCHAR) AS origin_ns FROM pages
             WHERE pinned OR pos>{offset} ORDER BY pinned DESC,pos LIMIT {LANES}"),args.0).await?;
         let total = lanes.first().and_then(|r| r["total"].as_u64()).unwrap_or(0);
         let mut keys = Vec::new();

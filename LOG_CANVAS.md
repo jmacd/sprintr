@@ -1,12 +1,14 @@
 # sprintr Log Canvas: design and implementation plan
 
-**Status:** Gate 7, [evaluation and optional measures](#gate-7-evaluation-and-optional-measures) for review. Source paths are relative to the sprintr repository root.
+**Status:** The native browser now uses [one Log view](#one-log-view) for chronological and grouped reading. Source paths are relative to the sprintr repository root.
 
 **Goal:** Read a log chronologically, notice a relationship expressed by a sentence or its context, then compare the activities connected by that relationship without losing the explanation for it.
 
 **First demonstration:** A reader selects a lock mentioned by a waiting request and brings two complete requests side by side. The reader can see what the holder did while the other request waited. No lock-specific renderer, guessed handoff, or permanent web of edges is needed.
 
-Keep Timeline, Frequency, the horizontal waterfall and the entity graph available during the experiment. Introduce **Log Canvas** as a visible peer of Timeline, with a way back from every detail view. Evaluate replacement only after the four investigations below work.
+### One Log view
+
+**Log** and **Frequency** are the two primary presentations of the same selection. One chronological lane is the default Log layout. Grouping changes that layout in place. Switching to Frequency counts the full displayed population before lane and time paging; switching back restores the reading position. For a traced record, **Inspect** opens the horizontal waterfall or entity graph. **Matching spans** is a contextual action beside the filters. Existing Timeline and Canvas bookmarks open Log.
 
 **Starting in sprintr alone:** Use the [native recording examples](README.md#browse-a-recording-larger-than-the-query-memory-budget) for paging and volume, the [span example](README.md#measure-span-duration-from-logs) for intervals, and the [two-request example](#d-explain-contention-across-traces) below for relationships. The Watertown recordings are external case studies. The design and first prototype should work without a Watertown checkout.
 
@@ -62,7 +64,7 @@ Within a predicate, multiple selected values are alternatives. Separate predicat
 ## 2. Spatial design
 
 ```text
- Timeline   Frequency   [Log Canvas]                    Shared lens
+ [Log]   Frequency      Group by: None  Source  Trace   Shared lens
  Predecessor [E23] -> E29 -> Successor [E34]        +2431.670ms elapsed
  ID    Message                                         Since previous
  E28   Finish request with status [200]                      +0.022ms  |
@@ -146,7 +148,7 @@ The file path is a declared string; the target is an entity reference. Offer the
 
 | Target | Primary action | Further actions |
 | --- | --- | --- |
-| Row or time tick | Inspect record and current span | Open original timeline, waterfall or stack; anchor time |
+| Row or time tick | Inspect record and current span | Open span log, waterfall, graph or stack; anchor time |
 | Literal text | Inspect the statement template and source | Highlight or filter this exact statement |
 | Argument or context attribute | Inspect role and typed value | Filter on value; group by declaration or statement-local slot |
 | Entity reference | Highlight occurrences across lanes | Pin, open definition, virtual log, interacting traces |
@@ -160,7 +162,7 @@ The application supplies the semantics. In `waiting for [L]` the waiter may be i
 
 ### A. Read one execution
 
-Open **Log Canvas** without a filter. Start in a readable window at the first record; **Fit** shows the full log. Select `pond cat`, examine its command arguments in the panel, then step through chronological records. On a storage return, inspect a numeric argument, the originating statement, the contextual object and the submitting operation. Return to the same row after opening its stack.
+Open **Log** without a filter. Start in a readable window at the first record; **Fit** shows the full log. Select `pond cat`, examine its command arguments in the panel, then step through chronological records. On a storage return, inspect a numeric argument, the originating statement, the contextual object and the submitting operation. Return to the same row after opening its stack.
 
 **Success:** The startup record remains reachable even though it has no trace. Reading a child explains its ancestors without assigning it their properties. A selected event retains its address across zoom, grouping and Back.
 
@@ -302,7 +304,7 @@ Each increment should be independently reviewable. The first implementation is a
 | --- | --- | --- |
 | 1 | Specify occurrence, membership and expansion queries against the real recording and a hand-worked two-trace fixture. | Reconcile 799/800/8, repeated roles, same-caption identities, untraced records and the distinction between direct and ancestor context. |
 | 2 | Sketch the same burst at fit, intermediate and reading scales. Compare the time rail with the reading lens. | Pick a density treatment that preserves alignment, reveals ties and keeps the selected time stable. |
-| 3 | Prototype a visible Log Canvas tab with one time lane, bounded window queries, structured sentences, inspector and Back. | Complete A without a deep link or loading the graph. Existing views and exports remain usable. |
+| 3 | Prototype one chronological log lane with bounded window queries, structured sentences, inspector and Back. | Complete A without a deep link or loading the graph. Existing views and exports remain usable. |
 | 4 | Add grouping by trace and declared role, filtering, highlight, trace expansion and visible top-K. | Complete C and D using recorded context; verify counts against exact underlying records, including off-page members. |
 | 5 | Add qualified positional entity arguments through the SDK, native indexing and rendering. | Repeat D using an explicit lock argument and an implicit waiter. Verify identical identity and navigation, correct declaration checking and older recording compatibility. |
 | 6 | Add named multi-recording inputs and lane-relative rulers. | Complete B, including colliding physical partitions, independent local identities, sparse lanes and stable origins after filtering. |
@@ -331,7 +333,7 @@ For the append case, take `target` from a `watertown.io.target` occurrence for `
 
 ### Gate 3: one-lane native prototype
 
-Open a [native recording](README.md#browse-a-recording-larger-than-the-query-memory-budget) and choose **Log Canvas** alongside Timeline. Start with the untraced startup event. Step to a sample, inspect the colored argument, follow its request reference, and use Back. On a span recording, **Inspect** shows the active operation and its recorded parents, with attributes grouped by owner. Open **Stack** and return to the selected event. **Fit** shows the selection across time; drill into a nonempty bin by count or **Zoom**.
+Open a [native recording](README.md#browse-a-recording-larger-than-the-query-memory-budget) in **Log**. Start with the untraced startup event. Step to a sample, inspect the colored argument, follow its request reference, and use Back. On a span recording, **Inspect** shows the active operation and its recorded parents, with attributes grouped by owner. Open **Stack** and return to the selected event. **Fit** shows the selection across time; drill into a nonempty bin by count or **Zoom**.
 
 `/api/canvas/window` accepts the existing Timeline predicates, optional qualified `focus` and half-open `[from_ns,to_ns)` range. Reading returns up to 32 records around the selected address, including ordered formatting runs, associations and backlinks. `previous_ns` supplies the first delta even when the previous event lies outside the requested range. `previous` and `next` address the adjacent off-page records. `bins=1..128` requests an integer-nanosecond overview instead; counts precede paging. `/api/canvas/scope` follows up to 32 recorded parent links for one trace and span. Stacks and extended field previews load on demand.
 
@@ -366,7 +368,7 @@ The four investigations give one concrete reason to add a control: in [C](#c-exp
 | Independent lane scales | Defer | The shared clock lets the reader compare A's work with B's wait in [D](#d-explain-contention-across-traces). Lane-relative time already removes the gap between the two executions in [B](#b-compare-cold-and-append). |
 | Statement anchors | Defer | Highlighting the rollup decision preserves the work leading up to it. Revisit alignment if differing startup work hides the comparison. An anchor would need an explicit occurrence per lane, including a choice for missing or repeated statements. |
 | Optional summaries | Add **Measure** for declared integer arguments | The reader can total returned bytes in one lane or across visible records, including off-page observations, without leaving the investigation. |
-| Retiring older views | Keep all four | Timeline provides a flat reading order, Frequency ranks individual values, the waterfall compares span durations, and the entity graph plots object byte ranges. The original cold and append recordings remain external review inputs. |
+| Retiring older views | Merge Timeline and Canvas into **Log** | One lane already provides the chronological reading order. Frequency ranks individual values, the waterfall compares span durations, and the entity graph plots object byte ranges. |
 
 **Walkthrough.** Group by `watertown.io.target`, select a byte count in the `2.parquet` lane, and choose **Measure watertown.io.bytes_read in this lane**. The expected result for the append case is 8 values on 8 records totaling 2,023 bytes. The 799 direct uses and 800 virtual-log members answer different questions. A metadata-only record contributes no sample. The native fixture reproduces the counts and total with illustrative values.
 

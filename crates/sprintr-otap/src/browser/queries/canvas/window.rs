@@ -7,7 +7,8 @@ use std::{collections::BTreeMap, io};
 const END: u64 = i64::MAX as u64 + 1;
 
 impl Recording {
-    pub(crate) async fn canvas_window(&self, q: Selection) -> io::Result<Value> {
+    pub(crate) async fn canvas_window(&self, mut q: Selection) -> io::Result<Value> {
+        q.scope_inputs();
         let (lo, end) = match (q.from_ns, q.to_ns) {
             (None, None) => (0, END),
             (Some(lo), Some(end)) if lo < end && end <= END => (lo, end),
@@ -110,17 +111,17 @@ impl Recording {
         let page = |seek: String, order: &str, limit: usize| {
             format!(
             "{sql} SELECT r.part,r.rid,r.address,r.guid,r.source_name,cast(r.ts AS VARCHAR) AS time_ns,
-             cast(r.clock_ns AS VARCHAR) AS clock_ns,r.clock_ns>={lo} AS inside,
+             cast(r.sort_ns AS VARCHAR) AS clock_ns,r.sort_ns>={lo} AS inside,
              r.matched,r.defined,r.uses,r.marked_fields,
              cast(r.tid AS VARCHAR) AS thread,cast(r.seq AS VARCHAR) AS seq,cast(r.stmt AS VARCHAR) AS stmt,
-             r.logger,r.trace_id,r.span_id,s.kind,s.source_file,s.source_line,s.origin AS statement_origin,
+             r.logger,r.trace_id,r.span_id,s.kind,s.callsite,s.source_file,s.source_line,s.origin AS statement_origin,
              substr(s.template,1,4096) AS template,length(s.template)>4096 AS template_shortened,
              c.name AS span_name,c.parent,c.start_record,c.end_record,cast(c.duration_ns AS VARCHAR) AS duration_ns
-             FROM (SELECT * FROM active r WHERE {seek}
+             FROM (SELECT *,r.clock_ns AS sort_ns FROM active r WHERE {seek}
                    ORDER BY r.clock_ns {order},r.address {order} LIMIT {limit}) r
              LEFT JOIN statements s ON r.guid=s.guid AND s.field=concat('defs.log.statement:',cast(r.stmt AS VARCHAR))
              LEFT JOIN chart_endpoints c ON r.trace_id=c.trace_id AND r.span_id=c.span_id
-             ORDER BY r.clock_ns {order},r.address {order}")
+             ORDER BY r.sort_ns {order},r.address {order}")
         };
         let mut rows = if selected.is_none() && lo == 0 {
             Vec::new()

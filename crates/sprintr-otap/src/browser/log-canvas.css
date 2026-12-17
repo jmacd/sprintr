@@ -3,14 +3,14 @@
 @media (prefers-color-scheme:dark) { .log-view { --argument:#d4b2ff; } }
 .log-view main { padding:.5rem 1rem; }
 .log-view fieldset { margin:0 0 .5rem; padding:0 .7rem .35rem; }
-.log-view .panes { display:block; }
-.log-view .panes > aside { display:none; }
+body:not(.waterfall-view) .panes { display:block; }
+body:not(.waterfall-view) .panes > aside { display:none; }
 .log-view .panes > section { padding:.6rem; }
 .log-view .tabs,.lc-tools,.lc-links { display:flex; flex-wrap:wrap; gap:.5rem .9rem; align-items:center; }
 .lc-tools { padding:.55rem; }
 .lc-tools a,.lc-links a { padding:.1rem .35rem; border-radius:.25rem; background:var(--tint); }
 .lc-tools [aria-current] { font-weight:700; }
-.lc-tools .meta { margin-left:auto; }
+.lc-tools .meta:last-child { margin-left:auto; }
 .lc-group { display:flex; gap:.3rem; }
 .lc-group input { width:13rem; max-width:45vw; }
 .lc-group input,.lc-group button { font:inherit; font-size:.88rem; }

@@ -15,7 +15,7 @@ use std::{collections::BTreeMap, fmt::Write as _, io};
 const PAGE: usize = 32;
 const INLINE_TEXT_CHARS: i64 = 512;
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 pub struct Selection {
     focus: Option<String>,
     focus_ns: Option<u64>,
@@ -219,7 +219,7 @@ const SPAN_FIELDS:&str="c.trace_id,c.span_id,c.name,c.parent,c.start_record,c.en
 impl Recording {
     async fn matched(&self, q: &Selection) -> io::Result<String> {
         let mut b = Bind::default();
-        let filter = q.filter(&mut b)?;
+        let filter = self.displayed_filter(q, &mut b).await?;
         if b.0.is_empty() {
             return Ok(self.total.to_string());
         }
@@ -234,7 +234,7 @@ impl Recording {
 
     pub async fn timeline(&self, q: Selection) -> io::Result<Value> {
         let mut b = Bind::default();
-        let mut filter = q.filter(&mut b)?;
+        let mut filter = self.displayed_filter(&q, &mut b).await?;
         match (&q.after_time, &q.after_address) {
             (Some(t), Some(a)) => {
                 let t = b.number(*t);
@@ -323,10 +323,10 @@ impl Recording {
         let facet = q.facet.as_deref().unwrap_or("process");
         // The value scan already enforces name equality. Do not join the
         // potentially very wide value side to records just to rediscover it.
-        let filter = if facet == "value" && q.val.is_none() {
+        let filter = if facet == "value" && q.val.is_none() && !q.uses_population() {
             q.record_filter(&mut b)
         } else {
-            q.filter(&mut b)?
+            self.displayed_filter(&q, &mut b).await?
         };
         let (expr, join) = match facet {
             "process" => ("r.guid", ""),
@@ -380,10 +380,16 @@ impl Recording {
         };
         let seek = rank_cursor(&q, &mut b)?;
         let eligible = match facet {
-            "callsite" => " AND s.target IS NOT NULL",
-            "span" | "trace" => " AND r.trace_id IS NOT NULL AND r.span_id IS NOT NULL",
-            "attribute" if q.statement.is_none() => " AND v.slot_owner IS NULL",
-            _ => "",
+            "callsite" => " AND s.target IS NOT NULL".to_owned(),
+            "span" | "trace" => " AND r.trace_id IS NOT NULL AND r.span_id IS NOT NULL".to_owned(),
+            "attribute" => match q.statement.as_deref() {
+                Some(stmt) => format!(
+                    " AND (v.slot_owner IS NULL OR v.slot_owner={})",
+                    b.text(stmt)
+                ),
+                None => " AND v.slot_owner IS NULL".to_owned(),
+            },
+            _ => String::new(),
         };
         let (extra, columns) = match facet {
             "attribute" => (
@@ -408,7 +414,7 @@ impl Recording {
 
     pub async fn spans(&self, q: Selection) -> io::Result<Value> {
         let mut b = Bind::default();
-        let filter = q.filter(&mut b)?;
+        let filter = self.displayed_filter(&q, &mut b).await?;
         let seek = q
             .after_span
             .as_deref()
@@ -435,7 +441,7 @@ impl Recording {
     ) -> io::Result<Vec<Value>> {
         let mut b = Bind::default();
         let id = b.text(trace);
-        let filter = q.filter(&mut b)?;
+        let filter = self.displayed_filter(q, &mut b).await?;
         let (matches, hit) = if b.0.len() > 1 {
             (
                 format!(
@@ -478,7 +484,7 @@ impl Recording {
         };
         let mut b = Bind::default();
         let id = b.text(trace);
-        let filter = q.filter(&mut b)?;
+        let filter = self.displayed_filter(&q, &mut b).await?;
         let seek = match (q.after_time, q.after_span.as_deref()) {
             (Some(t), Some(s)) => {
                 let t = b.number(t);

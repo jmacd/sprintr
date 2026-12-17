@@ -50,6 +50,24 @@ pub(crate) struct CanvasQuery {
 }
 
 impl Selection {
+    pub(super) fn uses_population(&self) -> bool {
+        self.subject.is_some()
+            || self.mode != Mode::Highlight
+            || self.role.is_some()
+            || self.scope_source.is_some()
+            || self.scope_guid.is_some()
+            || self.scope_trace.is_some()
+    }
+
+    pub(super) fn scope_inputs(&mut self) {
+        if self.scope_source.is_none() {
+            self.scope_source = self.source.take();
+        }
+        if self.scope_guid.is_none() {
+            self.scope_guid = self.guid.take();
+        }
+    }
+
     fn canvas_scope_filter(&self, b: &mut Bind) -> io::Result<String> {
         let mut clauses = vec!["true".to_owned()];
         if let Some(source) = &self.scope_source {
@@ -72,6 +90,23 @@ impl Selection {
 }
 
 impl Recording {
+    // Frequency and span pivots cover the entire displayed log, independent of
+    // the camera, horizontal lane page, highlighting and inspector state.
+    pub(super) async fn displayed_filter(&self, q: &Selection, b: &mut Bind) -> io::Result<String> {
+        if !q.uses_population() {
+            return q.filter(b);
+        }
+        let mut selection = q.clone();
+        selection.scope_inputs();
+        selection.highlight = None;
+        selection.highlight_attr = None;
+        let scope = selection.canvas_scope_filter(b)?;
+        let (sql, _) = self.canvas_population(&selection, &scope, b).await?;
+        Ok(format!(
+            "r.address IN ({sql} SELECT address FROM displayed)"
+        ))
+    }
+
     pub(crate) async fn canvas_occurrences(&self, q: Occurrences) -> io::Result<Value> {
         let address = q.address.to_string();
         let mut rows = self.rows(&format!(

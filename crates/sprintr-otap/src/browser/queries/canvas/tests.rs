@@ -325,6 +325,28 @@ async fn lock_uses_publications_and_participating_traces() {
     .await
     .unwrap();
     assert_eq!(addresses(&waiter_only), addresses(&waiting));
+    let frequency = |params| db.frequency(serde_json::from_value(params).unwrap());
+    let frequencies = frequency(json!({"subject":target,"mode":"interacting","facet":"trace"}))
+        .await
+        .unwrap();
+    assert_eq!(frequencies["matched"], traces["displayed"]);
+    assert_eq!(frequencies["rows"].as_array().unwrap().len(), 2);
+    assert_eq!(frequencies["rows"][0]["records"], "7");
+    assert_eq!(frequencies["rows"][1]["records"], "5");
+    let by_role = frequency(
+        json!({"subject":target,"role":"canvas.contested","mode":"expand",
+        "facet":"trace"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(by_role["matched"], waiter_only["displayed"]);
+    assert_eq!(by_role["rows"][0]["value"], waiter["trace_id"]);
+    let direct = frequency(json!({"subject":target,"mode":"virtual","facet":"value",
+        "attr":"canvas.held","val":format!("r:{target}")}))
+    .await
+    .unwrap();
+    assert_eq!(direct["matched"], "4");
+    assert_eq!(direct["rows"][0]["records"], "4");
     let scoped = canvas(
         json!({"subject":target,"mode":"interacting","group":"trace",
         "scope_trace":waiter["trace_id"],"bins":1}),
@@ -349,6 +371,13 @@ async fn lock_uses_publications_and_participating_traces() {
         .unwrap();
     assert_eq!(later["lane_count"], highlighted["lane_count"]);
     assert!(addresses(&later).is_disjoint(&addresses(&highlighted)));
+    let regrouped = canvas(json!({"group":"trace","focus":b1})).await.unwrap();
+    assert_eq!(addresses(&regrouped), addresses(&later));
+    assert_eq!(regrouped["outside"], false);
+    let first = canvas(json!({"group":"trace","focus":b1,"lane_offset":0}))
+        .await
+        .unwrap();
+    assert_eq!(first["outside"], true);
     assert_eq!(
         addresses(&later).len() + addresses(&highlighted).len(),
         db.total as usize

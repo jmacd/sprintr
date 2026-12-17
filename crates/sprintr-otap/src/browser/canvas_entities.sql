@@ -16,12 +16,12 @@ WITH facts AS (
     LEFT JOIN records t ON x.definition IS NULL AND t.address=x.target
 
     UNION ALL
-    SELECT origin,'definition',field,NULL,NULL,NULL,substr(field,6),origin,NULL,true,false,true,display_name
+    SELECT origin AS address,'definition',field,NULL,NULL,NULL,substr(field,6),origin,NULL,true,false,true,display_name
     FROM definitions
 
     UNION ALL
     SELECT address,'definition','log.record',NULL,NULL,NULL,concat('log.record:',address),
-           address,NULL,true,false,true,NULL
+           address AS origin,NULL,true,false,true,NULL
     FROM records
 
     UNION ALL

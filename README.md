@@ -233,24 +233,23 @@ bin=crates/sprintr-otap/target/debug   # or $CARGO_TARGET_DIR/debug
 "$bin/sprintr-serve" target/large-logs-0001 --memory-mib 32
 ```
 
-Open the printed loopback URL. Select a sample and follow the
-`args.1 · recording.requested_by` link to the original request, then
-**Referenced by** back to a sample. **Statement definition** opens the
-record that supplied the format, even when it is on another page or in
-another partition. **Frequency** groups by process, thread, statement,
-definition or referenced record; selecting a value opens its timeline.
-Counts are distinct matching records. URLs and Back preserve the selection.
-
-**Log Canvas** reads the same recording one event at a time, including
-untraced startup records. The first line colors arguments and links record
+Open the printed loopback URL. **Log** starts with one chronological lane,
+including untraced startup records. The first line colors arguments and links record
 references. The second shows recorded associations and the callsite.
 Hover or focus a value for details. The right-hand increment measures time
 since the previous displayed record in that lane; text determines row height.
 
+Select a sample and follow the `recording.requested_by` link to the original
+request, then **Referenced by** back to a sample. **Frequency** ranks the same
+log by process, thread, statement, attribute, definition or reference. It
+counts distinct records across the full selection, including expanded traces.
+Switch back to **Log** to resume at the selected record with the same grouping.
+
 Use **Up/Down** to step through records, **Left/Right** to follow the first
 record reference or backlink, or choose a specific link in the header.
 **Inspect** (**A**) shows the statement, direct fields and the attributes
-owned by each recorded ancestor. **Stack** loads the selected event's
+owned by each recorded ancestor. For traced records it links to the
+**Trace waterfall** and **Entity graph**. **Stack** loads the selected event's
 callers. **Esc** closes the panel. **Fit** groups the full selection into
 time bins; choose a count to read its records or **Zoom** to subdivide it.
 Use browser Back to return to the previous selection.
@@ -263,7 +262,7 @@ output directory:
 "$bin/sprintr-serve" target/lock-demo-0001
 ```
 
-In **Log Canvas**, select `metadata` in “waiting for metadata” or in the
+In **Log**, select `metadata` in “waiting for metadata” or in the
 `recording.contested` context below it. The active span identifies request B.
 Both occurrences open the same actions and count as one record.
 **Highlight** keeps the whole log. **Filter by
@@ -275,8 +274,8 @@ waited. Follow the release reference on B's acquisition to see the exact
 predecessor. The registration trace and an unrelated same-caption lock
 stay outside this comparison.
 
-Choose **By trace** or enter a declared name such as `recording.held` in
-**Group**. Each lane has a count, **Pin**, and **Top**. The toolbar's
+Choose **Group by → Trace** or enter a declared name such as `recording.held`
+and choose **Group**. **None** restores one lane. Each lane has a count, **Pin**, and **Top**. The toolbar's
 **Top** ranks statements and directly used entities across all visible
 lanes and the full time range in view, including records beyond the reading
 page. Choose a statement to filter to that callsite. A record in two lanes
@@ -296,10 +295,10 @@ the single positional directory:
 "$bin/sprintr-serve" --input cold=target/cold-0001 --input append=target/append-0001
 ```
 
-In **Log Canvas**, choose **By source** and **Lane-relative**. Each lane
+In **Log**, choose **Group by → Source** and **Lane-relative**. Each lane
 starts at its first record in scope, before filtering. Choose a declared
 argument, then **Highlight** its name **across lanes** to compare different
-values. Switch to **By trace** to align each trace at its own first record,
+values. Switch to **Group by → Trace** to align each trace at its own first record,
 or **Shared time** to compare recorded timestamps. The source selector
 limits the search, including any expansion to surrounding trace records.
 The reader rejects duplicate logical record addresses, incompatible
@@ -308,8 +307,8 @@ declarations and conflicting module maps for the same execution.
 The generator takes a **new directory**, sample count, payload bytes per
 sample and maximum rows per batch. Each sample's `text` argument contains
 varying printable filler so repeated values don't compress the demo down to
-a few KiB. Long strings show a character count in the timeline; use **Show
-text** in record details to inspect the value (a preview for very large fields).
+a few KiB. Long strings show a character count in the log; choose **Inspect**
+then **Load fields and definitions** for a preview.
 The generator writes and releases each sealed batch.
 `--target '#/log.guid/…/log.thread/…/log.record/…'` makes the samples
 refer to an existing record, including one from another execution.
@@ -365,10 +364,11 @@ adds the formatted operation name, parent span ID, flags and tracestate at
 creation, both record addresses, and endpoint counts. This is queryable
 Parquet, not an OTLP Trace Service request. To browse the original logs
 instead, omit `--export-spans`: use **Frequency → span** or click a span ID in
-record details to see its timeline. Each endpoint links to the other.
+**Inspect** to open its log. Each endpoint links to the other.
 
 To find spans by a recorded value, choose **Frequency → attribute**, then
-choose a name and a value. **Matching spans** lists each correlated span once,
+choose a name and a value. The **Matching spans** action beside the filters
+lists each correlated span once,
 even when several of its records match. Declared attributes are shared across
 statements, independent of slot. For an unbound argument, choose **Frequency
 → statement**, then its placeholder, e.g. **shard (args.0)** in `read shard
@@ -399,7 +399,7 @@ Zoom in to reveal more frames in order, down each column. The heading shows
 how many fit until the whole stack is visible. Opening the waterfall from a log
 record shows that record's **Event stack** in its span instead.
 Span lettering below 12 CSS pixels is omitted. Click an event dot for its exact
-record, or press **T** for the selected span's timeline. **Home** or a
+record, or press **T** for the selected span's log. **Home** or a
 double-click on empty space fits the trace. The arrow keys pan; **+** and
 **-** zoom. Press **G** for the entity graph or **L** for the span list.
 
