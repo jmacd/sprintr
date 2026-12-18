@@ -33,7 +33,7 @@ function ts(ns) {
 }
 const recordLink = (name,s,address) => link(name,s,{focus:address,after:null});
 const mapState={pick:null,mark:null,x0:null,x1:null,y0:null,y1:null,layout:null,gz:null,gx:null,gy:null,entity:null,wt0:null,wt1:null,wl0:null,wl1:null,wr0:null,wr1:null};
-// Changing presentation keeps the log's selection, lane layout and reading position.
+// Contextual views keep the log's selection, lane layout and reading position.
 const presentation = view => ({...cursor,...mapState,view,chart:null,after:null,prefix:null,facet:null,label_role:null});
 const pivot = (s,key,value,view="log") => ({...presentation(view),[key]:value,focus:null,focus_ns:null,
   panel:null,field:null,lane_offset:null,summary_lane:null,bins:null,
@@ -44,10 +44,17 @@ const waterfallLink = (s,trace,pick,record=null,layout=null) => link(layout==="g
   {...presentation("waterfall"),chart:trace,pick,mark:record,focus:record,focus_ns:null,layout});
 const facets={attribute:"attr",process:"guid",thread:"thread",statement:"statement",callsite:"statement",trace:"trace",span:"span",definition:"definition",reference:"target"};
 function frequency(s,data) {
-  const facet=s.get("facet")||"process", nav=el("nav",undefined,"entity-refs");
-  for (const k of Object.keys(facets)) nav.append(link(k,s,{...cursor,facet:k,prefix:null}));
+  const facet=s.get("facet")||"process", label=el("label","Frequency by "), select=el("select");
+  for (const k of Object.keys(facets)){
+    select.append(new Option(k,k));
+  }
   const selectedName=s.has("slot")?slotName(s.get("slot"),data.rows[0]?.arg_label||s.get("slot_label")):s.get("attr");
-  $("rows").append(nav,el("h3",facet==="value"?selectedName:facet));
+  if(selectedName)select.append(new Option(`value of ${selectedName}`,"value"));
+  select.value=facet;
+  select.onchange=()=>{location.hash=href(s,{...cursor,facet:select.value,prefix:null});};
+  label.append(select);
+  label.className="lc-frequency";
+  $("rows").append(label);
   if(facet==="value"){
     const form=el("form"), label=el("label","Value starts with"), input=el("input"), submit=el("button","Find");
     input.type="search";input.value=s.get("prefix")||"";input.maxLength=128;
@@ -251,15 +258,19 @@ function details(s,d) {
   }
 }
 let controller;
-function navigation(s,view){
-  for(const id of ["log","frequency","spans"]){
-    const tab=$(id==="spans"?"span-pivot":id), updates=presentation(id);
-    if(id==="frequency")updates.facet=s.has("attr")||s.has("slot")?"value":"attribute";
-    tab.href=href(s,view===id?{}:updates);
-    if(view===id)tab.setAttribute("aria-current","page");else tab.removeAttribute("aria-current");
+const logActions=$("log-actions");
+document.addEventListener("click",e=>{
+  if(logActions.open&&!logActions.contains(e.target))logActions.open=false;
+});
+logActions.addEventListener("focusout",e=>{
+  if(e.relatedTarget&&!logActions.contains(e.relatedTarget))logActions.open=false;
+});
+document.addEventListener("keydown",e=>{
+  if(e.key==="Escape"&&logActions.open){
+    logActions.open=false;
+    logActions.querySelector("summary").focus();
   }
-  $("span-pivot").hidden=view==="spans" || !(s.has("subject")||filterKeys.some(k=>s.has(k)));
-}
+});
 async function legacyPage(s,signal){
   // Older Timeline bookmarks point just before the first record on the page.
   if(!s.has("focus")){
@@ -289,11 +300,15 @@ async function draw() {
   canvasRoot.hidden=!document.body.classList.contains("region-view");
   canvasRoot.textContent=canvasRoot.hidden?"":"Loading trace…";
   document.body.classList.toggle("has-record",s.has("focus"));
-  navigation(s,view);
+  $("log").hidden=view==="log";
+  $("log").href=href(s,presentation("log"));
+  logActions.open=false;
+  logActions.hidden=true;
+  logActions.querySelector("nav").replaceChildren();
   $("chips").replaceChildren();
   if(s.has("subject")){
     const subject=s.get("subject"), action=s.get("mode")==="virtual"?"Virtual log":
-      s.get("mode")==="interacting"?"Interacting traces":s.get("role")||"Direct uses";
+      s.get("mode")==="interacting"?"Traces using":s.get("role")||"Direct uses";
     const chip=link(`${action}: ${subject.split("/defs/").at(-1)} ×`,s,
       {...cursor,mode:null,role:null,subject:null,lane_offset:null,summary_lane:null});
     chip.title=subject;
@@ -312,14 +327,15 @@ async function draw() {
     $("chips").append(link(`${label} ×`,s,remove));
   }
   $("rows").replaceChildren();$("pages").replaceChildren();$("details").textContent="Select a record.";$("status").textContent="Loading...";
+  $("status").removeAttribute("title");
   try{
     if(view==="log"){
       if(s.has("after_time")||s.has("after_address")){
         await legacyPage(s,signal);
         if(signal.aborted)return;
       }
-      await logCanvas($("rows"),s,{signal,get,el,href,link,ts,duration,waterfallLink,filterKeys,status:$("status")});
-      if(!signal.aborted)navigation(s,view);
+      await logCanvas($("rows"),s,{signal,get,el,href,link,ts,duration,presentation,waterfallLink,filterKeys,
+        logActions,status:$("status"),chips:$("chips")});
       return;
     }
     const render=new Map([["frequency",frequency],["spans",spans],["waterfall",waterfall]]).get(view);
@@ -332,7 +348,8 @@ async function draw() {
     if(s.has("after_time")||s.has("after_count")||s.has("after_span")) $("pages").append(link("First page",s,cursor)," · ");
     await render(s,data,signal);if(signal.aborted)return;
     if(restoreMapFocus)document.querySelector(".trace-scroll")?.focus({preventScroll:true});
-    $("status").textContent=view==="waterfall"?`Trace contains ${canvas?data.world.end:data.extent.spans} spans`:`${data.matched} of ${data.total} records`;
+    $("status").textContent=view==="waterfall"?`Trace contains ${canvas?data.world.end:data.extent.spans} spans`:
+      data.matched===data.total?`${data.total} records`:`${data.matched} of ${data.total} records`;
     if(view==="waterfall"&&s.has("focus")&&!document.body.classList.contains("entity-view")&&!document.body.classList.contains("region-view")){
       const p=new URLSearchParams({address:s.get("focus")});if(s.has("after"))p.set("after",s.get("after"));
       try {const d=await get("record",p,signal);if(!signal.aborted)details(s,d);}

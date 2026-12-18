@@ -1,7 +1,17 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>sprintr recording</title><link rel="stylesheet" href="/style.css"><style>#details dd,#chips a{overflow-wrap:anywhere}#chips a{margin-right:.5em}#details dd{white-space:pre-wrap}</style></head>
-<body><header><strong>sprintr</strong> Parquet recording</header><main>
-<fieldset><legend>Filters</legend><div id="chips"></div><span id="status" role="status">Loading...</span><a id="span-pivot" href="#view=spans" hidden>Matching spans</a></fieldset>
-<div class="panes"><section><nav class="tabs" aria-label="Recording views"><a id="log" href="#view=log">Log</a><a id="frequency" href="#view=frequency&facet=attribute">Frequency</a></nav>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light"><title>sprintr recording</title><link rel="stylesheet" href="/style.css"></head>
+<body>
+<header>
+  <strong>sprintr</strong>
+  <a id="log" href="#view=log" hidden>← Back to log</a>
+  <details id="log-actions" hidden>
+    <summary title="Actions for these records"></summary>
+    <nav aria-label="Log actions"></nav>
+  </details>
+  <span id="status" role="status">Loading...</span>
+</header>
+<main>
+<nav id="chips" aria-label="Active filters"></nav>
+<div class="panes"><section>
 <div id="rows"></div><nav id="pages"></nav></section><aside><h2>Record details</h2><div id="details">Select a record.</div></aside></div>
 </main><div id="canvas-root" hidden></div><script src="/browser.js" type="module"></script></body></html>

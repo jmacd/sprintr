@@ -158,7 +158,7 @@ for applications that already own the Rust `log` facade. Filter before calling
 it. A statement definition stores the original level, target, module, file and
 line once per observed callsite; occurrences store the formatted message and
 the active sprintr context. DEBUG and TRACE retain their native OTAP severity.
-In the native viewer, **Frequency → callsite** groups these records by source
+In the native viewer, **record count → Frequency → callsite** groups these records by source
 and opens the individual occurrences. No global logger is installed by the SDK.
 
 The existing logging macros can write directly into the four OTAP **logs**
@@ -239,20 +239,21 @@ references. The second shows recorded associations and the callsite.
 Hover or focus a value for details. The right-hand increment measures time
 since the previous displayed record in that lane; text determines row height.
 
-Select a sample and follow the `recording.requested_by` link to the original
-request, then **Referenced by** back to a sample. **Frequency** ranks the same
-log by process, thread, statement, attribute, definition or reference. It
-counts distinct records across the full selection, including expanded traces.
-Switch back to **Log** to resume at the selected record with the same grouping.
+Choose what you want to explore:
+
+- **A row** opens record details. Follow `recording.requested_by` to the
+  original request and **Referenced by** back to a sample. **Stack** shows the
+  callers. A traced record also offers **Trace waterfall** and **Entity graph**.
+- **A value** opens actions for that value, such as filtering or comparing
+  traces. **Record details** returns to the whole event.
+- **The record count** beside `sprintr` opens actions for the current log.
+  **Frequency** ranks distinct records across the selection. **Time overview**
+  groups them into time bins. Choose **Back to log** or **Back to records**
+  to resume reading.
 
 Use **Up/Down** to step through records, **Left/Right** to follow the first
-record reference or backlink, or choose a specific link in the header.
-**Inspect** (**A**) shows the statement, direct fields and the attributes
-owned by each recorded ancestor. For traced records it links to the
-**Trace waterfall** and **Entity graph**. **Stack** loads the selected event's
-callers. **Esc** closes the panel. **Fit** groups the full selection into
-time bins; choose a count to read its records or **Zoom** to subdivide it.
-Use browser Back to return to the previous selection.
+record reference or backlink, **A** for record details and **Esc** to close.
+Browser Back restores the previous selection.
 
 To compare two requests that share a lock, use the same binaries and a new
 output directory:
@@ -265,28 +266,30 @@ output directory:
 In **Log**, select `metadata` in “waiting for metadata” or in the
 `recording.contested` context below it. The active span identifies request B.
 Both occurrences open the same actions and count as one record.
-**Highlight** keeps the whole log. **Filter by
-recording.contested** selects just the waiter; **Expand current matches
-to traces** brings back request B. **Virtual log** gives the five uses and
-the publication. **Show interacting traces → Search loaded traces** starts
-from all direct uses, putting A beside B with the query that ran while B
-waited. Follow the release reference on B's acquisition to see the exact
-predecessor. The registration trace and an unrelated same-caption lock
-stay outside this comparison.
+Choose **Compare traces using this entity** to see A beside B, including the
+query that ran while B waited. Follow the release reference on B's acquisition
+to see the exact predecessor. The registration trace and an unrelated
+same-caption lock stay outside this comparison.
 
-Choose **Group by → Trace** or enter a declared name such as `recording.held`
-and choose **Group**. **None** restores one lane. Each lane has a count, **Pin**, and **Top**. The toolbar's
-**Top** ranks statements and directly used entities across all visible
+For comparison, **Highlight uses** keeps the whole log. **Filter by
+recording.contested** selects just the waiter. From the record count,
+**Expand current matches to traces** brings back request B.
+**Show all mentions and definitions** gives the five uses and the publication.
+
+From the record count, choose **Group by → Trace**, or choose **Role**, enter
+a declared name such as `recording.held` and select **Group**. Each lane's
+count offers **Pin** and **Summarize lane**. The log's **Summarize visible
+records** ranks statements and directly used entities across all visible
 lanes and the full time range in view, including records beyond the reading
 page. Choose a statement to filter to that callsite. A record in two lanes
 counts as one visible record and two placements.
 
 Select a declared integer argument and choose **Measure** to see its sum,
-minimum and maximum in **Top**. For example, measure `watertown.io.bytes_read`
+minimum and maximum. For example, measure `watertown.io.bytes_read`
 in an object's lane to total the bytes returned. The panel shows both the
 number of values and the number of records carrying them. Each argument
 slot contributes once, even if its record appears in multiple lanes. Select
-**Visible records** to compare with the total across lanes.
+**All visible lanes** to compare with the total across lanes.
 
 To compare closed recordings, supply a name for each directory instead of
 the single positional directory:
@@ -295,9 +298,10 @@ the single positional directory:
 "$bin/sprintr-serve" --input cold=target/cold-0001 --input append=target/append-0001
 ```
 
-In **Log**, choose **Group by → Source** and **Lane-relative**. Each lane
-starts at its first record in scope, before filtering. Choose a declared
-argument, then **Highlight** its name **across lanes** to compare different
+From the record count, choose **Group by → Source**, then open the count
+again for **Lane-relative**. Each lane starts at its first record in scope,
+before filtering. Choose a declared argument, then **Attribute actions →
+Highlight this attribute** to compare different
 values. Switch to **Group by → Trace** to align each trace at its own first record,
 or **Shared time** to compare recorded timestamps. The source selector
 limits the search, including any expansion to surrounding trace records.
@@ -307,7 +311,7 @@ declarations and conflicting module maps for the same execution.
 The generator takes a **new directory**, sample count, payload bytes per
 sample and maximum rows per batch. Each sample's `text` argument contains
 varying printable filler so repeated values don't compress the demo down to
-a few KiB. Long strings show a character count in the log; choose **Inspect**
+a few KiB. Long strings show a character count in the log; select the row
 then **Load fields and definitions** for a preview.
 The generator writes and releases each sealed batch.
 `--target '#/log.guid/…/log.thread/…/log.record/…'` makes the samples
@@ -363,12 +367,12 @@ a valid duration. The [derived view](crates/sprintr-otap/src/browser/otel_spans.
 adds the formatted operation name, parent span ID, flags and tracestate at
 creation, both record addresses, and endpoint counts. This is queryable
 Parquet, not an OTLP Trace Service request. To browse the original logs
-instead, omit `--export-spans`: use **Frequency → span** or click a span ID in
-**Inspect** to open its log. Each endpoint links to the other.
+instead, omit `--export-spans`: use **record count → Frequency → span** or
+click a span ID in **Record context** to open its log. Each endpoint links to the other.
 
-To find spans by a recorded value, choose **Frequency → attribute**, then
-choose a name and a value. The **Matching spans** action beside the filters
-lists each correlated span once,
+To find spans by a recorded value, choose **record count → Frequency → attribute**,
+then choose a name and a value. **Matching spans** under the filtered record
+count lists each correlated span once,
 even when several of its records match. Declared attributes are shared across
 statements, independent of slot. For an unbound argument, choose **Frequency
 → statement**, then its placeholder, e.g. **shard (args.0)** in `read shard

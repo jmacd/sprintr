@@ -8,7 +8,7 @@
 
 ### One Log view
 
-**Log** and **Frequency** are the two primary presentations of the same selection. One chronological lane is the default Log layout. Grouping changes that layout in place. Switching to Frequency counts the full displayed population before lane and time paging; switching back restores the reading position. For a traced record, **Inspect** opens the horizontal waterfall or entity graph. **Matching spans** is a contextual action beside the filters. Existing Timeline and Canvas bookmarks open Log.
+Start with the chronological log. Select a row for its details, a value for its actions, or the record count for actions on the current log. Grouping changes the layout in place. **Frequency** under the count ranks the full displayed population before lane and time paging; **Back to log** restores the reading position. A traced record offers the waterfall and entity graph. A filtered record count offers **Matching spans**. Existing Timeline and Canvas bookmarks open Log.
 
 **Starting in sprintr alone:** Use the [native recording examples](README.md#browse-a-recording-larger-than-the-query-memory-budget) for paging and volume, the [span example](README.md#measure-span-duration-from-logs) for intervals, and the [two-request example](#d-explain-contention-across-traces) below for relationships. The Watertown recordings are external case studies. The design and first prototype should work without a Watertown checkout.
 
@@ -64,9 +64,7 @@ Within a predicate, multiple selected values are alternatives. Separate predicat
 ## 2. Spatial design
 
 ```text
- [Log]   Frequency      Group by: None  Source  Trace   Shared lens
- Predecessor [E23] -> E29 -> Successor [E34]        +2431.670ms elapsed
- ID    Message                                         Since previous
+ sprintr   [55 records]                             +2431.670ms elapsed
  E28   Finish request with status [200]                      +0.022ms  |
        INFO   request = A                               request.rs:88  |
  E29   Acquire the [metadata] lock after release [E23]        +0.023ms  *
@@ -75,7 +73,7 @@ Within a predicate, multiple selected values are alternatives. Separate predicat
        INFO   request = B                             metadata.rs:20  |
 ```
 
-**Start with one log lane, including records outside spans.** Each event takes at least two lines. Content and wrapping determine its height. A long pause takes the same vertical space as a short one. Right-align **Since previous** inside the lane; a narrow time gutter marks distinct instants. Show elapsed time from the origin once for the selection and absolute time on inspection.
+**Start with one log lane, including records outside spans.** Set the log in dark monospaced type on light paper. Separate records with whitespace. Each event takes at least two lines. Content and wrapping determine its height. A long pause takes the same vertical space as a short one. Right-align the increment since the previous record; a narrow time gutter marks distinct instants. Show elapsed time from the origin once for the selection and absolute time on inspection.
 
 The first line is the formatted sentence. Use the normal text color for template literals, a contrasting color and heavier weight for argument values, and underlined links for record references. Brackets in the sketch stand for styling. The second line carries level, context associations and the source location. Hover or focus an association for its role, owner and value details, or the source for the full location and template. Inspection leaves the selection and row layout intact.
 
@@ -162,7 +160,7 @@ The application supplies the semantics. In `waiting for [L]` the waiter may be i
 
 ### A. Read one execution
 
-Open **Log** without a filter. Start in a readable window at the first record; **Fit** shows the full log. Select `pond cat`, examine its command arguments in the panel, then step through chronological records. On a storage return, inspect a numeric argument, the originating statement, the contextual object and the submitting operation. Return to the same row after opening its stack.
+Open **Log** without a filter. Start at the first record; **Time overview** under the count shows the full log. Select `pond cat`, examine its command arguments in the panel, then step through chronological records. On a storage return, inspect a numeric argument, the originating statement, the contextual object and the submitting operation. Return to the same row after opening its stack.
 
 **Success:** The startup record remains reachable even though it has no trace. Reading a child explains its ancestors without assigning it their properties. A selected event retains its address across zoom, grouping and Back.
 
@@ -235,10 +233,10 @@ The actual fixture will also have span lifecycle records. Count those by the sam
 
 ## 5. Left panel and navigation
 
-Use the existing left-attached, light, translucent panel language and main pager font. Preserve the `key = value` table with one row per attribute. Keep the panel out of pointer handling until pinned; **A** pins, **Esc** dismisses. The pinned panel can reserve room so the first lane stays readable. The toolbar and an **Add view** control make important actions discoverable without shortcuts.
+Keep one light, left-attached panel in the log's typeface. A row opens record details with a `key = value` table. A value opens just its own actions. **A** toggles record details, **Esc** dismisses. Summaries belong to the record count for the log or a lane.
 
 ```text
- [Scope: Visible]                 [+ Add view]
+ [Scope: Visible]                       [Close]
  Records  800       Placements  812     Lanes  3
  Top entities                       [Records]
    Metadata lock L                       37
@@ -333,7 +331,7 @@ For the append case, take `target` from a `watertown.io.target` occurrence for `
 
 ### Gate 3: one-lane native prototype
 
-Open a [native recording](README.md#browse-a-recording-larger-than-the-query-memory-budget) in **Log**. Start with the untraced startup event. Step to a sample, inspect the colored argument, follow its request reference, and use Back. On a span recording, **Inspect** shows the active operation and its recorded parents, with attributes grouped by owner. Open **Stack** and return to the selected event. **Fit** shows the selection across time; drill into a nonempty bin by count or **Zoom**.
+Open a [native recording](README.md#browse-a-recording-larger-than-the-query-memory-budget) in **Log**. Start with the untraced startup event. Step to a sample, inspect the colored argument, follow its request reference, and use Back. On a span recording, selecting the row shows the active operation and its recorded parents, with attributes grouped by owner. Open **Stack** and return to the selected event. **Time overview** shows the selection across time; drill into a nonempty bin by count or **Zoom**.
 
 `/api/canvas/window` accepts the existing Timeline predicates, optional qualified `focus` and half-open `[from_ns,to_ns)` range. Reading returns up to 32 records around the selected address, including ordered formatting runs, associations and backlinks. `previous_ns` supplies the first delta even when the previous event lies outside the requested range. `previous` and `next` address the adjacent off-page records. `bins=1..128` requests an integer-nanosecond overview instead; counts precede paging. `/api/canvas/scope` follows up to 32 recorded parent links for one trace and span. Stacks and extended field previews load on demand.
 
@@ -370,6 +368,6 @@ The four investigations give one concrete reason to add a control: in [C](#c-exp
 | Optional summaries | Add **Measure** for declared integer arguments | The reader can total returned bytes in one lane or across visible records, including off-page observations, without leaving the investigation. |
 | Retiring older views | Merge Timeline and Canvas into **Log** | One lane already provides the chronological reading order. Frequency ranks individual values, the waterfall compares span durations, and the entity graph plots object byte ranges. |
 
-**Walkthrough.** Group by `watertown.io.target`, select a byte count in the `2.parquet` lane, and choose **Measure watertown.io.bytes_read in this lane**. The expected result for the append case is 8 values on 8 records totaling 2,023 bytes. The 799 direct uses and 800 virtual-log members answer different questions. A metadata-only record contributes no sample. The native fixture reproduces the counts and total with illustrative values.
+**Walkthrough.** Group by `watertown.io.target`, select a byte count in the `2.parquet` lane, and choose **Measure in this lane**. The expected result for the append case is 8 values on 8 records totaling 2,023 bytes. The 799 direct uses and 800 virtual-log members answer different questions. A metadata-only record contributes no sample. The native fixture reproduces the counts and total with illustrative values.
 
 `summary=true&measure=NAME` adds `summary.numeric` to the window response. It uses the same distinct addresses as Top, including `summary_lane` and the current time window. Each declared numeric slot contributes once. Two slots on one record count as two values on one record; additional placements of that record add nothing. Counts, sum, minimum and maximum travel as exact decimal strings. An empty sample set has zero counts and no numeric result.

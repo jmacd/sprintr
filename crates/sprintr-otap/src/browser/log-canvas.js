@@ -18,7 +18,7 @@ function typeName(type){
   return type?.entity?`entity<${type.entity}>`:type;
 }
 
-export async function logCanvas(host,s,{signal,get,el,href,link,ts,duration,waterfallLink,filterKeys,status}){
+export async function logCanvas(host,s,{signal,get,el,href,link,ts,duration,presentation,waterfallLink,filterKeys,logActions,status,chips}){
   const top=s.get("panel")==="top", mode=s.get("mode"), grouped=s.has("group");
   const expanded=mode==="expand" || mode==="interacting";
   const query=new URLSearchParams(s);
@@ -51,18 +51,19 @@ export async function logCanvas(host,s,{signal,get,el,href,link,ts,duration,wate
     if(relative)s.set("focus_ns",selected.clock_ns);
   }
   const time=t=>milliseconds(BigInt(t)-BigInt(data.origin_ns));
-  const tools=el("nav",undefined,"lc-tools"), body=el("div",undefined,"lc-body");
+  const tools=logActions.querySelector("nav"), body=el("div",undefined,"lc-body");
   const list=el("div",undefined,"lc-list"), tip=el("div",undefined,"lc-tip");
   tip.hidden=true;tip.setAttribute("role","tooltip");
   const all={bins:null,from_ns:null,to_ns:null};
-  const choose=address=>({...all,focus:address,focus_ns:null,panel:null,field:null,after:null});
+  const close={panel:null,field:null,after:null};
+  const choose=address=>({...all,...close,focus:address,focus_ns:null});
   const step=(address,clock)=>({focus:address,focus_ns:relative?clock:null,field:null,after:null});
   const resetLanes={lane_offset:null,lane_search:null,pin:null,summary_lane:null};
-  const group=(group,by=null)=>({...resetLanes,group,by,focus_ns:null,
+  const group=(group,by=null)=>({...resetLanes,...close,group,by,focus_ns:null,
     ...(relative?{from_ns:null,to_ns:null,relative:group?true:null}:{})});
   const clearSeed={mode:null,role:null,subject:null};
   const predicateChange={lane_offset:null,summary_lane:null,mode:mode==="interacting"?"expand":mode};
-  const fresh={...clearSeed,...group(null),...all,panel:null,field:null,after:null,slot_label:null,highlight_attr:null};
+  const fresh={...clearSeed,...group(null),...all,slot_label:null,highlight_attr:null};
   const predicates=filterKeys.filter(k=>k!=="guid" && k!=="source");
   for(const k of predicates)fresh[k]=null;
   const statementFilter=statement=>({...predicateChange,statement,
@@ -72,26 +73,21 @@ export async function logCanvas(host,s,{signal,get,el,href,link,ts,duration,wate
   const explore=(r,f)=>({...inspectRow(r),field:fieldKey(f)});
   const stats=lane=>({panel:"top",summary_lane:lane,field:null});
   const describe=target=>target.includes("/defs/")?target.split("/defs/")[1]:shortAddress(target);
-  const banner=el("div",undefined,"lc-tools lc-selection");
-  if(s.has("highlight"))banner.append(link(`Highlight: ${describe(s.get("highlight"))} ×`,s,{highlight:null}));
-  if(s.has("highlight_attr"))banner.append(link(`Highlight: ${s.get("highlight_attr")} ×`,s,{highlight_attr:null}));
-  if(expanded){
-    banner.append(link("Matches only",s,{...group(null),mode:s.has("subject")?"uses":null}));
-  }else if(mode!=="virtual" && (s.has("subject")||predicates.some(k=>s.has(k)))){
-    banner.append(link("Expand current matches to traces",s,{...group("trace"),mode:"expand"}));
+  if(grouped)chips.append(link(`Grouped by ${s.get("by")||s.get("group")} ×`,s,group(null)));
+  if(s.has("highlight"))chips.append(link(`Highlight: ${describe(s.get("highlight"))} ×`,s,{highlight:null}));
+  if(s.has("highlight_attr"))chips.append(link(`Highlight: ${s.get("highlight_attr")} ×`,s,{highlight_attr:null}));
+  if(mode==="interacting")chips.append(link("Matches only",s,{...group(null),mode:"uses"}));
+  if(s.has("bins"))chips.append(link("Back to records",s,{bins:null}));
+  if(s.has("from_ns"))chips.append(link("Full range",s,all));
+  const frequency={...presentation("frequency"),facet:s.has("attr")||s.has("slot")?"value":"attribute"};
+  tools.append(link("Frequency",s,frequency));
+  if(!top && data.visible!=="0")tools.append(link("Summarize visible records",s,stats(null)));
+  if(!s.has("bins")||s.has("from_ns"))tools.append(link("Time overview",s,{...all,...close,bins:32}));
+  if(s.has("subject")||filterKeys.some(k=>s.has(k)))tools.append(link("Matching spans",s,presentation("spans")));
+  if(!expanded && mode!=="virtual" && (s.has("subject")||predicates.some(k=>s.has(k)))){
+    tools.append(link("Expand current matches to traces",s,{...group("trace"),mode:"expand"}));
   }
-  if(banner.childNodes.length)host.append(banner);
-  const read=link("Read",s,{bins:null}),fit=link("Fit",s,{...all,bins:32,panel:null});
-  (s.has("bins")?fit:read).setAttribute("aria-current","page");
-  tools.append(read,fit,link("First record",s,choose(null)));
-  const grouping=el("form",undefined,"lc-group"), role=el("input"), names=el("datalist");
-  names.id="lc-roles";
-  const roles=new Set(data.rows.flatMap(r=>r.fields.filter(f=>!f.slot_owner).map(f=>f.name)));
-  for(const name of [...roles].sort())names.append(new Option(name,name));
-  role.setAttribute("list",names.id);role.placeholder="Declared role";role.value=s.get("by")||"";
-  role.setAttribute("aria-label","Declared role or attribute");role.required=true;
-  grouping.append(role,names,el("button","Group"));
-  grouping.onsubmit=e=>{e.preventDefault();location.hash=href(s,group("role",role.value));};
+  tools.append(link("First record",s,choose(null)));
   if(data.sources.length>1){
     const sources=el("select");
     sources.setAttribute("aria-label","Recording scope");
@@ -101,13 +97,28 @@ export async function logCanvas(host,s,{signal,get,el,href,link,ts,duration,wate
     sources.onchange=()=>{location.hash=href(s,{...all,...resetLanes,source:sources.value||null,focus_ns:null});};
     tools.append(sources);
   }
-  tools.append(el("span","Group by","meta"));
-  for(const [name,label] of [[null,"None"],["source","Source"],["trace","Trace"]]){
-    const option=link(label,s,group(name));
-    if(s.get("group")===name)option.setAttribute("aria-current","true");
-    tools.append(option);
+  const label=el("label","Group by "), dimension=el("select");
+  for(const [value,name] of [["","None"],["source","Source"],["trace","Trace"],["role","Role"]]){
+    if(value==="source"&&data.sources.length===1&&s.get("group")!=="source")continue;
+    dimension.append(new Option(name,value));
   }
-  tools.append(grouping,link("Top",s,stats(null)));
+  dimension.value=s.get("group")||"";
+  label.append(dimension);
+  const grouping=el("form",undefined,"lc-group"), role=el("input"), names=el("datalist");
+  names.id="lc-roles";
+  const roles=new Set(data.rows.flatMap(r=>r.fields.filter(f=>!f.slot_owner).map(f=>f.name)));
+  for(const name of [...roles].sort())names.append(new Option(name,name));
+  role.setAttribute("list",names.id);role.placeholder="Declared role";role.value=s.get("by")||"";
+  role.setAttribute("aria-label","Declared role or attribute");role.required=true;
+  grouping.append(role,names,el("button","Group"));
+  grouping.hidden=dimension.value!=="role";
+  dimension.onchange=()=>{
+    grouping.hidden=dimension.value!=="role";
+    if(grouping.hidden)location.hash=href(s,group(dimension.value||null));
+    else role.focus();
+  };
+  grouping.onsubmit=e=>{e.preventDefault();location.hash=href(s,group("role",role.value));};
+  tools.append(label,grouping);
   if(grouped){
     for(const [value,label] of [[false,"Shared time"],[true,"Lane-relative"]]){
       const option=link(label,s,{relative:value||null,focus_ns:null,from_ns:null,to_ns:null});
@@ -116,27 +127,27 @@ export async function logCanvas(host,s,{signal,get,el,href,link,ts,duration,wate
       tools.append(option);
     }
   }
-  if(s.has("from_ns"))tools.append(link("Full range",s,all));
-  const previous=()=>link("Earlier",s,step(data.previous,data.previous_clock_ns));
-  const next=()=>link("Later",s,step(data.next,data.next_clock_ns));
-  if(data.previous)tools.append(previous());
-  if(data.next)tools.append(next());
-  status.textContent=`${data.matched} matched · ${data.displayed} displayed · ${data.total} loaded`;
-  tools.append(el("span",`${data.visible} visible · ${data.placements} placements`,"meta"));
-  host.append(tools,tip);
+  const counts=[];
+  if(data.matched!==data.displayed)counts.push(`${data.matched} matched`);
+  counts.push(data.displayed===data.total?`${data.total} records`:`${data.displayed} of ${data.total} records`);
+  if(data.visible!==data.displayed)counts.push(`${data.visible} visible`);
+  if(data.placements!==data.visible)counts.push(`${data.placements} placements`);
+  logActions.querySelector("summary").textContent=counts.join(" · ");
+  logActions.hidden=false;
+  status.textContent="";
+  host.append(tip);
   if(grouped){
-    const nav=el("nav",undefined,"lc-tools"), search=el("form",undefined,"lc-group"), input=el("input");
+    const nav=el("div",undefined,"lc-tools"), search=el("form",undefined,"lc-group"), input=el("input");
     input.type="search";input.placeholder="Search lanes";input.value=s.get("lane_search")||"";
     input.setAttribute("aria-label","Search lanes");
     search.append(input,el("button","Find"));
     search.onsubmit=e=>{e.preventDefault();location.hash=href(s,{lane_search:input.value||null,lane_offset:null,summary_lane:null});};
     const offset=Number(s.get("lane_offset")??((data.lanes[0]?.pos??1)-1)), size=data.lanes.some(l=>l.pinned)?2:3;
-    nav.append(el("strong",`${s.get("by")||s.get("group")} · ${data.lane_count} lanes`),search);
-    if(relative)nav.append(el("span","Aligned by elapsed time, not simultaneity","meta"));
+    nav.append(el("strong",`${data.lane_count} lanes`),search);
     if(offset)nav.append(link("Previous lanes",s,{lane_offset:Math.max(0,offset-size),summary_lane:null}));
     if(offset+data.lanes.length<data.lane_count)nav.append(link("Next lanes",s,{lane_offset:offset+size,summary_lane:null}));
     if(offset || s.has("lane_search") || s.has("pin"))nav.append(link("Reset lanes",s,resetLanes));
-    host.append(nav);
+    if(data.lane_count>3 || offset || s.has("lane_search") || s.has("pin"))tools.append(nav);
   }
   if(focus && (s.has("bins")?data.outside:!selected)){
     const outside=el("div","Selected record is outside this window or unavailable. ","lc-warning");
@@ -149,21 +160,27 @@ export async function logCanvas(host,s,{signal,get,el,href,link,ts,duration,wate
     return;
   }
   function entityActions(host,target,role){
-    host.append(link("Highlight",s,{highlight:target,highlight_attr:null}));
-    if(role)host.append(link(`Filter by ${role}`,s,{...predicateChange,mode:"uses",subject:target,role}));
-    host.append(link("Virtual log",s,{...fresh,mode:"virtual",subject:target,highlight:null}));
-    const confirm=el("details"), replaced=predicates.filter(k=>s.has(k)).map(k=>`${k} = ${s.get(k)}`);
+    host.append(link("Highlight uses",s,{...close,highlight:target,highlight_attr:null}),
+      link("Show all mentions and definitions",s,{...fresh,mode:"virtual",subject:target,highlight:null}));
+    if(role)host.append(link(`Filter by ${role}`,s,{...close,...predicateChange,mode:"uses",subject:target,role}));
+    const compare={...fresh,group:"trace",relative:null,mode:"interacting",subject:target,highlight:null};
+    const replaced=predicates.filter(k=>s.has(k)).map(k=>`${k} = ${s.get(k)}`);
     if(s.has("subject"))replaced.push(`${s.get("role")||mode} = ${describe(s.get("subject"))}`);
-    confirm.append(el("summary","Show interacting traces"),
-      el("p",`Find direct uses of ${describe(target)} in any role and show their complete traces.`));
-    if(replaced.length)confirm.append(el("p",`Replaces: ${replaced.join(", ")}.`));
-    confirm.append(link("Search loaded traces",s,{...fresh,group:"trace",relative:null,mode:"interacting",subject:target,highlight:null}));
+    if(!replaced.length){
+      host.append(link("Compare traces using this entity",s,compare));
+      return;
+    }
+    const confirm=el("details");
+    confirm.append(el("summary","Compare traces using this entity"),
+      el("p",`Find direct uses of ${describe(target)} in any role and show their complete traces.`),
+      el("p",`Replaces: ${replaced.join(", ")}.`),link("Search loaded traces",s,compare));
     host.append(confirm);
   }
   function summaryPanel(){
     const panel=el("aside",undefined,"lc-inspector"), lane=data.lanes.find(l=>l.lane===s.get("summary_lane"));
     const nav=el("nav",undefined,"lc-tools");
-    nav.append(link("Visible records",s,stats(null)),link("Close",s,{panel:null,summary_lane:null}));
+    if(lane)nav.append(link("All visible lanes",s,stats(null)));
+    nav.append(link("Close",s,{...close,summary_lane:null}));
     panel.append(nav,el("strong",`${lane?.label??"All visible lanes"} · ${lane?.visible??data.visible} records`));
     const numeric=data.summary.numeric;
     if(numeric){
@@ -222,37 +239,14 @@ export async function logCanvas(host,s,{signal,get,el,href,link,ts,duration,wate
   const previousOffset=page?.selected===focus?page.offset:null;
   if(!reuse)page={key:key.toString(),camera:camera.toString(),anchor:query.get("focus"),anchorNs:query.get("focus_ns"),data,
     top:sameWindow?page.top:0,left:sameWindow?page.left:0};
-  const related=new Set();
   const outgoing=selected?.fields.filter(f=>f.target && !f.entity_key && f.origin)??[];
   const incoming=selected?.backlinks??[];
+  const related=new Set([...outgoing.map(f=>f.origin),...incoming.map(f=>f.source)]);
   if(selected){
-    const links=el("nav",undefined,"lc-links");
-    const neighbors=(label,fields,key)=>{
-      if(!fields.length)return;
-      const group=el("span",label);
-      for(const f of fields){
-        const address=f[key];
-        related.add(address);
-        const ref=link(`${f.name??f.field} · ${shortAddress(address)}`,s,choose(address));
-        ref.title=address;
-        group.append(" ",ref);
-      }
-      links.append(group);
-    };
-    neighbors("References",outgoing,"origin");
-    links.append(el("strong",shortAddress(selected.address)));
-    neighbors("Referenced by",incoming,"source");
-    if(selected.more_backlinks){
-      links.append(link("All mentions",new URLSearchParams(),{view:"log",target:selected.address}));
-    }
-    links.append(el("span",`${selected.source_name} · ${time(selected.clock_ns)} ${relative?"lane ":""}elapsed`,"meta"));
-    tools.insertBefore(link("Inspect",s,{panel:"record"}),tools.lastChild);
-    tools.insertBefore(link("Stack",s,{panel:"stack"}),tools.lastChild);
-    host.append(links);
+    status.textContent=`${time(selected.clock_ns)} ${relative?"lane ":""}elapsed`;
+    status.title=`${selected.source_name} · ${ts(selected.time_ns)}`;
   }
-  const head=el("div",undefined,"lc-head meta");
-  const legend=el("span","Message · ");
-  legend.append(el("b","argument","lc-arg")," · ",el("b","reference","lc-ref"));
+  const head=el("div",undefined,"lc-head");
   if(grouped){
     list.classList.add("lc-grouped");
     list.style.setProperty("--lanes",data.lanes.length);
@@ -260,15 +254,18 @@ export async function logCanvas(host,s,{signal,get,el,href,link,ts,duration,wate
       const header=el("div",undefined,"lc-lane");
       const title=el("strong",lane.label);
       title.title=`${lane.target||lane.lane}\nFirst event: ${ts(lane.origin_ns)}`;
-      header.append(title,el("span",`${lane.visible} in range · ${lane.records} records`),
-        link(lane.pinned?"Unpin":"Pin",s,{pin:lane.pinned?null:lane.lane,lane_offset:null,summary_lane:null}),
-        link("Top",s,stats(lane.lane)));
-      if(lane.target)header.append(link("Highlight",s,{highlight:lane.target,highlight_attr:null}));
+      const options=el("details"), actions=el("nav",undefined,"lc-tools");
+      options.append(el("summary",lane.visible===lane.records?`${lane.records} records`:`${lane.visible} of ${lane.records} records`),actions);
+      actions.append(link("Summarize lane",s,stats(lane.lane)),
+        link(lane.pinned?"Unpin":"Pin",s,{pin:lane.pinned?null:lane.lane,lane_offset:null,summary_lane:null}));
+      if(lane.target)actions.append(link("Highlight",s,{highlight:lane.target,highlight_attr:null}));
+      header.append(title,options);
       if(relative)header.append(el("small",`Zero: ${ts(lane.origin_ns)}`));
       head.append(header);
     }
-  }else head.append(el("span","Thread : ID"),legend,el("span","Since previous"));
-  list.append(head);
+    list.append(head);
+  }
+  if(data.previous)list.append(link("Earlier records",s,step(data.previous,data.previous_clock_ns)));
 
   function hide(){tip.hidden=true;}
   function inspect(node,detail,active){
@@ -311,7 +308,7 @@ export async function logCanvas(host,s,{signal,get,el,href,link,ts,duration,wate
       if(r.marked_fields?.includes(field?.field))value.classList.add("lc-mark");
       const type=run.type===2?"u64":run.type===1?"string":typeName(field?.declaration?.type)??(field?.entity_key?"entity":"record");
       const detail=[run.name||field?.name||`args.${run.slot}`,`${type} · argument ${run.slot}${run.format?` · :${run.format}`:""}`,
-        field?.declaration?.desc,run.type===1 && run.value!=null?JSON.stringify(run.value):run.value??run.target??`${run.chars} characters · Inspect for preview`,
+        field?.declaration?.desc,run.type===1 && run.value!=null?JSON.stringify(run.value):run.value??run.target??`${run.chars} characters · Open record details for a preview`,
         run.shortened?"Shortened for display":null].filter(Boolean).join("\n");
       line.append(inspect(value,detail,active));
     }
@@ -324,18 +321,14 @@ export async function logCanvas(host,s,{signal,get,el,href,link,ts,duration,wate
     for(const f of r.fields){
       if(f.field?.startsWith("args."))continue;
       const item=el("span",f.name==="log.level"?"":`${f.name} = `);
-      if(f.target){
-        item.append(reference(r,f));
-        inspect(item,fieldDetail(f),active);
-      }else{
-        item.append(f.label+(f.shortened?"…":""));
-        inspect(item,fieldDetail(f),active);
-      }
+      item.append(f.target?reference(r,f):link(f.label+(f.shortened?"…":""),s,explore(r,f)));
+      inspect(item,fieldDetail(f),active);
       if(r.marked_fields?.includes(fieldKey(f)))item.classList.add("lc-mark");
       line.append(item);
     }
     if(r.defined)line.append(el("strong","Defines highlighted entity","lc-mark"));
     if(expanded && r.matched)line.append(el("strong","Seed match","lc-mark"));
+    if(r.backlinks.length)line.append(link(`Referenced by ${r.backlinks.length}${r.more_backlinks?"+":""}`,s,inspectRow(r)));
     if(r.more_fields)line.append(link("More fields",s,inspectRow(r)));
     if(r.span_id){
       const span=link(r.span_name||r.span_id,s,inspectRow(r));
@@ -348,6 +341,9 @@ export async function logCanvas(host,s,{signal,get,el,href,link,ts,duration,wate
     return line;
   }
 
+  const first=data.rows[0];
+  const oneThread=data.rows.every(r=>r.guid===first.guid && r.thread===first.thread);
+  list.classList.toggle("lc-single-thread",oneThread);
   let prev=data.previous_ns, instant, activeRow, columns;
   for(const [index,r] of data.rows.entries()){
     if(!instant || prev!==r.clock_ns){
@@ -364,20 +360,21 @@ export async function logCanvas(host,s,{signal,get,el,href,link,ts,duration,wate
       row.classList.toggle("lc-related",related.has(r.address));
       row.classList.toggle("lc-highlight",r.uses>0 || r.defined);
       row.dataset.index=index;
-      const id=link(`${r.thread}:${r.seq}`,s,step(r.address,r.clock_ns));
+      const id=link(oneThread?`#${r.seq}`:`${r.thread}:${r.seq}`,s,inspectRow(r));
       id.tabIndex=active || (!selected && index===0)?0:-1;
       id.className="lc-id";
       id.title=r.address;
+      id.setAttribute("aria-label",`Inspect thread ${r.thread}, record ${r.seq}`);
       if(active){activeRow??=row;id.setAttribute("aria-current","true");}
       const delta=el("span",position.previous_ns==null?"—":milliseconds(BigInt(r.time_ns)-BigInt(position.previous_ns)),"lc-delta");
-      delta.title=ts(r.time_ns);
+      delta.title=`${position.previous_ns==null?"First in lane":"Since previous record"} · ${ts(r.time_ns)}`;
       row.append(id,sentence(r,active),delta,secondary(r,active));
       row.onclick=e=>{if(!e.target.closest("a,[data-detail]"))location.hash=id.hash;};
       (grouped?columns.get(position.lane):instant).append(row);
     }
     prev=r.clock_ns;
   }
-  if(data.next)list.append(next());
+  if(data.next)list.append(link("Later records",s,step(data.next,data.next_clock_ns)));
   const panel=el("aside",undefined,"lc-inspector");
   if(!top && s.has("panel") && selected)body.append(panel);
   body.append(list);host.append(body);
@@ -395,31 +392,32 @@ export async function logCanvas(host,s,{signal,get,el,href,link,ts,duration,wate
     const column=activeRow.closest(".lc-column");
     if(column && (column.offsetLeft<list.scrollLeft || column.offsetLeft+column.offsetWidth>list.scrollLeft+list.clientWidth))
       list.scrollLeft=column.offsetLeft;
-    if(!(sameWindow && page.selected===focus) &&
+    if(!(sameWindow && page.selected===focus && page.width===list.clientWidth) &&
         (rowOffset()<head.offsetHeight || rowOffset()+activeRow.offsetHeight>list.clientHeight))
       list.scrollTop+=rowOffset()-Math.max(head.offsetHeight,(list.clientHeight-activeRow.offsetHeight)/2);
     activeRow.querySelector(".lc-id").focus({preventScroll:true});
   }
+  page.width=list.clientWidth;
   host.addEventListener("keydown",e=>{
-    if(signal.aborted || e.ctrlKey || e.metaKey || e.altKey || e.target.matches("input,select,textarea"))return;
+    if(signal.aborted || logActions.open || e.ctrlKey || e.metaKey || e.altKey || e.target.matches("input,select,textarea"))return;
     if(e.key==="Escape" && !tip.hidden){hide();return;}
     const index=Number(e.target.closest(".lc-row")?.dataset.index);
     const up=data.rows[index-1], down=data.rows[index+1];
     const move={ArrowUp:up?step(up.address,up.clock_ns):data.previous&&step(data.previous,data.previous_clock_ns),
       ArrowDown:down?step(down.address,down.clock_ns):data.next&&step(data.next,data.next_clock_ns),
       ArrowLeft:outgoing.length&&choose(outgoing[0].origin),ArrowRight:incoming.length&&choose(incoming[0].source),
-      a:{panel:s.has("panel")?null:"record"},Escape:{panel:null}}[e.key];
+      a:s.has("panel")?close:{panel:"record"},Escape:close}[e.key];
     if(!move || (e.key.startsWith("Arrow")&&!Number.isInteger(index)))return;
     e.preventDefault();location.hash=href(s,move);
   },{signal});
   if(top || !selected || !s.has("panel"))return;
   const r=selected;
-  const actions=el("nav",undefined,"lc-tools");
-  actions.append(link("Record",s,{panel:"record"}),link("Stack",s,{panel:"stack"}));
-  if(r.span_id)actions.append(waterfallLink(s,r.trace_id,r.span_id,r.address),
-    waterfallLink(s,r.trace_id,r.span_id,r.address,"graph"));
-  actions.append(link("Close",s,{panel:null,field:null,after:null}));
-  panel.append(actions,el("strong",`${r.source_name} · ${ts(r.time_ns)}`),el("p",r.address,"address"),el("p",r.message,"message"));
+  const field=r.fields.find(f=>fieldKey(f)===s.get("field"));
+  const actions=el("nav",undefined,"lc-tools"), stack=s.get("panel")==="stack";
+  if(field || stack)actions.append(link("Record details",s,inspectRow(r)));
+  else actions.append(link("Stack",s,{panel:"stack"}));
+  actions.append(link("Close",s,close));
+  panel.append(actions);
   const load=(path,params)=>get(path,new URLSearchParams(params),signal);
   function table(items){
     const dl=el("dl");
@@ -429,7 +427,8 @@ export async function logCanvas(host,s,{signal,get,el,href,link,ts,duration,wate
     return dl;
   }
   try{
-    if(s.get("panel")==="stack"){
+    if(stack){
+      panel.append(el("h3",`Stack · #${r.seq}`));
       const capture=await load("record-stack",{address:r.address});
       if(signal.aborted)return;
       const source=capture.source, frames=el("ol");
@@ -439,6 +438,56 @@ export async function logCanvas(host,s,{signal,get,el,href,link,ts,duration,wate
       panel.append(frames);
       if(!capture.frames.length)panel.append(el("p","No caller frames recorded."));
       return;
+    }
+    const statement=`${r.guid}:${r.stmt}`;
+    if(field){
+      const menu=el("div",undefined,"lc-actions");
+      panel.append(el("h3",field.name),el("strong",field.target?caption(field):field.label+(field.shortened?"…":"")));
+      if(field.declaration?.desc)panel.append(el("p",field.declaration.desc,"meta"));
+      if(field.target){
+        entityActions(menu,field.target,field.slot_owner?null:field.name);
+        if(field.origin)menu.append(link("Open definition",s,{...choose(field.origin),panel:"record"}));
+        else panel.append(el("p",`Unresolved: ${field.target}`,"lc-warning"));
+      }else{
+        const filter=field.slot_owner?{statement,slot:field.field.slice(5),attr:null}:
+          {attr:field.name,slot:null,slot_label:null};
+        menu.append(link("Filter this value",s,{...close,...predicateChange,...filter,val:field.value}),
+          link("Frequency of values",s,{...frequency,...predicateChange,...filter,facet:"value",val:null}));
+        if(!field.slot_owner && field.declaration?.type==="u64" && field.field?.startsWith("args.")){
+          const lane=r.positions?.length===1?r.positions[0].lane:null;
+          menu.append(link(`Measure in ${lane?"this lane":"visible records"}`,s,
+            {...stats(lane),measure:field.name}));
+        }
+      }
+      if(!field.slot_owner){
+        const more=el("details"), options=el("div",undefined,"lc-actions");
+        options.append(link("Highlight this attribute",s,{...close,highlight:null,highlight_attr:field.name}),
+          link("Group by this attribute",s,group("role",field.name)));
+        more.append(el("summary","Attribute actions"),options);
+        menu.append(more);
+      }
+      panel.append(menu);
+      return;
+    }
+    panel.append(el("strong",`${r.source_name} · ${ts(r.time_ns)}`));
+    const neighbors=(label,fields,key)=>{
+      if(!fields.length)return;
+      panel.append(el("h3",label),table(fields.map(f=>{
+        const ref=link(shortAddress(f[key]),s,choose(f[key]));
+        ref.title=f[key];
+        return [f.name??f.field,ref];
+      })));
+    };
+    neighbors("References",outgoing,"origin");
+    neighbors("Referenced by",incoming,"source");
+    if(r.more_backlinks)panel.append(link("All mentions",new URLSearchParams(),{view:"log",target:r.address}));
+    if(r.fields.length)panel.append(el("h3","On this record"),table(r.fields.map(f=>[f.name,
+      link(f.target?caption(f):f.label+(f.shortened?"…":""),s,explore(r,f))])));
+    if(r.span_id){
+      const views=el("nav",undefined,"lc-tools");
+      views.append(waterfallLink(s,r.trace_id,r.span_id,r.address),
+        waterfallLink(s,r.trace_id,r.span_id,r.address,"graph"));
+      panel.append(views);
     }
     const identity=[
       ["Logger",r.logger],
@@ -455,35 +504,13 @@ export async function logCanvas(host,s,{signal,get,el,href,link,ts,duration,wate
       }
     }
     if(r.callsite)identity.push(["Callsite",r.callsite]);
-    panel.append(el("h3","Statement"),el("p",r.template??"Missing statement","message"),
-      el("p",`${r.source_file??r.logger}:${r.source_line??"?"} · ${r.guid}:${r.stmt}`,"address"));
-    const statement=`${r.guid}:${r.stmt}`;
-    panel.append(link("Filter this statement",s,statementFilter(statement)));
-    if(r.statement_origin)panel.append(" · ",link("Statement definition",s,{...choose(r.statement_origin),panel:"record"}));
-    const field=r.fields.find(f=>fieldKey(f)===s.get("field"));
-    if(field){
-      const menu=el("div",undefined,"lc-actions");
-      menu.append(el("strong",field.name),el("span",field.target?caption(field):field.label));
-      if(field.target){
-        entityActions(menu,field.target,field.slot_owner?null:field.name);
-        if(field.origin)menu.append(link("Open definition",s,{...choose(field.origin),panel:"record"}));
-      }else{
-        const filter=field.slot_owner?{statement,slot:field.field.slice(5),attr:null}:
-          {attr:field.name,slot:null,slot_label:null};
-        menu.append(link("Filter this value",s,{...predicateChange,...filter,val:field.value}));
-        if(!field.slot_owner && field.declaration?.type==="u64" && field.field?.startsWith("args.")){
-          const lane=r.positions?.length===1?r.positions[0].lane:null;
-          menu.append(link(`Measure ${field.name} in ${lane?"this lane":"visible records"}`,s,
-            {...stats(lane),measure:field.name}));
-        }
-      }
-      if(!field.slot_owner)menu.append(
-        link(`Highlight ${field.name} across lanes`,s,{highlight:null,highlight_attr:field.name}),
-        link(`Group by ${field.name}`,s,group("role",field.name)));
-      panel.append(menu);
-    }
-    panel.append(el("h3","Record context"),table(identity),el("h3","On this record"),table(r.fields.map(f=>[f.name,
-      link(f.target?caption(f):f.label+(f.shortened?"…":""),s,explore(r,f))])));
+    const source=el("details"), context=el("details");
+    source.append(el("summary","Statement"),el("p",r.template??"Missing statement","message"),
+      el("p",`${r.source_file??r.logger}:${r.source_line??"?"} · ${statement}`,"address"),
+      link("Filter this statement",s,{...close,...statementFilter(statement)}));
+    if(r.statement_origin)source.append(" · ",link("Statement definition",s,{...choose(r.statement_origin),panel:"record"}));
+    context.append(el("summary","Record context"),el("p",r.address,"address"),table(identity));
+    panel.append(source,context);
     const fields=el("div"), more=el("button","Load fields and definitions");
     fields.append(more);panel.append(fields);
     let after=s.get("after")||"";
