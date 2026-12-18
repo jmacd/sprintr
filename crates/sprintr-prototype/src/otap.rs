@@ -123,22 +123,38 @@ impl<'a> ScalarArgs<'a> {
         let start = scratch.as_slice().len();
         let mut bytes = 0usize;
         for (&key, &value) in keys.iter().zip(values) {
-            let scalar = if let Value::GlobalRecord(role, target) = value {
-                if let Some(role) = role {
-                    role.check_relation(record_relation)?;
+            let offset = scratch.as_slice().len();
+            let scalar = match value {
+                Value::GlobalRecord(role, target) => {
+                    if let Some(role) = role {
+                        role.check_relation(record_relation)?;
+                    }
+                    encode(scratch, &Reference { target })?;
+                    Scalar::Kvlist(&scratch.as_slice()[offset..])
                 }
-                let offset = scratch.as_slice().len();
-                encode(scratch, &Reference { target })?;
-                let map = &scratch.as_slice()[offset..];
-                map_lengths.push(map.len());
-                Scalar::Kvlist(map)
-            } else {
-                Scalar::try_from(value)?
+                Value::GlobalEntity(role, target) => {
+                    role.check_published(target)?;
+                    // Reject oversize external keys before allocating their escaped spelling.
+                    if target.key.len() > scratch.remaining() {
+                        return Err(io::ErrorKind::StorageFull.into());
+                    }
+                    encode(
+                        scratch,
+                        &Reference {
+                            target: &target.to_string(),
+                        },
+                    )?;
+                    Scalar::Kvlist(&scratch.as_slice()[offset..])
+                }
+                other => Scalar::try_from(other)?,
             };
             let size = match scalar {
                 Scalar::String(s) => s.len(),
                 Scalar::Int(_) => size_of::<i64>(),
-                Scalar::Kvlist(map) => map.len(),
+                Scalar::Kvlist(map) => {
+                    map_lengths.push(map.len());
+                    map.len()
+                }
             };
             bytes = bytes.saturating_add(key.len()).saturating_add(size);
         }
@@ -162,7 +178,7 @@ impl<'a> ScalarArgs<'a> {
             .iter()
             .copied()
             .zip(self.values.iter().map(move |&v| {
-                if matches!(v, Value::GlobalRecord(..)) {
+                if matches!(v, Value::GlobalRecord(..) | Value::GlobalEntity(..)) {
                     let (map, tail) = maps.split_at(*lengths.next().expect("staged reference"));
                     maps = tail;
                     Scalar::Kvlist(map)
@@ -269,8 +285,8 @@ impl Layout {
 }
 
 /// Synchronous scoped logger for strings, unsigned integers in OTLP's signed
-/// range, and process-qualified record references. Unsupported records are
-/// rejected whole, rather than silently losing structure or references.
+/// range, and qualified references to records and published entities.
+/// Unsupported records are rejected whole.
 #[must_use = "start the logger and flush it before dropping it"]
 pub struct Logger<S: Sink> {
     sink: S,
@@ -565,5 +581,34 @@ mod tests {
         // (not just the address text) must fit the remaining staging buffer.
         let mut short = HeapBuffer::with_capacity_and_limit(0, map.len() - 1);
         assert!(ScalarArgs::stage(keys, &values, 0, &mut short, &mut lengths).is_err());
+    }
+
+    #[test]
+    fn published_entity_maps_share_the_limit_with_prior_fields() {
+        let target = crate::GlobalEntityRef {
+            origin: crate::GlobalRecordRef {
+                guid: 17u128.try_into().unwrap(),
+                record: RecordAddress::new(9, 3).unwrap(),
+            },
+            key: "log.symbol_bundle:1".into(),
+        };
+        let values = [Value::GlobalEntity(
+            &crate::schema::recorded_symbols,
+            &target,
+        )];
+        let map = serde_cbor::to_vec(&Reference {
+            target: &target.to_string(),
+        })
+        .unwrap();
+        let mut lengths = Vec::new();
+        let mut scratch = HeapBuffer::with_capacity_and_limit(0, map.len() + 1);
+        scratch.write_all(b"ab").unwrap();
+        assert!(ScalarArgs::stage(&["args.0"], &values, 0, &mut scratch, &mut lengths).is_err());
+        scratch.truncate(1);
+        let (args, prefix) =
+            ScalarArgs::stage(&["args.0"], &values, 0, &mut scratch, &mut lengths).unwrap();
+        assert_eq!(prefix, b"a");
+        assert_eq!(args.bytes, "args.0".len() + map.len());
+        assert!(matches!(args.iter().next(),Some(("args.0",Scalar::Kvlist(bytes))) if bytes==map));
     }
 }

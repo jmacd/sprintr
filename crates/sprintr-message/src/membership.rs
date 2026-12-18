@@ -2,7 +2,8 @@
 
 use super::{
     Argument, Definition, FormatError, GlobalRecordRef, IdScope, Message, RECORD, RELATION,
-    RecordAddress, RelationType, Renderer, SOURCE, STATEMENT, StatementTemplate, THREAD,
+    RecordAddress, RelationDefinition, RelationType, Renderer, SOURCE, STATEMENT,
+    StatementTemplate, THREAD,
     reference::{self, Target},
 };
 use serde::Serialize;
@@ -79,35 +80,36 @@ fn span_key(trace: std::num::NonZeroU128, span: std::num::NonZeroU64) -> String 
     .span_key()
 }
 
-impl Uses<'_> {
-    fn global(&self, key: &str) -> bool {
-        let Some((mut name, _)) = key.split_once(':') else {
-            return false;
-        };
+impl RelationDefinition {
+    /// Whether an entity of this relation has an execution-independent key.
+    /// Index readers may have the declarations without a stream of Messages.
+    pub fn global_identity<'a>(
+        mut name: &'a str,
+        relations: &'a BTreeMap<String, Self>,
+    ) -> Result<bool, FormatError> {
         // A record key already includes its execution, thread and sequence.
         if name == RECORD {
-            return true;
+            return Ok(true);
         }
         // These canonical identities can also be reconstructed from older span annotations.
-        if matches!(name, "span" | "trace") && self.reader.relation(name).is_none() {
-            return true;
+        if matches!(name, "span" | "trace") && !relations.contains_key(name) {
+            return Ok(true);
         }
-        while let Some(def) = self.reader.relation(name) {
-            match def.id_scope {
-                Some(IdScope::Global) => return true,
-                Some(IdScope::Local) => {
-                    if let Some(parent) = &def.scope_entity_type {
-                        name = parent;
-                    } else {
-                        return false;
-                    }
-                }
-                None => return false,
+        for _ in 0..=relations.len() {
+            let Some(def) = relations.get(name) else {
+                return Ok(false);
+            };
+            match (def.id_scope, def.scope_entity_type.as_deref()) {
+                (Some(IdScope::Global), _) => return Ok(true),
+                (Some(IdScope::Local), Some(parent)) => name = parent,
+                _ => return Ok(false),
             }
         }
-        false
+        Err(FormatError(format!("cycle in entity scope at {name:?}")))
     }
+}
 
+impl Uses<'_> {
     fn add(&mut self, key: String, role: Option<&str>) -> &mut EntityMembership {
         self.add_from(self.scope, key, role)
     }
@@ -118,7 +120,11 @@ impl Uses<'_> {
         key: String,
         role: Option<&str>,
     ) -> &mut EntityMembership {
-        let scope = (!self.global(&key)).then(|| namespace.namespace());
+        let global = key.split_once(':').is_some_and(|(name, _)| {
+            RelationDefinition::global_identity(name, &self.reader.relations)
+                .expect("validated entity scopes")
+        });
+        let scope = (!global).then(|| namespace.namespace());
         let m = self
             .uses
             .entry((scope.clone(), key.clone()))

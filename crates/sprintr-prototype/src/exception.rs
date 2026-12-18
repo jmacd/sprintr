@@ -154,6 +154,7 @@ pub enum OwnedField {
     Entity(Option<Role>, EntityHandle),
     Span(SpanRef),
     GlobalRecord(Option<Role>, crate::GlobalRecordRef),
+    GlobalEntity(Role, crate::GlobalEntityRef),
     Exception(Option<Role>, Option<ExceptionTarget>),
     Invalid(&'static str),
 }
@@ -174,6 +175,7 @@ impl OwnedField {
             Value::EntityArgument(role, e) => Self::Entity(Some(role), e.clone()),
             Value::Span(s) => Self::Span(s.clone()),
             Value::GlobalRecord(role, t) => Self::GlobalRecord(role, *t),
+            Value::GlobalEntity(role, t) => Self::GlobalEntity(role, t.clone()),
             Value::Exception(role, t) => Self::Exception(role, t.copied()),
             Value::Structured(_) => {
                 Self::Invalid("borrowed structured formatter cannot be retained in an exception")
@@ -188,6 +190,7 @@ impl OwnedField {
             Self::Entity(None, e) => Value::Entity(e),
             Self::Span(s) => Value::Span(s),
             Self::GlobalRecord(role, t) => Value::GlobalRecord(*role, t),
+            Self::GlobalEntity(role, t) => Value::GlobalEntity(role, t),
             Self::Exception(role, t) => Value::Exception(*role, t.as_ref()),
             Self::Invalid(_) => unreachable!("checked before delivery"),
         }
@@ -201,6 +204,7 @@ impl fmt::Display for OwnedField {
             Self::Entity(_, e) => f.write_str(e.encoded_body()),
             Self::Span(s) => write!(f, "{}", s.start().span_start_ref()),
             Self::GlobalRecord(_, t) => write!(f, "{t}"),
+            Self::GlobalEntity(_, t) => write!(f, "{t}"),
             Self::Exception(_, Some(t)) => write!(f, "{}", t.diagnostic()),
             Self::Exception(_, None) => f.write_str("<exception UID unavailable>"),
             Self::Invalid(why) => write!(f, "<unavailable: {why}>"),

@@ -180,23 +180,36 @@ impl SymbolCache {
 }
 
 impl Recording {
-    pub(super) async fn load_symbols(&mut self, root: &Path, paths: &[PathBuf]) -> io::Result<()> {
+    pub(super) async fn load_symbols(&mut self, paths: &[PathBuf]) -> io::Result<()> {
         let guids = self
-            .rows("SELECT DISTINCT guid FROM graph_stack_ids", vec![])
+            .rows("SELECT DISTINCT source_name,guid FROM records", vec![])
             .await?;
         for row in &guids {
             // These GUIDs were validated when indexing the recording.
             let guid = row["guid"]
                 .as_str()
                 .ok_or_else(|| invalid("missing execution GUID"))?;
-            let path = root.join(format!("modules-{guid}.json"));
+            let input = self
+                .inputs
+                .iter()
+                .find(|input| row["source_name"] == input.name)
+                .ok_or_else(|| invalid("unknown recording for execution module map"))?;
+            let path = input.root.join(format!("modules-{guid}.json"));
             match File::open(&path) {
                 Ok(file) => {
-                    self.symbols.maps.insert(
-                        guid.into(),
-                        ModuleMap::from_reader(io::BufReader::new(file))
-                            .map_err(|e| invalid(format!("{}: {e}", path.display())))?,
-                    );
+                    let map = ModuleMap::from_reader(io::BufReader::new(file))
+                        .map_err(|e| invalid(format!("{}: {e}", path.display())))?;
+                    if let Some(prior) = self.symbols.maps.get(guid) {
+                        if serde_json::to_value(prior).map_err(invalid)?
+                            != serde_json::to_value(&map).map_err(invalid)?
+                        {
+                            return Err(invalid(format!(
+                                "conflicting module maps for execution {guid}"
+                            )));
+                        }
+                    } else {
+                        self.symbols.maps.insert(guid.into(), map);
+                    }
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => (),
                 Err(e) => return Err(e),

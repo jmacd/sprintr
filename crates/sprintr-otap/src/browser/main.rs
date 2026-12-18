@@ -20,7 +20,7 @@ use axum::{
 };
 use clap::Parser;
 use queries::{Details, Selection};
-use recording::Recording;
+use recording::{Input, Recording};
 use serde_json::Value;
 use std::{io, net::Ipv4Addr, path::PathBuf, sync::Arc};
 use tokio::{net::TcpListener, sync::Semaphore};
@@ -28,7 +28,11 @@ use tokio::{net::TcpListener, sync::Semaphore};
 #[derive(Parser)]
 struct Options {
     /// Recording directory containing logs, log_attrs, resource_attrs and scope_attrs.
-    parquet: PathBuf,
+    #[arg(required_unless_present = "input", conflicts_with = "input")]
+    parquet: Option<PathBuf>,
+    /// Named recording directory; repeat to compare recordings.
+    #[arg(long, value_name = "NAME=DIRECTORY")]
+    input: Vec<Input>,
     /// DataFusion query memory pool in MiB (not an RSS limit).
     #[arg(long, default_value_t = 128)]
     memory_mib: usize,
@@ -90,6 +94,25 @@ async fn detail(State(app): State<App>, Query(q): Query<Details>) -> Reply {
     run(app.clone(), app.recording.detail(q)).await
 }
 
+async fn canvas_records(
+    State(app): State<App>,
+    Query(q): Query<queries::canvas::CanvasQuery>,
+) -> Reply {
+    run(app.clone(), app.recording.canvas_records(q)).await
+}
+async fn canvas_occurrences(
+    State(app): State<App>,
+    Query(q): Query<queries::canvas::Occurrences>,
+) -> Reply {
+    run(app.clone(), app.recording.canvas_occurrences(q)).await
+}
+async fn canvas_window(State(app): State<App>, Query(q): Query<Selection>) -> Reply {
+    run(app.clone(), app.recording.canvas_window(q)).await
+}
+async fn canvas_scope(State(app): State<App>, Query(q): Query<Selection>) -> Reply {
+    run(app.clone(), app.recording.canvas_scope(q)).await
+}
+
 async fn spans(State(app): State<App>, Query(q): Query<Selection>) -> Reply {
     run(app.clone(), app.recording.spans(q)).await
 }
@@ -118,13 +141,16 @@ async fn main() -> io::Result<()> {
         .checked_mul(1 << 20)
         .filter(|n| *n > 0)
         .ok_or_else(|| io::Error::other("invalid memory budget"))?;
-    let mut db = Recording::open(&o.parquet, o.scratch.as_deref(), budget).await?;
+    let mut db = match o.parquet {
+        Some(root) => Recording::open(&root, o.scratch.as_deref(), budget).await?,
+        None => Recording::open_inputs(o.input, o.scratch.as_deref(), budget).await?,
+    };
     if let Some(path) = o.export_spans {
         db.export_spans(&path).await?;
         println!("Derived spans: {}", path.display());
         return Ok(());
     }
-    db.load_symbols(&o.parquet, &o.symbols).await?;
+    db.load_symbols(&o.symbols).await?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, o.port)).await?;
     let address = listener.local_addr()?;
     println!("Recording browser: http://{address}/");
@@ -145,6 +171,15 @@ async fn main() -> io::Result<()> {
             }),
         )
         .route(
+            "/log-canvas.js",
+            get(|| async {
+                (
+                    [("content-type", "text/javascript")],
+                    include_str!("log-canvas.js"),
+                )
+            }),
+        )
+        .route(
             "/style.css",
             get(|| async {
                 (
@@ -152,13 +187,19 @@ async fn main() -> io::Result<()> {
                     concat!(
                         include_str!("../../../sprintr-cli/browser/style.css"),
                         "\n",
-                        include_str!("trace-map.css")
+                        include_str!("trace-map.css"),
+                        "\n",
+                        include_str!("log-canvas.css")
                     ),
                 )
                     .into_response()
             }),
         )
         .route("/api/timeline", get(timeline))
+        .route("/api/canvas/records", get(canvas_records))
+        .route("/api/canvas/occurrences", get(canvas_occurrences))
+        .route("/api/canvas/window", get(canvas_window))
+        .route("/api/canvas/scope", get(canvas_scope))
         .route("/api/frequency", get(frequency))
         .route("/api/spans", get(spans))
         .route("/api/waterfall", get(waterfall))

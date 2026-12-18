@@ -13,11 +13,6 @@ WITH starts AS (
     SELECT s.trace_id,s.span_id,s.guid,o.name,o.val,o.field FROM starts s
     JOIN attr_occurrences o ON o.address=s.address
     WHERE o.slot_owner IS NULL AND (starts_with(o.field,'args.') OR starts_with(o.field,'context.'))
-), declarations AS (
-    SELECT DISTINCT r.guid,substr(a.key,length('defs.log.relation:')+1) AS name,
-           sprintr_json(a.raw) AS declaration
-    FROM attrs a JOIN records r ON a.part=r.part AND a.rid=r.rid
-    WHERE starts_with(a.key,'defs.log.relation:')
 )
 SELECT v.trace_id,v.span_id,v.field,v.name,v.val,d.declaration FROM vals v
 JOIN declarations d ON d.guid=v.guid AND d.name=v.name

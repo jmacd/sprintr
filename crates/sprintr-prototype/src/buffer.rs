@@ -57,6 +57,10 @@ pub struct HeapBuffer {
 }
 
 impl HeapBuffer {
+    pub(crate) fn remaining(&self) -> usize {
+        self.limit.saturating_sub(self.bytes.len())
+    }
+
     /// Preallocate storage, permitting growth for larger records.
     pub fn with_capacity(capacity: usize) -> Self {
         Self::with_capacity_and_limit(capacity, usize::MAX)
@@ -93,7 +97,7 @@ impl RecordBuffer for HeapBuffer {
 
 impl Write for HeapBuffer {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.len() > self.limit.saturating_sub(self.bytes.len()) {
+        if bytes.len() > self.remaining() {
             return Err(io::ErrorKind::StorageFull.into());
         }
         self.bytes.extend_from_slice(bytes);

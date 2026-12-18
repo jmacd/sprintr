@@ -39,7 +39,7 @@ export function traceMap(host,data,{initial,roles,role,load,save,select,open,sig
   for(const {role:name} of roles)choice.add(new Option(name,name));
   choice.value=role||"";choice.onchange=()=>select({label_role:choice.value||null});
   if(!roles.length)label.hidden=true;
-  if(picked)button("Span timeline",()=>open(picked));
+  if(picked)button("Span log",()=>open(picked));
 
   const ruler=html("div","trace-ruler",box);
   const viewport=html("div","trace-scroll",box);

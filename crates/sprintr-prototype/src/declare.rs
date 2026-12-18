@@ -268,6 +268,31 @@ impl Attribute<EntityHandle> {
         }
         Ok(())
     }
+
+    pub(crate) fn check_published(&self, reference: &crate::GlobalEntityRef) -> io::Result<usize> {
+        let relation = self.target_relation()?;
+        let expected = &crate::runtime::runtime().definitions[relation].name;
+        if expected == crate::RECORD {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "log.record requires a record address, not a definition",
+            ));
+        }
+        if reference
+            .key
+            .split_once(':')
+            .is_none_or(|(name, id)| name != expected || id.is_empty())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "attribute {:?} expects a published definition of {expected:?}",
+                    self.name()
+                ),
+            ));
+        }
+        Ok(relation)
+    }
 }
 
 #[doc(hidden)]
@@ -277,6 +302,11 @@ pub trait EntityArgument {
 impl EntityArgument for EntityHandle {
     fn with_role(&self, role: &'static Attribute<EntityHandle>) -> BorrowedArgument<'_> {
         BorrowedArgument::EntityArgument(role, self)
+    }
+}
+impl EntityArgument for crate::GlobalEntityRef {
+    fn with_role(&self, role: &'static Attribute<EntityHandle>) -> BorrowedArgument<'_> {
+        BorrowedArgument::GlobalEntity(role, self)
     }
 }
 impl<T: EntityArgument + ?Sized> EntityArgument for &T {

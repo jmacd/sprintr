@@ -158,18 +158,20 @@ for applications that already own the Rust `log` facade. Filter before calling
 it. A statement definition stores the original level, target, module, file and
 line once per observed callsite; occurrences store the formatted message and
 the active sprintr context. DEBUG and TRACE retain their native OTAP severity.
-In the native viewer, **Frequency → callsite** groups these records by source
+In the native viewer, **record count → Frequency → callsite** groups these records by source
 and opens the individual occurrences. No global logger is installed by the SDK.
 
 The existing logging macros can write directly into the four OTAP **logs**
-tables. The first implementation accepts unscoped strings, unsigned
-integers (through `i64::MAX`), and qualified references to accepted records.
+tables. The writer accepts strings, unsigned integers (through `i64::MAX`),
+qualified record addresses and declared references to published entities.
 It captures the native call stack and publishes statement and schema
 definitions on first accepted use. `span!` starts and ends are log records;
 ordinary records inside a span carry its native trace/span IDs and flags.
-An entity-valued context role bound to an exported `GlobalEntityRef` becomes
-a `context.<role>` map with a `$ref` to the exact definition. The native browser
-resolves both its record address and entity key. Unrecorded local handles,
+Pass a `GlobalEntityRef` to a declared entity role in a sentence, e.g.
+`info!("waiting for {}", contested = &shared)`, or use
+`contested.context(&shared)?` to carry it in context. Both `args.<slot>` and
+`context.<role>` store a `$ref` map with the exact definition address.
+The native browser resolves both its record address and entity key. Unrecorded local handles,
 general structured arguments and exceptions still report errors on this output.
 
 ```sh
@@ -231,19 +233,86 @@ bin=crates/sprintr-otap/target/debug   # or $CARGO_TARGET_DIR/debug
 "$bin/sprintr-serve" target/large-logs-0001 --memory-mib 32
 ```
 
-Open the printed loopback URL. Select a sample and follow the
-`args.1 · recording.requested_by` link to the original request, then
-**Referenced by** back to a sample. **Statement definition** opens the
-record that supplied the format, even when it is on another page or in
-another partition. **Frequency** groups by process, thread, statement,
-definition or referenced record; selecting a value opens its timeline.
-Counts are distinct matching records. URLs and Back preserve the selection.
+Open the printed loopback URL. **Log** starts with one chronological lane,
+including untraced startup records. The first line colors arguments and links record
+references. The second shows recorded associations and the callsite.
+Hover or focus a value for details. The right-hand increment measures time
+since the previous displayed record in that lane; text determines row height.
+
+Choose what you want to explore:
+
+- **A row** opens record details. Follow `recording.requested_by` to the
+  original request and **Referenced by** back to a sample. **Stack** shows the
+  callers. A traced record also offers **Trace waterfall** and **Entity graph**.
+- **A value** opens actions for that value, such as filtering or comparing
+  traces. **Record details** returns to the whole event.
+- **The record count** beside `sprintr` opens actions for the current log.
+  **Frequency** ranks distinct records across the selection. **Time overview**
+  groups them into time bins. Choose **Back to log** or **Back to records**
+  to resume reading.
+
+Use **Up/Down** to step through records, **Left/Right** to follow the first
+record reference or backlink, **A** for record details and **Esc** to close.
+Browser Back restores the previous selection.
+
+To compare two requests that share a lock, use the same binaries and a new
+output directory:
+
+```sh
+"$bin/examples/recording" --locks target/lock-demo-0001
+"$bin/sprintr-serve" target/lock-demo-0001
+```
+
+In **Log**, select `metadata` in “waiting for metadata” or in the
+`recording.contested` context below it. The active span identifies request B.
+Both occurrences open the same actions and count as one record.
+Choose **Compare traces using this entity** to see A beside B, including the
+query that ran while B waited. Follow the release reference on B's acquisition
+to see the exact predecessor. The registration trace and an unrelated
+same-caption lock stay outside this comparison.
+
+For comparison, **Highlight uses** keeps the whole log. **Filter by
+recording.contested** selects just the waiter. From the record count,
+**Expand current matches to traces** brings back request B.
+**Show all mentions and definitions** gives the five uses and the publication.
+
+From the record count, choose **Group by → Trace**, or choose **Role**, enter
+a declared name such as `recording.held` and select **Group**. Each lane's
+count offers **Pin** and **Summarize lane**. The log's **Summarize visible
+records** ranks statements and directly used entities across all visible
+lanes and the full time range in view, including records beyond the reading
+page. Choose a statement to filter to that callsite. A record in two lanes
+counts as one visible record and two placements.
+
+Select a declared integer argument and choose **Measure** to see its sum,
+minimum and maximum. For example, measure `watertown.io.bytes_read`
+in an object's lane to total the bytes returned. The panel shows both the
+number of values and the number of records carrying them. Each argument
+slot contributes once, even if its record appears in multiple lanes. Select
+**All visible lanes** to compare with the total across lanes.
+
+To compare closed recordings, supply a name for each directory instead of
+the single positional directory:
+
+```sh
+"$bin/sprintr-serve" --input cold=target/cold-0001 --input append=target/append-0001
+```
+
+From the record count, choose **Group by → Source**, then open the count
+again for **Lane-relative**. Each lane starts at its first record in scope,
+before filtering. Choose a declared argument, then **Attribute actions →
+Highlight this attribute** to compare different
+values. Switch to **Group by → Trace** to align each trace at its own first record,
+or **Shared time** to compare recorded timestamps. The source selector
+limits the search, including any expansion to surrounding trace records.
+The reader rejects duplicate logical record addresses, incompatible
+declarations and conflicting module maps for the same execution.
 
 The generator takes a **new directory**, sample count, payload bytes per
 sample and maximum rows per batch. Each sample's `text` argument contains
 varying printable filler so repeated values don't compress the demo down to
-a few KiB. Long strings show a character count in the timeline; use **Show
-text** in record details to inspect the value (a preview for very large fields).
+a few KiB. Long strings show a character count in the log; select the row
+then **Load fields and definitions** for a preview.
 The generator writes and releases each sealed batch.
 `--target '#/log.guid/…/log.thread/…/log.record/…'` makes the samples
 refer to an existing record, including one from another execution.
@@ -251,9 +320,8 @@ refer to an existing record, including one from another execution.
 `--scratch DIR` selects the disk for temporary indexes and query spill.
 Allow space for both; indexes are recreated on open and removed on graceful
 shutdown. Messages and field previews are bounded; the Parquet files
-retain complete values. This native view currently handles the direct
-writer's scalar arguments and qualified record references, not all the
-entity/span/stack presentation features of the static browser.
+retain complete values. This native view handles the direct writer's
+scalar arguments and qualified record and entity references.
 
 **DFE wire path.** The generator uses the pinned DFE exporter's ID and
 schema transforms, starting a fresh `_part_id` per batch. To exercise a
@@ -299,11 +367,12 @@ a valid duration. The [derived view](crates/sprintr-otap/src/browser/otel_spans.
 adds the formatted operation name, parent span ID, flags and tracestate at
 creation, both record addresses, and endpoint counts. This is queryable
 Parquet, not an OTLP Trace Service request. To browse the original logs
-instead, omit `--export-spans`: use **Frequency → span** or click a span ID in
-record details to see its timeline. Each endpoint links to the other.
+instead, omit `--export-spans`: use **record count → Frequency → span** or
+click a span ID in **Record context** to open its log. Each endpoint links to the other.
 
-To find spans by a recorded value, choose **Frequency → attribute**, then
-choose a name and a value. **Matching spans** lists each correlated span once,
+To find spans by a recorded value, choose **record count → Frequency → attribute**,
+then choose a name and a value. **Matching spans** under the filtered record
+count lists each correlated span once,
 even when several of its records match. Declared attributes are shared across
 statements, independent of slot. For an unbound argument, choose **Frequency
 → statement**, then its placeholder, e.g. **shard (args.0)** in `read shard
@@ -334,7 +403,7 @@ Zoom in to reveal more frames in order, down each column. The heading shows
 how many fit until the whole stack is visible. Opening the waterfall from a log
 record shows that record's **Event stack** in its span instead.
 Span lettering below 12 CSS pixels is omitted. Click an event dot for its exact
-record, or press **T** for the selected span's timeline. **Home** or a
+record, or press **T** for the selected span's log. **Home** or a
 double-click on empty space fits the trace. The arrow keys pan; **+** and
 **-** zoom. Press **G** for the entity graph or **L** for the span list.
 

@@ -63,17 +63,7 @@ impl Attribute<EntityHandle> {
         let named_key;
         let (relation, key, definition) = match value.into() {
             ContextEntity::External(reference) => {
-                let target = self.target_relation()?;
-                if reference
-                    .key
-                    .split_once(':')
-                    .is_none_or(|(r, _)| r != rt.definitions[target].name)
-                {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "external context entity has the wrong relation",
-                    ));
-                }
+                let target = self.check_published(reference)?;
                 named_key = reference.to_string();
                 (
                     target,

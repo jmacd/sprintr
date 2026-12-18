@@ -533,9 +533,13 @@ namespace separator. The suffix is literal, independent of JSON Pointer escaping
 The scalar writer emits `args.<slot>` keys generated at macro expansion.
 The dot follows OTel attribute naming rules; the logical path to that
 argument is still `#/args/<slot>`.
-A string uses `LOG_ATTRS.str` and an integer uses `LOG_ATTRS.int`; a
-zero-argument statement emits no argument rows. Replay orders the slots
-numerically. The proposed per-record `refs` layout is not yet implemented.
+A string uses `LOG_ATTRS.str` and an integer uses `LOG_ATTRS.int`. A qualified
+record or published entity reference uses a singleton `{"$ref": target}` map
+in `LOG_ATTRS.ser`. For an entity argument, the statement's `$arg` binding
+names the declared role. The target carries both the publishing record and
+the escaped `/defs/` key, just as it does in `context.<role>`. A zero-argument
+statement emits no argument rows. Replay orders the slots numerically.
+The proposed per-record `refs` layout is not yet implemented.
 
 A span is an ordinary entity, identified by `span.id` within its trace.
 Relationships between spans are entity references. For example, a server

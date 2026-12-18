@@ -182,7 +182,7 @@ export async function regionalWaterfall(host,data,s,{load,loadEvents,loadStack,l
   const rows=ancestry(all,byId),count=rows.length;
   host.replaceChildren();
   const chart=svg("svg",{class:"region-chart",tabindex:0,role:"group","aria-label":"Trace waterfall: time across, ancestry down"},host);
-  const help="Hover or focus a span for its ancestor attributes. A pins the overlay; Escape dismisses it. Scroll to zoom, drag to pan. Click a span to focus, then press T for its timeline. Home fits the trace. G opens the entity graph; L opens the span list.";
+  const help="Hover or focus a span for its ancestor attributes. A pins the overlay; Escape dismisses it. Scroll to zoom, drag to pan. Click a span to focus, then press T for its log. Home fits the trace. G opens the entity graph; L opens the span list.";
   svg("desc",{},chart,help);
   const drawing=svg("g",{},chart);
   const updateKey=colorKey(host);
@@ -324,7 +324,7 @@ export async function regionalWaterfall(host,data,s,{load,loadEvents,loadStack,l
         svg("title",{},note,events.error);return;
       }
       if(events.more&&events.until<=hi){
-        note.textContent=`${duration} · more events in span timeline`;fit(note,available);
+        note.textContent=`${duration} · more events in span log`;fit(note,available);
       }
       const ends=[];
       for(const r of events.rows){

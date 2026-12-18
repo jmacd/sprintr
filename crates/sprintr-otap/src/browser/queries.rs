@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+pub(super) mod canvas;
+
 use super::recording::Recording;
 use datafusion::common::ScalarValue;
 use serde::Deserialize;
@@ -13,9 +15,35 @@ use std::{collections::BTreeMap, fmt::Write as _, io};
 const PAGE: usize = 32;
 const INLINE_TEXT_CHARS: i64 = 512;
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 pub struct Selection {
+    focus: Option<String>,
+    focus_ns: Option<u64>,
+    #[serde(default)]
+    relative: bool,
+    from_ns: Option<u64>,
+    to_ns: Option<u64>,
+    bins: Option<usize>,
+    #[serde(default)]
+    mode: canvas::Mode,
+    subject: Option<String>,
+    scope_guid: Option<String>,
+    scope_trace: Option<String>,
+    scope_source: Option<String>,
+    role: Option<String>,
+    highlight: Option<String>,
+    highlight_attr: Option<String>,
+    group: Option<String>,
+    by: Option<String>,
+    lane_offset: Option<u32>,
+    lane_search: Option<String>,
+    pin: Option<String>,
+    summary: Option<bool>,
+    summary_lane: Option<String>,
+    measure: Option<String>,
+    builtins: Option<bool>,
     guid: Option<String>,
+    source: Option<String>,
     thread: Option<String>,
     statement: Option<String>,
     span: Option<String>,
@@ -60,7 +88,7 @@ fn malformed(s: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, s)
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Bind(Vec<ScalarValue>);
 impl Bind {
     fn text(&mut self, s: &str) -> String {
@@ -86,6 +114,7 @@ impl Selection {
     fn record_filter(&self, b: &mut Bind) -> String {
         let mut clauses = vec!["true".to_owned()];
         for (expr, v) in [
+            ("r.source_name", &self.source),
             ("r.guid", &self.guid),
             ("r.trace_id", &self.trace),
             ("concat(r.trace_id, '/', r.span_id)", &self.span),
@@ -190,7 +219,7 @@ const SPAN_FIELDS:&str="c.trace_id,c.span_id,c.name,c.parent,c.start_record,c.en
 impl Recording {
     async fn matched(&self, q: &Selection) -> io::Result<String> {
         let mut b = Bind::default();
-        let filter = q.filter(&mut b)?;
+        let filter = self.displayed_filter(q, &mut b).await?;
         if b.0.is_empty() {
             return Ok(self.total.to_string());
         }
@@ -205,7 +234,7 @@ impl Recording {
 
     pub async fn timeline(&self, q: Selection) -> io::Result<Value> {
         let mut b = Bind::default();
-        let mut filter = q.filter(&mut b)?;
+        let mut filter = self.displayed_filter(&q, &mut b).await?;
         match (&q.after_time, &q.after_address) {
             (Some(t), Some(a)) => {
                 let t = b.number(*t);
@@ -216,7 +245,7 @@ impl Recording {
             _ => return Err(invalid("incomplete timeline cursor")),
         }
         let mut rows=self.rows(&format!("SELECT r.part,r.rid,r.address,r.guid,cast(r.ts AS VARCHAR) AS time_ns,
-            cast(r.tid AS VARCHAR) AS thread,cast(r.seq AS VARCHAR) AS seq,cast(r.stmt AS VARCHAR) AS stmt,r.logger,
+            cast(r.tid AS VARCHAR) AS thread,cast(r.seq AS VARCHAR) AS seq,cast(r.stmt AS VARCHAR) AS stmt,r.logger,r.source_name,
             substr(s.template,1,4096) AS template,length(s.template)>4096 AS template_shortened,s.origin AS statement_origin
             FROM records r LEFT JOIN statements s ON r.guid=s.guid AND s.field=concat('defs.log.statement:',cast(r.stmt AS VARCHAR))
             WHERE {filter} ORDER BY r.ts,r.address LIMIT {}", PAGE+1), b.0).await?;
@@ -229,6 +258,10 @@ impl Recording {
     }
 
     pub(super) async fn add_messages(&self, rows: &mut [Value]) -> io::Result<()> {
+        self.format_messages(rows, false).await
+    }
+
+    async fn format_messages(&self, rows: &mut [Value], structured: bool) -> io::Result<()> {
         if !rows.is_empty() {
             let mut bind = Bind::default();
             let mut tests = Vec::new();
@@ -264,17 +297,22 @@ impl Recording {
                     return Err(malformed("duplicate argument slot"));
                 }
             }
+            let empty = BTreeMap::new();
             for r in rows {
                 let args = values
-                    .remove(&(text(r, "part")?.to_owned(), integer(r, "rid")?))
-                    .unwrap_or_default();
+                    .get(&(text(r, "part")?.to_owned(), integer(r, "rid")?))
+                    .unwrap_or(&empty);
+                let mut runs = Vec::new();
                 r["message"] = match r["template"].as_str() {
                     Some(fmt) if r["template_shortened"] == true => {
                         Value::String(format!("{}…", fmt.chars().take(512).collect::<String>()))
                     }
-                    Some(fmt) => Value::String(render(fmt, &args)?),
+                    Some(fmt) => Value::String(render(fmt, args, structured.then_some(&mut runs))?),
                     None => json!(format!("[statement {} not present]", text(r, "stmt")?)),
                 };
+                if structured {
+                    r["runs"] = Value::Array(runs);
+                }
             }
         }
         Ok(())
@@ -285,10 +323,10 @@ impl Recording {
         let facet = q.facet.as_deref().unwrap_or("process");
         // The value scan already enforces name equality. Do not join the
         // potentially very wide value side to records just to rediscover it.
-        let filter = if facet == "value" && q.val.is_none() {
+        let filter = if facet == "value" && q.val.is_none() && !q.uses_population() {
             q.record_filter(&mut b)
         } else {
-            q.filter(&mut b)?
+            self.displayed_filter(&q, &mut b).await?
         };
         let (expr, join) = match facet {
             "process" => ("r.guid", ""),
@@ -342,10 +380,16 @@ impl Recording {
         };
         let seek = rank_cursor(&q, &mut b)?;
         let eligible = match facet {
-            "callsite" => " AND s.target IS NOT NULL",
-            "span" | "trace" => " AND r.trace_id IS NOT NULL AND r.span_id IS NOT NULL",
-            "attribute" if q.statement.is_none() => " AND v.slot_owner IS NULL",
-            _ => "",
+            "callsite" => " AND s.target IS NOT NULL".to_owned(),
+            "span" | "trace" => " AND r.trace_id IS NOT NULL AND r.span_id IS NOT NULL".to_owned(),
+            "attribute" => match q.statement.as_deref() {
+                Some(stmt) => format!(
+                    " AND (v.slot_owner IS NULL OR v.slot_owner={})",
+                    b.text(stmt)
+                ),
+                None => " AND v.slot_owner IS NULL".to_owned(),
+            },
+            _ => String::new(),
         };
         let (extra, columns) = match facet {
             "attribute" => (
@@ -370,7 +414,7 @@ impl Recording {
 
     pub async fn spans(&self, q: Selection) -> io::Result<Value> {
         let mut b = Bind::default();
-        let filter = q.filter(&mut b)?;
+        let filter = self.displayed_filter(&q, &mut b).await?;
         let seek = q
             .after_span
             .as_deref()
@@ -397,7 +441,7 @@ impl Recording {
     ) -> io::Result<Vec<Value>> {
         let mut b = Bind::default();
         let id = b.text(trace);
-        let filter = q.filter(&mut b)?;
+        let filter = self.displayed_filter(q, &mut b).await?;
         let (matches, hit) = if b.0.len() > 1 {
             (
                 format!(
@@ -440,7 +484,7 @@ impl Recording {
         };
         let mut b = Bind::default();
         let id = b.text(trace);
-        let filter = q.filter(&mut b)?;
+        let filter = self.displayed_filter(&q, &mut b).await?;
         let seek = match (q.after_time, q.after_span.as_deref()) {
             (Some(t), Some(s)) => {
                 let t = b.number(t);
@@ -483,7 +527,7 @@ impl Recording {
             .parse::<GlobalRecordRef>()
             .map_err(|_| invalid("expected a qualified record address"))?
             .to_string();
-        let mut rows=self.rows("SELECT r.address,r.part,r.rid,r.guid,cast(r.ts AS VARCHAR) AS time_ns,r.logger,
+        let mut rows=self.rows("SELECT r.address,r.part,r.rid,r.guid,cast(r.ts AS VARCHAR) AS time_ns,r.logger,r.source_name,
             cast(r.tid AS VARCHAR) AS thread,cast(r.seq AS VARCHAR) AS seq,cast(r.stmt AS VARCHAR) AS stmt,
             r.trace_id,r.span_id,s.kind,i.start_record,i.end_record,cast(i.duration_ns AS VARCHAR) AS duration_ns,
             s.origin AS statement_origin,s.callsite,substr(s.template,1,4096) AS template,length(s.template)>4096 AS template_shortened
@@ -500,7 +544,7 @@ impl Recording {
         let mut fields=self.rows(&format!("SELECT key,type,b.name AS binding,b.arg_label,substr(textval,1,16384) AS txt,length(textval)>16384 AS shortened,
             CASE WHEN length(textval)>{INLINE_TEXT_CHARS} THEN length(textval) END AS long_chars,
             cast(intval AS VARCHAR) AS num, sprintr_json(raw) AS object,
-            x.target,x.target_record,x.target_name
+            x.target,x.target_record,coalesce(x.target_name,x.display_name) AS target_name
             FROM attrs LEFT JOIN (SELECT slot,min(name) AS name,min(arg_label) AS arg_label FROM bindings
               WHERE guid=$4 AND field=$5 AND slot IS NOT NULL GROUP BY slot) b ON key=b.slot
             LEFT JOIN named_refs x ON x.source=$6 AND x.field=key
@@ -542,20 +586,34 @@ impl Recording {
     }
 }
 
-fn render(template: &str, args: &BTreeMap<usize, Value>) -> io::Result<String> {
+fn render(
+    template: &str,
+    args: &BTreeMap<usize, Value>,
+    mut runs: Option<&mut Vec<Value>>,
+) -> io::Result<String> {
     let mut out = String::new();
     let mut i = 0;
     for part in format::parse(template).map_err(|e| malformed(&e.to_string()))? {
+        let start = out.len();
+        let mut run = Value::Null;
         match part {
             Part::Literal(s) => out.push_str(&s),
             Part::Field(field) => {
                 if i >= 32 {
                     out.push_str("...");
+                    if let Some(runs) = runs {
+                        runs.push(json!({"text":"...","shortened":true}));
+                    }
                     break;
                 }
                 let a = args
                     .get(&i)
                     .ok_or_else(|| malformed("missing recorded argument"))?;
+                if runs.is_some() {
+                    run = json!({"slot":i,"name":field.name,"format":field.format,
+                        "type":a["type"],"chars":a["chars"],"target":a["target"],
+                        "value":if a["type"]==2 { &a["num"] } else { &a["txt"] }});
+                }
                 i += 1;
                 match (field.spec, integer(a, "type")?) {
                     (Spec::String, 1) => {
@@ -591,10 +649,20 @@ fn render(template: &str, args: &BTreeMap<usize, Value>) -> io::Result<String> {
                 }
             }
         }
-        if out.len() > 1024 {
+        let shortened = out.len() > 1024;
+        if shortened {
             let cut = out.floor_char_boundary(1024);
             out.truncate(cut);
             out.push_str("...");
+        }
+        if let Some(runs) = runs.as_deref_mut() {
+            run["text"] = json!(&out[start..]);
+            if shortened {
+                run["shortened"] = json!(true);
+            }
+            runs.push(run);
+        }
+        if shortened {
             break;
         }
     }

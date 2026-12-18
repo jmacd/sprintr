@@ -197,6 +197,10 @@ impl<'a> Encoder<'a> {
                 }
                 write!(self.buf, "{{\"$ref\":\"{target}\"}}")
             }
+            Value::GlobalEntity(role, target) => {
+                role.check_published(target)?;
+                write!(self.buf, "{{\"$ref\":\"{target}\"}}")
+            }
             Value::Debug(d) => {
                 serde_json::to_writer(&mut self.buf, &DebugText(d)).map_err(json_error)
             }
