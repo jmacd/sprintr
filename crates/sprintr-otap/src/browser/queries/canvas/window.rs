@@ -84,6 +84,34 @@ impl Recording {
             } else {
                 format!("r.clock_ns - ((r.clock_ns - {start}) % {width})")
             };
+            if q.activity.unwrap_or(false) {
+                let source = if population.lanes.is_empty() {
+                    "(SELECT *, 'all' AS lane FROM active)"
+                } else {
+                    "shown"
+                };
+                let mut cells = self
+                    .rows(
+                        &format!(
+                            "{sql} SELECT r.lane,cast({bucket} AS VARCHAR) AS start_ns,
+                       cast(count(*) AS VARCHAR) AS n,min(r.address) AS address,
+                       cast(min(r.clock_ns) AS VARCHAR) AS clock_ns,
+                       bool_or(uses>0 OR defined) AS highlighted
+                     FROM {source} r WHERE {window} GROUP BY r.lane,{bucket}
+                     ORDER BY min(r.clock_ns),r.lane"
+                        ),
+                        population.bind.0.clone(),
+                    )
+                    .await?;
+                if q.by.as_deref() == Some("watertown.io.target")
+                    && q.group.as_deref() == Some("role")
+                {
+                    self.activity_ranges(&mut cells).await?;
+                }
+                data["overview"] = json!({"from_ns":start.to_string(),"to_ns":stop.to_string(),
+                    "width_ns":width.to_string(),"bins":cells});
+                return Ok(data);
+            }
             let bins = self
                 .rows(
                     &format!(
@@ -168,6 +196,41 @@ impl Recording {
         self.canvas_positions(&population, &mut rows).await?;
         data["rows"] = Value::Array(rows);
         Ok(data)
+    }
+
+    async fn activity_ranges(&self, cells: &mut [Value]) -> io::Result<()> {
+        let mut bind = Bind::default();
+        let mut addresses = Vec::new();
+        for cell in cells.iter().filter(|cell| cell["n"] == "1") {
+            addresses.push(bind.text(text(cell, "address")?));
+        }
+        if addresses.is_empty() {
+            return Ok(());
+        }
+        let values = self
+            .rows(
+                &format!(
+                    "SELECT address,name,min(label) AS amount,count(*) AS n FROM attribute_values
+             WHERE address IN ({}) AND slot_owner IS NULL AND ty=2
+               AND name IN ('watertown.io.offset','watertown.io.bytes_read','watertown.io.size')
+             GROUP BY address,name",
+                    addresses.join(",")
+                ),
+                bind.0,
+            )
+            .await?;
+        for value in values {
+            if value["n"] != 1 {
+                return Err(super::super::malformed("ambiguous object measurement"));
+            }
+            for cell in cells
+                .iter_mut()
+                .filter(|cell| cell["n"] == "1" && cell["address"] == value["address"])
+            {
+                cell[text(&value, "name")?] = value["amount"].clone();
+            }
+        }
+        Ok(())
     }
 
     async fn canvas_fields(&self, rows: &mut [Value]) -> io::Result<()> {

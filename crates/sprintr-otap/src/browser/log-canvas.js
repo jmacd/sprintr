@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import {relationships,dimensions} from "./explorer.js";
 
 // Keep one bounded reading window while stepping between its records.
 let page;
@@ -73,7 +74,6 @@ export async function logCanvas(host,s,{signal,get,el,href,link,ts,duration,pres
   const explore=(r,f)=>({...inspectRow(r),field:fieldKey(f)});
   const stats=lane=>({panel:"top",summary_lane:lane,field:null});
   const describe=target=>target.includes("/defs/")?target.split("/defs/")[1]:shortAddress(target);
-  if(grouped)chips.append(link(`Grouped by ${s.get("by")||s.get("group")} ×`,s,group(null)));
   if(s.has("highlight"))chips.append(link(`Highlight: ${describe(s.get("highlight"))} ×`,s,{highlight:null}));
   if(s.has("highlight_attr"))chips.append(link(`Highlight: ${s.get("highlight_attr")} ×`,s,{highlight_attr:null}));
   if(mode==="interacting")chips.append(link("Matches only",s,{...group(null),mode:"uses"}));
@@ -83,7 +83,7 @@ export async function logCanvas(host,s,{signal,get,el,href,link,ts,duration,pres
   tools.append(link("Frequency",s,frequency));
   if(!top && data.visible!=="0")tools.append(link("Summarize visible records",s,stats(null)));
   if(!s.has("bins")||s.has("from_ns"))tools.append(link("Time overview",s,{...all,...close,bins:32}));
-  if(s.has("subject")||filterKeys.some(k=>s.has(k)))tools.append(link("Matching spans",s,presentation("spans")));
+  if(["subject","inputs","member","min_records",...filterKeys].some(k=>s.has(k)))tools.append(link("Matching spans",s,presentation("spans")));
   if(!expanded && mode!=="virtual" && (s.has("subject")||predicates.some(k=>s.has(k)))){
     tools.append(link("Expand current matches to traces",s,{...group("trace"),mode:"expand"}));
   }
@@ -98,7 +98,7 @@ export async function logCanvas(host,s,{signal,get,el,href,link,ts,duration,pres
     tools.append(sources);
   }
   const label=el("label","Group by "), dimension=el("select");
-  for(const [value,name] of [["","None"],["source","Source"],["trace","Trace"],["role","Role"]]){
+  for(const [value,name] of dimensions){
     if(value==="source"&&data.sources.length===1&&s.get("group")!=="source")continue;
     dimension.append(new Option(name,value));
   }
@@ -160,7 +160,8 @@ export async function logCanvas(host,s,{signal,get,el,href,link,ts,duration,pres
     return;
   }
   function entityActions(host,target,role){
-    host.append(link("Highlight uses",s,{...close,highlight:target,highlight_attr:null}),
+    host.append(link("Relationships",s,relationships(target)),
+      link("Highlight uses",s,{...close,highlight:target,highlight_attr:null}),
       link("Show all mentions and definitions",s,{...fresh,mode:"virtual",subject:target,highlight:null}));
     if(role)host.append(link(`Filter by ${role}`,s,{...close,...predicateChange,mode:"uses",subject:target,role}));
     const compare={...fresh,group:"trace",relative:null,mode:"interacting",subject:target,highlight:null};
@@ -258,7 +259,8 @@ export async function logCanvas(host,s,{signal,get,el,href,link,ts,duration,pres
       options.append(el("summary",lane.visible===lane.records?`${lane.records} records`:`${lane.visible} of ${lane.records} records`),actions);
       actions.append(link("Summarize lane",s,stats(lane.lane)),
         link(lane.pinned?"Unpin":"Pin",s,{pin:lane.pinned?null:lane.lane,lane_offset:null,summary_lane:null}));
-      if(lane.target)actions.append(link("Highlight",s,{highlight:lane.target,highlight_attr:null}));
+      if(lane.target)actions.append(link("Relationships",s,relationships(lane.target)),
+        link("Highlight",s,{highlight:lane.target,highlight_attr:null}));
       header.append(title,options);
       if(relative)header.append(el("small",`Zero: ${ts(lane.origin_ns)}`));
       head.append(header);
@@ -455,6 +457,7 @@ export async function logCanvas(host,s,{signal,get,el,href,link,ts,duration,pres
           link("Frequency of values",s,{...frequency,...predicateChange,...filter,facet:"value",val:null}));
         if(!field.slot_owner && field.declaration?.type==="u64" && field.field?.startsWith("args.")){
           const lane=r.positions?.length===1?r.positions[0].lane:null;
+          menu.append(link("Totals by group",s,{view:"table",metric:field.name}));
           menu.append(link(`Measure in ${lane?"this lane":"visible records"}`,s,
             {...stats(lane),measure:field.name}));
         }

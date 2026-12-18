@@ -3,6 +3,7 @@ import {traceMap} from "./trace-map.js";
 import {entityCanvas} from "./entity-graph.js";
 import {regionalWaterfall} from "./waterfall-regions.js";
 import {logCanvas} from "./log-canvas.js";
+import {queryBar,explore,relationships} from "./explorer.js";
 const $ = id => document.getElementById(id);
 function el(tag, text, cls) {
   const node = document.createElement(tag);
@@ -14,6 +15,8 @@ const filterKeys = ["source","guid","thread","statement","trace","span","target"
 const cursor = {after_time:null,after_address:null,after_count:null,after_value:null,after_span:null};
 function href(s, updates) {
   const next = new URLSearchParams(s);
+  if("group" in updates || "by" in updates)next.delete("member");
+  if(!("offset" in updates))next.delete("offset");
   for (const [k,v] of Object.entries(updates)) {
     if (v == null) next.delete(k); else next.set(k,v);
   }
@@ -32,7 +35,7 @@ function ts(ns) {
   return new Date(Number(n/1000000n)).toISOString().slice(0,19).replace("T"," ") + "." + (n%1000000000n).toString().padStart(9,"0") + " UTC";
 }
 const recordLink = (name,s,address) => link(name,s,{focus:address,after:null});
-const mapState={pick:null,mark:null,x0:null,x1:null,y0:null,y1:null,layout:null,gz:null,gx:null,gy:null,entity:null,wt0:null,wt1:null,wl0:null,wl1:null,wr0:null,wr1:null};
+const mapState={pick:null,mark:null,x0:null,x1:null,y0:null,y1:null,layout:null,gz:null,gx:null,gy:null,entity:null,wt0:null,wt1:null,wl0:null,wl1:null,wr0:null,wr1:null,overlay:null};
 // Contextual views keep the log's selection, lane layout and reading position.
 const presentation = view => ({...cursor,...mapState,view,chart:null,after:null,prefix:null,facet:null,label_role:null});
 const pivot = (s,key,value,view="log") => ({...presentation(view),[key]:value,focus:null,focus_ns:null,
@@ -40,8 +43,9 @@ const pivot = (s,key,value,view="log") => ({...presentation(view),[key]:value,fo
   mode:s.get("mode")==="interacting"?"expand":s.get("mode")});
 const clearArg = {slot:null,slot_label:null,val:null};
 const slotName=(slot,label)=>label?`${label} (args.${slot})`:`args.${slot}`;
-const waterfallLink = (s,trace,pick,record=null,layout=null) => link(layout==="graph"?"Entity graph":"Trace waterfall",s,
-  {...presentation("waterfall"),chart:trace,pick,mark:record,focus:record,focus_ns:null,layout});
+const waterfallLink = (s,trace,pick,record=null,layout=null) => layout==="graph"
+  ?link("Relationships",s,{...relationships(record),chart:trace,pick,mark:record})
+  :link("Trace waterfall",s,{...presentation("waterfall"),chart:trace,pick,mark:record,focus:record,focus_ns:null,layout});
 const facets={attribute:"attr",process:"guid",thread:"thread",statement:"statement",callsite:"statement",trace:"trace",span:"span",definition:"definition",reference:"target"};
 function frequency(s,data) {
   const facet=s.get("facet")||"process", label=el("label","Frequency by "), select=el("select");
@@ -118,12 +122,17 @@ async function waterfall(s,data,signal) {
         return get("trace-map",p,signal);
       },
       // The empty address sorts before every record exactly at the viewport start.
-      loadEvents:(id,from,abort)=>get("timeline",new URLSearchParams({span:`${s.get("chart")}/${id}`,after_time:from,after_address:""}),abort),
+      loadEvents:(id,from,abort)=>{
+        const p=new URLSearchParams(s.has("overlay")?s:undefined);
+        p.set(s.has("overlay")?"event_span":"span",`${s.get("chart")}/${id}`);
+        p.set("after_time",from);p.set("after_address","");
+        return get("timeline",p,abort);
+      },
       loadStack:(address,abort)=>get("record-stack",new URLSearchParams({chart:s.get("chart"),address}),abort),
       loadAttributes:(ids,abort)=>get("entity-graph",new URLSearchParams({chart:s.get("chart"),layer:"span-attributes",spans:ids.join(",")}),abort),
-      entityHref:target=>href(current(),{layout:"graph",entity:target,gx:null,gy:null,gz:null,...cursor}),
+      entityHref:target=>href(current(),relationships(target)),
       save:camera=>{if(!signal.aborted)history.replaceState(history.state,"",href(current(),camera));},
-      layout:name=>{location.hash=href(current(),{layout:name,...cursor});},
+      layout:name=>{location.hash=href(current(),name==="graph"?relationships(s.get("overlay")||s.get("center")):{layout:name,...cursor});},
       open:(b,record)=>{location.hash=href(new URLSearchParams(),{...spanLog({span_id:b.id,trace_id:s.get("chart"),start_record:b.start,end_record:b.end}),focus:record||b.start||b.end});}
     });
     return;
@@ -174,11 +183,11 @@ async function waterfall(s,data,signal) {
     list.append(showList);return;
   }
   const {extent,rows}=data;
-  list.append(link("Waterfall",s,{layout:"regions",...cursor})," · ",link("Entity graph",s,{layout:"graph",...cursor})," · ",link("Span lanes",s,{layout:"spans",...cursor}));
+  list.append(link("Waterfall",s,{layout:"regions",...cursor})," · ",link("Relationships",s,relationships(s.get("overlay")))," · ",link("Span lanes",s,{layout:"spans",...cursor}));
   const lo=BigInt(data.window.lo), hi=BigInt(data.window.hi);
   const width=lo==null||hi==null?0n:hi-lo;
   const pct=ns=>width>0n?Math.max(0,Math.min(100,Number(ns*100000n/width)/1000)):0;
-  const hasSelection=s.has("subject")||filterKeys.some(k=>s.has(k));
+  const hasSelection=["subject","inputs","overlay","min_records","member",...filterKeys].some(k=>s.has(k));
   list.append(el("p",`${data.trace} · ${extent.spans} spans`,"address"));
   const byId=new Map(rows.map(r=>[r.span_id,r]));
   for(const r of rows){
@@ -286,6 +295,10 @@ async function draw() {
   const restoreMapFocus=document.activeElement?.classList.contains("trace-scroll");
   controller?.abort();controller=new AbortController();const {signal}=controller;
   const s=new URLSearchParams(location.hash.slice(1)), requested=s.get("view");
+  if(requested==="waterfall"&&s.get("layout")==="graph"&&!s.has("entity")&&!s.has("gz")){
+    history.replaceState(history.state,"",href(s,{...relationships(s.get("mark")),layout:null}));
+    return draw();
+  }
   const view=!requested||requested==="timeline"||requested==="canvas"?"log":requested;
   if(view==="log"){
     s.set("view","log");
@@ -300,8 +313,8 @@ async function draw() {
   canvasRoot.hidden=!document.body.classList.contains("region-view");
   canvasRoot.textContent=canvasRoot.hidden?"":"Loading trace…";
   document.body.classList.toggle("has-record",s.has("focus"));
-  $("log").hidden=view==="log";
-  $("log").href=href(s,presentation("log"));
+  $("log").hidden=view!=="waterfall";
+  $("log").href=href(s,{view:"log"});
   logActions.open=false;
   logActions.hidden=true;
   logActions.querySelector("nav").replaceChildren();
@@ -329,6 +342,12 @@ async function draw() {
   $("rows").replaceChildren();$("pages").replaceChildren();$("details").textContent="Select a record.";$("status").textContent="Loading...";
   $("status").removeAttribute("title");
   try{
+    const ui={signal,get,el,link,href,ts,duration,presentation,filterKeys,waterfallLink,status:$("status")};
+    queryBar($("views"),$("query"),$("chips"),s,view,ui);
+    if(["table","activity","relationships"].includes(view)){
+      await explore($("rows"),$("pages"),s,view,ui);
+      return;
+    }
     if(view==="log"){
       if(s.has("after_time")||s.has("after_address")){
         await legacyPage(s,signal);

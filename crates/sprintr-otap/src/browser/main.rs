@@ -113,6 +113,16 @@ async fn canvas_scope(State(app): State<App>, Query(q): Query<Selection>) -> Rep
     run(app.clone(), app.recording.canvas_scope(q)).await
 }
 
+async fn vocabulary(State(app): State<App>) -> Reply {
+    run(app.clone(), app.recording.vocabulary()).await
+}
+async fn groups(State(app): State<App>, Query(q): Query<Selection>) -> Reply {
+    run(app.clone(), app.recording.groups(q)).await
+}
+async fn relationships(State(app): State<App>, Query(q): Query<Selection>) -> Reply {
+    run(app.clone(), app.recording.relationships(q)).await
+}
+
 async fn spans(State(app): State<App>, Query(q): Query<Selection>) -> Reply {
     run(app.clone(), app.recording.spans(q)).await
 }
@@ -161,6 +171,15 @@ async fn main() -> io::Result<()> {
     let router = Router::new()
         .route("/", get(|| async { Html(include_str!("index.html")) }))
         .route(
+            "/explorer.js",
+            get(|| async {
+                (
+                    [("content-type", "text/javascript")],
+                    include_str!("explorer.js"),
+                )
+            }),
+        )
+        .route(
             "/browser.js",
             get(|| async {
                 (
@@ -189,7 +208,9 @@ async fn main() -> io::Result<()> {
                         "\n",
                         include_str!("trace-map.css"),
                         "\n",
-                        include_str!("log-canvas.css")
+                        include_str!("log-canvas.css"),
+                        "\n",
+                        include_str!("explorer.css")
                     ),
                 )
                     .into_response()
@@ -200,6 +221,9 @@ async fn main() -> io::Result<()> {
         .route("/api/canvas/occurrences", get(canvas_occurrences))
         .route("/api/canvas/window", get(canvas_window))
         .route("/api/canvas/scope", get(canvas_scope))
+        .route("/api/vocabulary", get(vocabulary))
+        .route("/api/groups", get(groups))
+        .route("/api/relationships", get(relationships))
         .route("/api/frequency", get(frequency))
         .route("/api/spans", get(spans))
         .route("/api/waterfall", get(waterfall))

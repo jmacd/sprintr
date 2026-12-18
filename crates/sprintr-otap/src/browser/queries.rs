@@ -17,6 +17,16 @@ const INLINE_TEXT_CHARS: i64 = 512;
 
 #[derive(Clone, Default, Deserialize)]
 pub struct Selection {
+    inputs: Option<String>,
+    member: Option<String>,
+    min_records: Option<u32>,
+    metric: Option<String>,
+    order: Option<String>,
+    center: Option<String>,
+    overlay: Option<String>,
+    event_span: Option<String>,
+    offset: Option<u32>,
+    activity: Option<bool>,
     focus: Option<String>,
     focus_ns: Option<u64>,
     #[serde(default)]
@@ -89,7 +99,10 @@ fn malformed(s: &str) -> io::Error {
 }
 
 #[derive(Clone, Default)]
-struct Bind(Vec<ScalarValue>);
+struct Bind(
+    Vec<ScalarValue>,
+    Option<std::sync::Arc<super::recording::SelectionTable>>,
+);
 impl Bind {
     fn text(&mut self, s: &str) -> String {
         self.0.push(ScalarValue::Utf8(Some(s.to_owned())));
@@ -220,7 +233,7 @@ impl Recording {
     async fn matched(&self, q: &Selection) -> io::Result<String> {
         let mut b = Bind::default();
         let filter = self.displayed_filter(q, &mut b).await?;
-        if b.0.is_empty() {
+        if b.0.is_empty() && !q.uses_population() {
             return Ok(self.total.to_string());
         }
         let rows = self
@@ -234,7 +247,25 @@ impl Recording {
 
     pub async fn timeline(&self, q: Selection) -> io::Result<Value> {
         let mut b = Bind::default();
-        let mut filter = self.displayed_filter(&q, &mut b).await?;
+        // Keep all events inside the span, marking just the intersection of
+        // the overlay and selection. The span is a viewport, not a predicate.
+        let (mut filter, join, hit) = if let Some(span) = &q.event_span {
+            let span = b.text(span);
+            let selected = self.waterfall_filter(&q, &mut b).await?;
+            (
+                format!("concat(r.trace_id,'/',r.span_id)={span}"),
+                format!(
+                    "LEFT JOIN (SELECT r.address FROM records r WHERE {selected}) h ON h.address=r.address"
+                ),
+                "h.address IS NOT NULL",
+            )
+        } else {
+            (
+                self.displayed_filter(&q, &mut b).await?,
+                String::new(),
+                "false",
+            )
+        };
         match (&q.after_time, &q.after_address) {
             (Some(t), Some(a)) => {
                 let t = b.number(*t);
@@ -246,12 +277,15 @@ impl Recording {
         }
         let mut rows=self.rows(&format!("SELECT r.part,r.rid,r.address,r.guid,cast(r.ts AS VARCHAR) AS time_ns,
             cast(r.tid AS VARCHAR) AS thread,cast(r.seq AS VARCHAR) AS seq,cast(r.stmt AS VARCHAR) AS stmt,r.logger,r.source_name,
-            substr(s.template,1,4096) AS template,length(s.template)>4096 AS template_shortened,s.origin AS statement_origin
+            substr(s.template,1,4096) AS template,length(s.template)>4096 AS template_shortened,s.origin AS statement_origin,{hit} AS overlaid
             FROM records r LEFT JOIN statements s ON r.guid=s.guid AND s.field=concat('defs.log.statement:',cast(r.stmt AS VARCHAR))
-            WHERE {filter} ORDER BY r.ts,r.address LIMIT {}", PAGE+1), b.0).await?;
+            {join} WHERE {filter} ORDER BY r.ts,r.address LIMIT {}", PAGE+1), b.0).await?;
         let more = rows.len() > PAGE;
         rows.truncate(PAGE);
         self.add_messages(&mut rows).await?;
+        if q.event_span.is_some() {
+            return Ok(json!({"rows":rows,"more":more}));
+        }
         Ok(
             json!({"rows":rows,"more":more,"matched":self.matched(&q).await?,"total":self.total.to_string()}),
         )
@@ -335,7 +369,7 @@ impl Recording {
                 "JOIN attribute_values v ON v.address=r.address",
             ),
             "value" => {
-                let scope = if b.0.is_empty() {
+                let scope = if b.0.is_empty() && !q.uses_population() {
                     String::new()
                 } else {
                     format!(" AND v.address IN (SELECT r.address FROM records r WHERE {filter})")
@@ -441,8 +475,8 @@ impl Recording {
     ) -> io::Result<Vec<Value>> {
         let mut b = Bind::default();
         let id = b.text(trace);
-        let filter = self.displayed_filter(q, &mut b).await?;
-        let (matches, hit) = if b.0.len() > 1 {
+        let filter = self.waterfall_filter(q, &mut b).await?;
+        let (matches, hit) = if b.0.len() > 1 || q.uses_population() {
             (
                 format!(
                     "LEFT JOIN (SELECT DISTINCT r.span_id FROM records r WHERE r.trace_id={id} AND {filter}) m ON m.span_id=p.span_id"
@@ -484,7 +518,7 @@ impl Recording {
         };
         let mut b = Bind::default();
         let id = b.text(trace);
-        let filter = self.displayed_filter(&q, &mut b).await?;
+        let filter = self.waterfall_filter(&q, &mut b).await?;
         let seek = match (q.after_time, q.after_span.as_deref()) {
             (Some(t), Some(s)) => {
                 let t = b.number(t);

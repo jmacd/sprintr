@@ -243,7 +243,7 @@ Choose what you want to explore:
 
 - **A row** opens record details. Follow `recording.requested_by` to the
   original request and **Referenced by** back to a sample. **Stack** shows the
-  callers. A traced record also offers **Trace waterfall** and **Entity graph**.
+  callers. A traced record also offers **Trace waterfall** and **Relationships**.
 - **A value** opens actions for that value, such as filtering or comparing
   traces. **Record details** returns to the whole event.
 - **The record count** beside `sprintr` opens actions for the current log.
@@ -254,6 +254,46 @@ Choose what you want to explore:
 Use **Up/Down** to step through records, **Left/Right** to follow the first
 record reference or backlink, **A** for record details and **Esc** to close.
 Browser Back restores the previous selection.
+
+#### Explore one selection in several views
+
+Open **Query** to choose a recording, require an attribute, group the
+matching records and measure an integer argument. Leave **Equals** blank
+for presence, or use `i:42` for an integer and `s:42` for text. **Having
+count ≥** keeps whole groups after filtering. **Table** orders those groups
+by record count, sum, first appearance or name. Each group counts distinct
+records. Each matching argument slot contributes once to its sum, minimum
+and maximum. A dash means there were no numeric samples.
+
+For example, in a Watertown rollup recording choose:
+
+| Query | Value |
+|---|---|
+| Where present | `watertown.io.bytes_read` |
+| Group by | Role or attribute → `watertown.io.target` |
+| Measure | `watertown.io.bytes_read` |
+
+Switch between **Table**, **Log** and **Activity**. Click a table row's
+name to read that group's records. **Query → Use current result as input**
+starts another selection from those record addresses, independent of the
+visible page, time window or focus. For example, regroup one object's reads
+by thread. Each **Input** link reopens an earlier selection. Up to four
+input stages travel in the URL; the server writes their addresses to
+temporary Parquet in the recording browser's scratch directory.
+
+In **Activity**, time runs down the page. Columns are groups. Wider marks
+represent more records in that time interval. Click a dense mark to zoom
+in or a single record to inspect it in **Log**. For individual Watertown
+reads grouped by target, the horizontal axis instead shows byte offset
+from zero to that object's size. Amber marks show partial reads.
+
+**Relationships** groups direct references by their recorded roles.
+Click a name to focus on that entity. Neighbors share a record with it;
+the example sentence opens that exact record. A shared record alone says
+nothing about causality. **All direct uses** starts a fresh search across
+the loaded recordings. **Overlay** outlines spans and marks events in the
+example's waterfall where the current selection uses the named neighbor.
+Remove the overlay to return to the original selection.
 
 To compare two requests that share a lock, use the same binaries and a new
 output directory:
@@ -405,7 +445,7 @@ record shows that record's **Event stack** in its span instead.
 Span lettering below 12 CSS pixels is omitted. Click an event dot for its exact
 record, or press **T** for the selected span's log. **Home** or a
 double-click on empty space fits the trace. The arrow keys pan; **+** and
-**-** zoom. Press **G** for the entity graph or **L** for the span list.
+**-** zoom. Press **G** for **Relationships** or **L** for the span list.
 
 Hover or keyboard-focus a span to see its **scope** in the translucent panel
 anchored to the left edge of the canvas. The
@@ -415,7 +455,7 @@ rows. Pin the panel and hover a key for its declared type or a value for its
 unclipped preview. Rebinding a name stays visible
 under its own span; an unchanged propagated entity role is shown once.
 Press **A** to pin the overlay for scrolling. Click an entity-valued binding
-to open its target in the graph; **Esc** dismisses the overlay.
+to focus on its target in **Relationships**; **Esc** dismisses the overlay.
 
 The overview is a miniature of the same waterfall: long horizontal marks are
 long spans, and blank space is time with no recorded span on those rows.
@@ -425,7 +465,10 @@ the key to see beneath it. Click a band of miniature spans to drill in.
 When several rows fit in one pixel, the overview paints occupied pixels with
 the most common contributing color; zooming separates the individual spans.
 
-In the **Entity graph**, time runs down the
+#### Earlier entity graph bookmarks
+
+Saved **Entity graph** links with an entity or camera still open the earlier
+canvas. Time runs down the
 left waterfall; on the right each entity appears once, grouped by its recorded type.
 Event markers and definitions recorded at the same time share a vertical
 coordinate. Simultaneous definitions spread horizontally within their type.
