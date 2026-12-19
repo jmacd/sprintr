@@ -53,6 +53,10 @@ pub use structured::{StructuredValue, ValueWriter};
 
 pub use stack::{DEFAULT_STACK_DEPTH, MAX_STACK_DEPTH, set_stack_limit};
 
+/// A [`Span`] owned by an application object. Borrow it with
+/// `work.instrument(&self.operation)` to run work without closing it.
+pub type Operation = Span;
+
 #[cfg(feature = "log-bridge")]
 pub mod log_bridge;
 
@@ -317,6 +321,13 @@ macro_rules! span {
         $crate::__span!([$attributes] $crate; [$crate::schema::log_kind::SPAN_START]; $($input)*)
     };
     ($($input:tt)*) => { $crate::__span!($crate; [$crate::schema::log_kind::SPAN_START]; $($input)*) };
+}
+
+/// Start an [`Operation`] to store and enter as needed. This is the same
+/// recording and lifetime as [`span!`], including its attribute syntax.
+#[macro_export]
+macro_rules! operation {
+    ($($input:tt)*) => { $crate::span!($($input)*) };
 }
 
 /// Capture one error occurrence and return the supplied tuple variant. The

@@ -434,6 +434,49 @@ pass `span.into_owner()`. `future.instrument(role_binding)` overlays one role
 for polls and cancellation without creating a span. These wrappers are `Send`
 when the future is `Send`, independently of the executor.
 
+### Storing an operation on an object
+
+`operation!` is another spelling of `span!`, and `Operation` is a type alias
+for `Span`. Use them when an object owns the operation across several pieces
+of work. Creating the operation records its start and captures its parent.
+Borrow it to make it current for each piece of work:
+
+```rust
+use sprintr_prototype::{Instrument, Operation, info, operation, span};
+
+struct Query {
+    operation: Operation,
+}
+
+impl Query {
+    async fn execute(&self) {
+        self.operation.in_scope(|| info!("dispatching"));
+        async {
+            span!("read input").in_scope(|| info!("reading"));
+        }
+        .instrument(&self.operation)
+        .await;
+    }
+}
+
+# async fn example() {
+let query = Query { operation: operation!("process query") };
+query.execute().await;
+query.operation.end();
+# }
+```
+
+`work.instrument(&op)` borrows the operation. Completing or cancelling the
+future leaves `op` open for another attempt. `work.instrument(op)` moves
+ownership into the future and closes the operation when the future finishes
+or is dropped. Both forms use the same span identity, including during
+cleanup. The recorded duration includes time spent waiting between entries.
+
+In JSON Lines, `info!("scheduling {}", query.operation)` references the
+operation without entering it. For a native OTAP argument, pass the
+qualified reference from `query.operation.export(execution_guid)` through
+an attribute declared as `entity(sprintr_prototype::schema::span)`.
+
 An application span and an observation encoded using OTLP's span format
 are distinct. `Logger::enable_otel_encoding()` before `start()` opts that
 writer into a top-level `otel.observation` ID pair per record. At a span

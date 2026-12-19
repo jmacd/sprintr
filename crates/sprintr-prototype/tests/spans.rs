@@ -3,7 +3,8 @@
 mod common;
 
 use sprintr_prototype::{
-    Argument, Context, Instrument, Logger, Renderer, attributes, entities, info, span,
+    Argument, Context, Instrument, Logger, Operation, Renderer, attributes, entities, info,
+    operation, span,
 };
 
 attributes! {
@@ -296,6 +297,58 @@ fn async_scope_and_close_are_separate() {
     assert!(events[1..6].iter().all(|(_, link)| *link == a));
     assert!(events[7..11].iter().all(|(_, link)| *link == b));
     assert!([6, 11, 12].iter().all(|&i| events[i].1 == root));
+}
+
+/// Scenario: a queued query lends its operation to a cancelled attempt and a retry.
+/// Guarantees: cleanup and retry share one span, and only the query closes it.
+#[test]
+fn stored_operation_outlives_borrowing_futures() {
+    use std::task::{Context as TaskContext, Waker};
+
+    struct Query {
+        operation: Operation,
+    }
+    struct Cleanup;
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            info!("cancelled");
+        }
+    }
+
+    let mut logger = common::started_logger();
+    logger.with_default(|| {
+        let query = Query {
+            operation: operation!(attributes = [partition.bind(3)], "query"),
+        };
+        info!("scheduling {}", query.operation);
+        let mut cx = TaskContext::from_waker(Waker::noop());
+        let mut attempt = Box::pin(
+            async {
+                let _cleanup = Cleanup;
+                std::future::pending::<()>().await;
+            }
+            .instrument(&query.operation),
+        );
+        assert!(attempt.as_mut().poll(&mut cx).is_pending());
+        assert!(Context::current().span().is_none());
+        drop(attempt);
+        let mut retry = Box::pin(async { info!("retry") }.instrument(&query.operation));
+        assert!(retry.as_mut().poll(&mut cx).is_ready());
+        drop(retry);
+        assert!(Context::current().span().is_none());
+        query.operation.in_scope(|| info!("finalizing"));
+        query.operation.end();
+    });
+
+    let events = common::records(&logger.into_inner());
+    assert_eq!(events.len(), 6);
+    let start = events[0].span_links().unwrap().unwrap().current;
+    assert!(events[1].span_links().unwrap().is_none());
+    assert!(matches!(events[1].args[0], Argument::Reference { .. }));
+    for event in &events[2..] {
+        assert_eq!(event.span_links().unwrap().unwrap().current, start);
+    }
+    assert_eq!(common::template(&events[5]).attrs["log.kind"], "SPAN_END");
 }
 
 /// Scenario: an opt-in logger writes a child start and an observation with

@@ -159,7 +159,7 @@ fn fill_payload(payload: &mut [u8], state: &mut u64) {
 }
 
 fn lock_workload(guid: NonZeroU128) -> io::Result<()> {
-    use sprintr_prototype::{entities, span};
+    use sprintr_prototype::{entities, operation, span};
     entities! {
         /// A process-local lock
         #[anonymous]
@@ -180,9 +180,9 @@ fn lock_workload(guid: NonZeroU128) -> io::Result<()> {
     span!("unrelated request").in_scope(|| unrelated.in_scope(|| info!("acquired another lock")));
     let holder = held.context(&shared)?;
     let waiter = contested.context(&shared)?;
-    let a = span!("request A");
+    let a = operation!("request A");
     a.in_scope(|| holder.in_scope(|| info!("A acquired the lock")));
-    let b = span!("request B");
+    let b = operation!("request B");
     b.in_scope(|| waiter.in_scope(|| info!("waiting for {}", contested = &shared)));
     a.in_scope(|| span!("query").in_scope(|| info!("A read metadata")));
     let release = a.in_scope(|| holder.in_scope(|| context!("A released the lock")));
