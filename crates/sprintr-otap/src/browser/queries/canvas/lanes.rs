@@ -17,44 +17,19 @@ pub(super) struct Population {
     pub origin_ns: i64,
 }
 
-impl Recording {
-    pub(super) async fn canvas_lanes(&self, q: &Selection, window: &str) -> io::Result<Population> {
-        let mut bind = Bind::default();
-        let scope = q.canvas_scope_filter(&mut bind)?;
-        if q.relative && q.group.is_none() {
-            return Err(invalid("lane-relative time requires a grouping"));
-        }
-        let origin_ns = if q.relative {
-            0
-        } else if bind.0.is_empty() {
-            self.first_ns
-        } else {
-            let origin = self
-                .rows(
-                    &format!("SELECT min(ts) AS start_ns FROM records r WHERE {scope}"),
-                    bind.0.clone(),
-                )
-                .await?;
-            origin[0]["start_ns"].as_i64().unwrap_or(self.first_ns)
-        };
-        let (mut sql, _) = self.canvas_population(q, &scope, &mut bind).await?;
-        let totals = if q.group.is_some() {
-            self.rows(&format!("{sql} SELECT count(*) AS n,count(*) FILTER (WHERE matched) AS matched FROM displayed"),bind.0.clone()).await?.pop()
-        } else {
-            None
-        };
-        match q.group.as_deref() {
-            None => {
-                sql.push_str(", active AS (SELECT *,ts AS clock_ns,1 AS placements FROM displayed)");
-                return Ok(Population {
-                    sql,
-                    bind,
-                    lanes: vec![],
-                    total: 1,
-                    totals,
-                    origin_ns,
-                });
-            }
+impl Selection {
+    // Membership is shared by the reader, aggregates and subsequent selections.
+    // A camera or lane page must never decide which groups survive HAVING.
+    pub(super) fn place_groups(
+        &self,
+        sql: &mut String,
+        scope: &str,
+        bind: &mut Bind,
+    ) -> io::Result<()> {
+        match self.group.as_deref() {
+            None => sql.push_str(&format!(
+                ", membership AS (SELECT r.address,r.ts,'all' AS lane,'All records' AS label,
+                    cast(NULL AS VARCHAR) AS lane_target FROM records r WHERE {scope})")),
             Some("source")=>sql.push_str(&format!(
                 ", membership AS (SELECT r.address,r.ts,r.source_name AS lane,r.source_name AS label,
                      cast(NULL AS VARCHAR) AS lane_target FROM records r WHERE {scope})")),
@@ -66,9 +41,21 @@ impl Recording {
                    CASE WHEN roots.name IS NOT NULL THEN concat(roots.name,' · ',r.trace_id)
                         ELSE coalesce(r.trace_id,'No trace') END AS label,cast(NULL AS VARCHAR) AS lane_target
                  FROM records r LEFT JOIN roots ON roots.trace_id=r.trace_id WHERE {scope})")),
+            Some("thread" | "span" | "statement") => {
+                let (key, label, join) = match self.group.as_deref() {
+                    Some("thread") => ("concat(r.guid,':',cast(r.tid AS VARCHAR))","concat('Thread ',cast(r.tid AS VARCHAR),' · ',r.guid)",""),
+                    Some("span") => ("CASE WHEN r.span_id IS NULL THEN 'missing' ELSE concat(r.trace_id,'/',r.span_id) END",
+                        "coalesce(c.name,r.span_id,'No span')", "LEFT JOIN chart_endpoints c ON r.trace_id=c.trace_id AND r.span_id=c.span_id"),
+                    _ => ("concat(r.guid,':',cast(r.stmt AS VARCHAR))","coalesce(substr(s.template,1,256),'Unknown statement')",
+                        "LEFT JOIN statements s ON r.guid=s.guid AND s.field=concat('defs.log.statement:',cast(r.stmt AS VARCHAR))"),
+                };
+                sql.push_str(&format!(
+                    ", membership AS (SELECT r.address,r.ts,{key} AS lane,{label} AS label,
+                     cast(NULL AS VARCHAR) AS lane_target FROM records r {join} WHERE {scope})"));
+            }
             Some("role") => {
                 let role = bind.text(
-                    q.by.as_deref()
+                    self.by.as_deref()
                         .filter(|r| !r.is_empty())
                         .ok_or_else(|| invalid("choose a declared role"))?,
                 );
@@ -94,20 +81,91 @@ impl Recording {
                         ) a ON a.address=r.address WHERE {scope}
                     )"));
             }
-            _ => return Err(invalid("expected source, trace or role grouping")),
+            _ => return Err(invalid("unknown grouping")),
         }
         // A lane's zero belongs to the search scope, before predicates and expansion.
-        let clock = if q.relative {
+        let clock = if self.relative {
             "m.ts-o.first_ns"
         } else {
             "m.ts"
         };
+        let mut condition = "true".to_owned();
+        if let Some(min) = self.min_records {
+            condition.push_str(&format!(" AND m.lane IN (SELECT lane FROM membership
+                WHERE address IN (SELECT address FROM displayed) GROUP BY lane HAVING count(*)>={})",
+                bind.number(i64::from(min))));
+        }
+        if let Some(member) = &self.member {
+            condition.push_str(&format!(" AND m.lane={}", bind.text(member)));
+        }
         sql.push_str(&format!(
             ", origins AS (SELECT lane,min(ts) AS first_ns FROM membership GROUP BY lane),
              placed AS (SELECT d.*,m.lane,m.label,m.lane_target,o.first_ns AS origin_ns,{clock} AS clock_ns
                FROM membership m JOIN origins o ON o.lane=m.lane
-               JOIN displayed d ON d.address=m.address)"));
-        let headings = if q.group.as_deref() == Some("source") {
+               JOIN displayed d ON d.address=m.address WHERE {condition})"));
+        Ok(())
+    }
+}
+
+impl Recording {
+    pub(super) async fn canvas_lanes(&self, q: &Selection, window: &str) -> io::Result<Population> {
+        let mut bind = Bind::default();
+        let scope = self.selection_scope(q, &mut bind).await?;
+        if q.relative && q.group.is_none() {
+            return Err(invalid("lane-relative time requires a grouping"));
+        }
+        let origin_ns = if q.relative {
+            0
+        } else if bind.0.is_empty() && bind.1.is_none() {
+            self.first_ns
+        } else {
+            let origin = self
+                .rows(
+                    &format!("SELECT min(ts) AS start_ns FROM records r WHERE {scope}"),
+                    bind.0.clone(),
+                )
+                .await?;
+            origin[0]["start_ns"].as_i64().unwrap_or(self.first_ns)
+        };
+        let (mut sql, _) = self.canvas_population(q, &scope, &mut bind).await?;
+        let restricted = q.min_records.is_some() || q.member.is_some();
+        if q.group.is_none() && !restricted {
+            sql.push_str(", active AS (SELECT *,ts AS clock_ns,1 AS placements FROM displayed)");
+            return Ok(Population {
+                sql,
+                bind,
+                lanes: vec![],
+                total: 1,
+                totals: None,
+                origin_ns,
+            });
+        }
+        let totals = if restricted {
+            q.place_groups(&mut sql, &scope, &mut bind)?;
+            self.rows(
+                &format!(
+                    "{sql} SELECT count(DISTINCT address) AS n,
+                count(DISTINCT address) FILTER (WHERE matched) AS matched FROM placed"
+                ),
+                bind.0.clone(),
+            )
+            .await?
+            .pop()
+        } else {
+            let counts = self
+                .rows(
+                    &format!(
+                        "{sql} SELECT count(*) AS n,
+                count(*) FILTER (WHERE matched) AS matched FROM displayed"
+                    ),
+                    bind.0.clone(),
+                )
+                .await?
+                .pop();
+            q.place_groups(&mut sql, &scope, &mut bind)?;
+            counts
+        };
+        let headings = if q.group.as_deref() == Some("source") && !restricted {
             "SELECT l.lane,l.lane AS label,cast(NULL AS VARCHAR) AS target,l.first_ns,
                 coalesce(c.records,'0') AS records,coalesce(c.visible,'0') AS visible,c.has_focus
              FROM origins l

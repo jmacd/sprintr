@@ -147,6 +147,20 @@ async fn lock_uses_publications_and_participating_traces() {
     .await;
     let query = |q| db.canvas_records(serde_json::from_value(q).unwrap());
     let target = lock.to_string();
+    // The shelf must not borrow a name from another publication of the same key.
+    for (subject, expected) in [
+        (target.clone(), json!("L")),
+        (missing.to_string(), Value::Null),
+    ] {
+        let captions = db
+            .vocabulary(Selection {
+                subject: Some(subject),
+                ..Selection::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(captions["subject_label"], expected);
+    }
     let all = query(json!({"mode":"highlight","target":target}))
         .await
         .unwrap();
@@ -630,6 +644,108 @@ async fn multiple_values_place_one_record_in_two_lanes_with_lane_local_deltas() 
         assert_eq!(copy["positions"].as_array().unwrap().len(), 1);
         assert_eq!(copy["fields"], r["fields"]);
     }
+}
+
+#[tokio::test]
+async fn grouped_results_feed_later_selections_by_record_address() {
+    // Scenario: one record contributes two slots and the same role twice.
+    // Guarantees: HAVING counts records, sums count slots, and a later query
+    // sees only the surviving addresses, independent of the lane camera.
+    let (_dir, db, (first, second)) = recording(1000, || {
+        let a = resource
+            .publish(GUID, json!({"display.name":"same"}))
+            .unwrap();
+        let b = resource
+            .publish(GUID, json!({"display.name":"same"}))
+            .unwrap();
+        let first = address(context!(
+            "{} {} {} {}",
+            held = &a,
+            held = &a,
+            bytes = 7_u64,
+            bytes = 9_u64
+        ));
+        let second = address(context!("{} {}", held = &a, bytes = 11_u64));
+        info!("{} {}", held = &b, bytes = 50_u64);
+        (first, second)
+    })
+    .await;
+    let stage = json!({"attr":"canvas.bytes","group":"role","by":"canvas.held","min_records":2});
+    let mut table = stage.clone();
+    table["metric"] = json!("canvas.bytes");
+    table["lane_offset"] = json!(99);
+    let groups = db
+        .groups(serde_json::from_value(table).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(groups["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(groups["rows"][0]["records"], "2");
+    assert_eq!(groups["rows"][0]["samples"], "3");
+    assert_eq!(groups["rows"][0]["total"], "27");
+    let inputs = json!([stage,{"group":"source","min_records":2}]).to_string();
+    let result = db
+        .canvas_window(serde_json::from_value(json!({"inputs":inputs})).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(addresses(&result), BTreeSet::from([first, second]));
+    let activity = db
+        .canvas_window(
+            serde_json::from_value(json!({
+                "inputs":inputs,"group":"statement","activity":true,"bins":1
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(activity["overview"]["bins"].as_array().unwrap().len(), 2);
+    let empty = db
+        .groups(
+            serde_json::from_value(json!({
+                "inputs":json!([{"attr":"no.such.field"}]).to_string()
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(empty["rows"], json!([]));
+}
+
+#[tokio::test]
+async fn relationship_examples_require_a_shared_record_in_the_selection() {
+    // Scenario: equally named resources occur together and separately.
+    // Guarantees: changing focus preserves the filter and repeated mentions
+    // give one example and one count for each role.
+    let (_dir, db, (a, b, event)) = recording(1000, || {
+        let publish = || resource.publish(GUID, json!({"display.name":"L"})).unwrap();
+        let a = publish();
+        let b = publish();
+        let event = address(context!(
+            "{} {} {} {}",
+            held = &a,
+            contested = &b,
+            contested = &b,
+            bytes = 1_u64
+        ));
+        info!("{} {}", held = &a, contested = &b);
+        info!("{} {}", contested = &b, bytes = 2_u64);
+        (a, b, event)
+    })
+    .await;
+    let data = db
+        .relationships(
+            serde_json::from_value(json!({
+                "center":a.to_string(),"attr":"canvas.bytes"
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(data["rows"].as_array().unwrap().len(), 1);
+    let row = &data["rows"][0];
+    assert_eq!(row["target"], b.to_string());
+    assert_eq!(row["address"], event.to_string());
+    assert_eq!(row["records"], "1");
+    assert_eq!(row["role"], "canvas.contested");
 }
 
 #[tokio::test]

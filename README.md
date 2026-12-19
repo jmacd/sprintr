@@ -243,41 +243,89 @@ Choose what you want to explore:
 
 - **A row** opens record details. Follow `recording.requested_by` to the
   original request and **Referenced by** back to a sample. **Stack** shows the
-  callers. A traced record also offers **Trace waterfall** and **Entity graph**.
+  callers. A traced record also offers **Trace waterfall** and **Relationships**.
 - **A value** opens actions for that value, such as filtering or comparing
   traces. **Record details** returns to the whole event.
 - **The record count** beside `sprintr` opens actions for the current log.
   **Frequency** ranks distinct records across the selection. **Time overview**
-  groups them into time bins. Choose **Back to log** or **Back to records**
+  groups them into time bins. Choose **Log** or **Back to records**
   to resume reading.
 
 Use **Up/Down** to step through records, **Left/Right** to follow the first
 record reference or backlink, **A** for record details and **Esc** to close.
 Browser Back restores the previous selection.
 
+#### Explore one selection in several views
+
+The shelves above the records show the current query. Select a shelf to
+edit it, or select a value in a log sentence to see which shelves it can
+change. **Display** switches views while keeping the selection.
+
+**From** chooses the recording. **Where** selects matching records; leave
+**Equals** blank for presence, or use `i:42` for an integer and `s:42` for text.
+**Expand** adds the surrounding traces to the matches. **Group by** arranges
+the result, **Measure** selects an integer argument and **Having** keeps
+groups with at least the specified record count. In **Table**, **Order by** sorts groups
+by record count, sum, first appearance or name. Each group counts distinct
+records. Each matching argument slot contributes once to its sum, minimum
+and maximum. A dash means there were no numeric samples.
+
+For example, in a Watertown rollup recording choose:
+
+| Query | Value |
+|---|---|
+| Where → Attribute present | `watertown.io.bytes_read` |
+| Group by | Role or attribute → `watertown.io.target` |
+| Measure | `watertown.io.bytes_read` |
+
+Switch between **Table**, **Log** and **Activity**. Click a table row's
+name to read that group's records. **From → Pivot from these records**
+starts another selection from those record addresses, independent of the
+visible page, time window or focus. For example, regroup one object's reads
+by thread. Each **Input** link reopens an earlier selection. Up to four
+input stages travel in the URL; the server writes their addresses to
+temporary Parquet in the recording browser's scratch directory.
+
+In **Activity**, time runs down the page. Columns are groups. Wider marks
+represent more records in that time interval. Click a dense mark to zoom
+in or a single record to inspect it in **Log**. For individual Watertown
+reads grouped by target, the horizontal axis instead shows byte offset
+from zero to that object's size. Amber marks show partial reads.
+
+**Relationships** groups direct references by their recorded roles.
+Click a name to focus on that entity. Neighbors share a record with it;
+the example sentence opens that exact record. A shared record alone says
+nothing about causality. **All direct uses** starts a fresh search across
+the loaded recordings. **Overlay** outlines spans and marks events in the
+example's waterfall where the current selection uses the named neighbor.
+Remove the overlay to return to the original selection.
+
 To compare two requests that share a lock, use the same binaries and a new
 output directory:
 
 ```sh
 "$bin/examples/recording" --locks target/lock-demo-0001
-"$bin/sprintr-serve" target/lock-demo-0001
+"$bin/sprintr-serve" --input 'Lock contention=target/lock-demo-0001'
 ```
 
 In **Log**, select `metadata` in “waiting for metadata” or in the
 `recording.contested` context below it. The active span identifies request B.
 Both occurrences open the same actions and count as one record.
-Choose **Compare traces using this entity** to see A beside B, including the
-query that ran while B waited. Follow the release reference on B's acquisition
+Choose **Compare traces using this entity**. The shelves now read
+**Where → Uses metadata**, **Expand → Participating traces**, and
+**Group by → Trace**. Switch **Expand** to **Matches only** to see the five
+direct uses. Switch back to see all twelve records in A and B, including
+the query that ran while B waited. Follow the release reference on B's acquisition
 to see the exact predecessor. The registration trace and an unrelated
 same-caption lock stay outside this comparison.
 
 For comparison, **Highlight uses** keeps the whole log. **Filter by
-recording.contested** selects just the waiter. From the record count,
-**Expand current matches to traces** brings back request B.
+recording.contested** selects just the waiter. **Expand → Participating
+traces** brings back request B.
 **Show all mentions and definitions** gives the five uses and the publication.
 
-From the record count, choose **Group by → Trace**, or choose **Role**, enter
-a declared name such as `recording.held` and select **Group**. Each lane's
+Choose **Group by → Trace**, or choose **Role or attribute**, enter
+a declared name such as `recording.held` and select **Apply**. Each lane's
 count offers **Pin** and **Summarize lane**. The log's **Summarize visible
 records** ranks statements and directly used entities across all visible
 lanes and the full time range in view, including records beyond the reading
@@ -298,10 +346,9 @@ the single positional directory:
 "$bin/sprintr-serve" --input cold=target/cold-0001 --input append=target/append-0001
 ```
 
-From the record count, choose **Group by → Source**, then open the count
-again for **Lane-relative**. Each lane starts at its first record in scope,
-before filtering. Choose a declared argument, then **Attribute actions →
-Highlight this attribute** to compare different
+Choose **Group by → Source**, then open the record count for
+**Lane-relative**. Each lane starts at its first record in scope,
+before filtering. Choose a declared argument, then **Highlight this attribute** to compare different
 values. Switch to **Group by → Trace** to align each trace at its own first record,
 or **Shared time** to compare recorded timestamps. The source selector
 limits the search, including any expansion to surrounding trace records.
@@ -405,7 +452,7 @@ record shows that record's **Event stack** in its span instead.
 Span lettering below 12 CSS pixels is omitted. Click an event dot for its exact
 record, or press **T** for the selected span's log. **Home** or a
 double-click on empty space fits the trace. The arrow keys pan; **+** and
-**-** zoom. Press **G** for the entity graph or **L** for the span list.
+**-** zoom. Press **G** for **Relationships** or **L** for the span list.
 
 Hover or keyboard-focus a span to see its **scope** in the translucent panel
 anchored to the left edge of the canvas. The
@@ -415,7 +462,7 @@ rows. Pin the panel and hover a key for its declared type or a value for its
 unclipped preview. Rebinding a name stays visible
 under its own span; an unchanged propagated entity role is shown once.
 Press **A** to pin the overlay for scrolling. Click an entity-valued binding
-to open its target in the graph; **Esc** dismisses the overlay.
+to focus on its target in **Relationships**; **Esc** dismisses the overlay.
 
 The overview is a miniature of the same waterfall: long horizontal marks are
 long spans, and blank space is time with no recorded span on those rows.
@@ -425,7 +472,10 @@ the key to see beneath it. Click a band of miniature spans to drill in.
 When several rows fit in one pixel, the overview paints occupied pixels with
 the most common contributing color; zooming separates the individual spans.
 
-In the **Entity graph**, time runs down the
+#### Earlier entity graph bookmarks
+
+Saved **Entity graph** links with an entity or camera still open the earlier
+canvas. Time runs down the
 left waterfall; on the right each entity appears once, grouped by its recorded type.
 Event markers and definitions recorded at the same time share a vertical
 coordinate. Simultaneous definitions spread horizontally within their type.

@@ -51,6 +51,20 @@ pub struct Recording {
     pub first_ns: i64,
 }
 
+pub(super) struct SelectionTable {
+    pub name: String,
+    ctx: SessionContext,
+    _dir: tempfile::TempDir,
+}
+
+impl Drop for SelectionTable {
+    fn drop(&mut self) {
+        if let Err(error) = self.ctx.deregister_table(&self.name) {
+            eprintln!("could not remove selection {}: {error}", self.name);
+        }
+    }
+}
+
 fn err(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
 }
@@ -281,6 +295,44 @@ impl Recording {
             .register_parquet(name, path, ParquetReadOptions::default())
             .await
             .map_err(err)
+    }
+
+    // Keep only addresses between stages. Inlining the preceding selection at
+    // every membership join makes DataFusion expand a deeply nested plan.
+    pub(super) async fn selection_table(
+        &self,
+        sql: &str,
+        params: Vec<ScalarValue>,
+    ) -> io::Result<SelectionTable> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let name = format!("selection_{}", NEXT.fetch_add(1, Ordering::Relaxed));
+        let dir = tempfile::tempdir_in(self._scratch.path())?;
+        let path = dir
+            .path()
+            .to_str()
+            .ok_or_else(|| err("non-UTF8 selection path"))?;
+        let frame = self
+            .ctx
+            .sql(sql)
+            .await
+            .map_err(err)?
+            .with_param_values(params)
+            .map_err(err)?;
+        let schema = frame.schema().as_arrow().clone();
+        frame
+            .write_parquet(path, Default::default(), None)
+            .await
+            .map_err(err)?;
+        self.ctx
+            .register_parquet(&name, path, ParquetReadOptions::default().schema(&schema))
+            .await
+            .map_err(err)?;
+        Ok(SelectionTable {
+            name,
+            ctx: self.ctx.clone(),
+            _dir: dir,
+        })
     }
 
     // Namespace the physical partition before any join, including resource and

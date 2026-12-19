@@ -81,7 +81,7 @@
 .entity-map .boundary-title { font:11px system-ui,sans-serif;fill:var(--accent); }
 .entity-map .time-tick { font:9px ui-monospace,monospace;fill:var(--muted); }
 .region-view { overflow:hidden; }
-.region-view > header,.region-view > main { display:none; }
+.region-view > main { display:none; }
 .region-chart { display:block;width:100%;height:100dvh;background:var(--paper);touch-action:none;user-select:none;cursor:grab;outline:none; }
 .region-chart:active { cursor:grabbing; }
 .region-chart text { font-family:system-ui,sans-serif;fill:var(--ink); }

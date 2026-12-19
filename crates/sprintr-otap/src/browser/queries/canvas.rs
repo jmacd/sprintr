@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use sprintr_prototype::GlobalEntityRef;
 use std::io;
 
+mod explorer;
 mod lanes;
 #[cfg(all(test, feature = "recording"))]
 mod tests;
@@ -51,7 +52,10 @@ pub(crate) struct CanvasQuery {
 
 impl Selection {
     pub(super) fn uses_population(&self) -> bool {
-        self.subject.is_some()
+        self.inputs.is_some()
+            || self.min_records.is_some()
+            || self.member.is_some()
+            || self.subject.is_some()
             || self.mode != Mode::Highlight
             || self.role.is_some()
             || self.scope_source.is_some()
@@ -90,6 +94,59 @@ impl Selection {
 }
 
 impl Recording {
+    async fn selection_scope(&self, q: &Selection, b: &mut Bind) -> io::Result<String> {
+        let mut scope = q.canvas_scope_filter(b)?;
+        if let Some(inputs) = &q.inputs {
+            let stages: Vec<Selection> =
+                serde_json::from_str(inputs).map_err(|_| invalid("invalid input selections"))?;
+            if stages.len() > 4 || stages.iter().any(|s| s.inputs.is_some()) {
+                return Err(invalid("expected up to four previous selections"));
+            }
+            let mut prior = "true".to_owned();
+            for mut stage in stages {
+                stage.scope_inputs();
+                let mut args = Bind::default();
+                let search = format!("{} AND {prior}", stage.canvas_scope_filter(&mut args)?);
+                let addresses = self
+                    .population_addresses(&stage, &search, &mut args)
+                    .await?;
+                let table = self.selection_table(&addresses, args.0).await?;
+                prior = format!("r.address IN (SELECT address FROM {})", table.name);
+                b.1 = Some(std::sync::Arc::new(table));
+            }
+            scope.push_str(&format!(" AND {prior}"));
+        }
+        Ok(scope)
+    }
+
+    async fn population_addresses(
+        &self,
+        q: &Selection,
+        scope: &str,
+        b: &mut Bind,
+    ) -> io::Result<String> {
+        let (mut sql, _) = self.canvas_population(q, scope, b).await?;
+        let table = if q.min_records.is_some() || q.member.is_some() {
+            q.place_groups(&mut sql, scope, b)?;
+            "placed"
+        } else {
+            "displayed"
+        };
+        Ok(format!("{sql} SELECT address FROM {table}"))
+    }
+
+    pub(super) async fn waterfall_filter(&self, q: &Selection, b: &mut Bind) -> io::Result<String> {
+        let mut filter = self.displayed_filter(q, b).await?;
+        if let Some(target) = &q.overlay {
+            let (id, _) = self.canvas_subject(target).await?;
+            filter.push_str(&format!(
+                " AND r.address IN (SELECT address FROM canvas_entities WHERE direct AND entity_id={})",
+                b.text(&id)
+            ));
+        }
+        Ok(filter)
+    }
+
     // Frequency and span pivots cover the entire displayed log, independent of
     // the camera, horizontal lane page, highlighting and inspector state.
     pub(super) async fn displayed_filter(&self, q: &Selection, b: &mut Bind) -> io::Result<String> {
@@ -100,11 +157,9 @@ impl Recording {
         selection.scope_inputs();
         selection.highlight = None;
         selection.highlight_attr = None;
-        let scope = selection.canvas_scope_filter(b)?;
-        let (sql, _) = self.canvas_population(&selection, &scope, b).await?;
-        Ok(format!(
-            "r.address IN ({sql} SELECT address FROM displayed)"
-        ))
+        let scope = self.selection_scope(&selection, b).await?;
+        let addresses = self.population_addresses(&selection, &scope, b).await?;
+        Ok(format!("r.address IN ({addresses})"))
     }
 
     pub(crate) async fn canvas_occurrences(&self, q: Occurrences) -> io::Result<Value> {
