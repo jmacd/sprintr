@@ -24,6 +24,7 @@ function previous(s,filterKeys){
 
 export function queryBar(views,host,chips,s,view,{el,link,href,get,signal,filterKeys}){
   views.replaceChildren();host.replaceChildren();
+  if(view!=="waterfall")views.append(el("small","View","ex-caption"));
   const tabs=[["log","Log"],["table","Table"],["relationships","Relationships"],["activity","Activity"],
     ["frequency","Frequency"],[s.has("chart")?"waterfall":"spans","Waterfall"]];
   for(const [key,title] of tabs){
@@ -42,10 +43,11 @@ export function queryBar(views,host,chips,s,view,{el,link,href,get,signal,filter
     const a=link(`Input ${i+1}: ${name} ›`,new URLSearchParams(),{...step,view:"log",inputs:i?JSON.stringify(inputs.slice(0,i)):null});
     a.title=Object.entries(step).map(([k,v])=>`${k}: ${v}`).join("\n");chips.prepend(a);
   }
-  if(s.has("group"))chips.append(link(`By ${s.get("by")||s.get("group")} ×`,s,regroup));
+  if(chips.childElementCount)chips.prepend(el("small","Selection","ex-caption"));
+  if(s.has("group"))chips.append(el("small","Group by","ex-caption"),link(`${s.get("by")||s.get("group")} ×`,s,regroup));
   if(s.has("member"))chips.append(link(`Group: ${s.get("member")} ×`,s,{...camera,member:null}));
   if(s.has("min_records"))chips.append(link(`Count ≥ ${s.get("min_records")} ×`,s,{...camera,min_records:null}));
-  if(s.has("metric"))chips.append(link(`Sum ${s.get("metric")} ×`,s,{metric:null,order:null}));
+  if(s.has("metric"))chips.append(el("small","Measure","ex-caption"),link(`${s.get("metric")} ×`,s,{metric:null,order:null}));
   const editor=el("details"),summary=el("summary","Query"),form=el("form"),note=el("span",undefined,"meta");
   editor.append(summary,form);host.append(editor);
   const input=(title,key,placeholder)=>{
@@ -113,9 +115,18 @@ export function queryBar(views,host,chips,s,view,{el,link,href,get,signal,filter
 function table(host,s,rows,{el,link,ts}){
   const table=el("table",undefined,"ex-table"),head=table.createTHead().insertRow(),body=table.createTBody();
   const metric=s.get("metric");
-  for(const h of [s.get("by")||s.get("group")||"Selection","Records",...(metric?["Samples","Sum","Min","Max"]:[]),"First seen"]){
-    head.append(el("th",h));
+  const column=(title,caption)=>{
+    const th=el("th",title);
+    if(caption)th.append(el("small",caption,"ex-caption"));
+    head.append(th);
+  };
+  column(s.get("by")||s.get("group")||"Selection",s.has("group")?"Group":"");
+  column("Records","Distinct events");
+  if(metric){
+    column("Samples","Numeric values");
+    for(const title of ["Sum","Min","Max"])column(title);
   }
+  column("First seen","UTC");
   for(const r of rows){
     const row=body.insertRow(),label=row.insertCell();
     const read=link(r.label||r.lane,s,{...camera,view:"log",member:s.has("group")?r.lane:null});
@@ -138,7 +149,7 @@ function neighborhood(host,s,data,{el,link,waterfallLink,filterKeys}){
     root.title=center.target;
     if(!center.resolved)root.append(el("p","Unresolved reference","lc-warning"));
     if(center.target.includes("/defs/")){
-      tools.append(link(`All ${number(center.uses)} direct uses`,new URLSearchParams(),
+      tools.append(link(`${number(center.uses)} direct uses across all recordings`,new URLSearchParams(),
         {view:"log",subject:center.target,mode:"uses",center:center.target}),
         link("Highlight in Log",s,{view:"log",highlight:center.target,highlight_attr:null}));
       if(short(center.target).startsWith("object_store.object:")){
@@ -163,18 +174,21 @@ function neighborhood(host,s,data,{el,link,waterfallLink,filterKeys}){
   }
   for(const [role,items] of groups){
     const branch=el("div",undefined,"ex-branch");
-    branch.append(el("h3",role));
+    const heading=el("h3",role);
+    heading.prepend(el("small","Role ","ex-caption"));
+    branch.append(heading);
     for(const r of items){
       const item=el("div",undefined,"ex-item"),actions=el("nav",undefined,"lc-tools");
       const title=link(r.label||r.entity_key,s,relationships(r.target));
       title.title=r.target;
-      const count=`${number(r.records)} record${r.records==="1"?"":"s"}`;
+      const count=`${number(r.records)} ${center&&!recordFocus?"shared ":""}record${r.records==="1"?"":"s"}`;
       const countLink=!r.slot_owner&&inputs.length<=4&&!recordFocus?
         link(count,new URLSearchParams(),{view:"log",inputs:inputs.length?JSON.stringify(inputs):null,subject:r.target,role:r.role,mode:"uses"}):
         el("small",count);
       item.append(title,countLink);
       if(!r.resolved)item.append(el("span","Unresolved","lc-warning"));
       const example=link(r.message,s,{...camera,view:"log",focus:r.address,panel:"record"});
+      example.prepend(el("small","Example record · ","ex-caption"));
       example.className="ex-example";example.title="Inspect this example record";item.append(example);
       if(!r.slot_owner)actions.append(link("Group by role",s,{...regroup,view:"table",group:"role",by:r.role}));
       if(r.trace_id&&r.span_id){
@@ -206,14 +220,15 @@ function activity(host,s,data,{el,link,duration,ts}){
   host.append(tools);
   if(!data.overview){host.append(el("p","No records in this window."));return;}
   const {from_ns,to_ns,width_ns,bins}=data.overview;
-  if(bins.some(b=>b["watertown.io.bytes_read"]!=null))tools.append(el("span","Byte offset →  0 to object size · amber = partial read","meta"));
+  const ranges=bins.some(b=>b["watertown.io.bytes_read"]!=null);
+  tools.append(el("small",ranges?"Byte offset → 0 to object size · amber = partial read":"Width = records per interval","ex-caption"));
   const columns=data.lanes.length?data.lanes:[{lane:"all",label:"Selection",visible:data.visible}];
   const plot=el("div",undefined,"ex-plot"),axis=el("div",undefined,"ex-axis");
   const start=BigInt(from_ns),end=BigInt(to_ns),width=BigInt(width_ns);
   const extent=end-start,top=t=>`${Number((t-start)*100000n/extent)/1000}%`;
   const elapsed=t=>duration(t-BigInt(data.origin_ns));
   plot.style.setProperty("--lanes",columns.length);
-  plot.append(el("span","Elapsed ↓","meta"),axis);
+  plot.append(el("span",data.relative?"Lane elapsed ↓":"Elapsed ↓","meta"),axis);
   for(let i=0n;i<10n;i++){
     const at=start+extent*i/10n;
     if(i && extent<10n)break;

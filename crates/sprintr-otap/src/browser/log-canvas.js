@@ -244,8 +244,17 @@ export async function logCanvas(host,s,{signal,get,el,href,link,ts,duration,pres
   const incoming=selected?.backlinks??[];
   const related=new Set([...outgoing.map(f=>f.origin),...incoming.map(f=>f.source)]);
   if(selected){
-    status.textContent=`${time(selected.clock_ns)} ${relative?"lane ":""}elapsed`;
+    status.replaceChildren(el("small","Focus · ","ex-caption"),`${time(selected.clock_ns)} ${relative?"lane ":""}elapsed`);
     status.title=`${selected.source_name} · ${ts(selected.time_ns)}`;
+  }
+  const first=data.rows[0];
+  const oneThread=data.rows.every(r=>r.guid===first.guid && r.thread===first.thread);
+  list.classList.toggle("lc-single-thread",oneThread);
+  function headings(){
+    const row=el("div",undefined,"lc-headings ex-caption");
+    row.append(el("span",oneThread?"Record":"Thread : record"),
+      el("span","Message · context below"),el("span",grouped?"Gap in lane":"Since previous"));
+    return row;
   }
   const head=el("div",undefined,"lc-head");
   if(grouped){
@@ -263,10 +272,12 @@ export async function logCanvas(host,s,{signal,get,el,href,link,ts,duration,pres
         link("Highlight",s,{highlight:lane.target,highlight_attr:null}));
       header.append(title,options);
       if(relative)header.append(el("small",`Zero: ${ts(lane.origin_ns)}`));
-      head.append(header);
+      const column=el("div",undefined,"lc-column");
+      column.append(header,headings());
+      head.append(column);
     }
-    list.append(head);
-  }
+  }else head.append(headings());
+  list.append(head);
   if(data.previous)list.append(link("Earlier records",s,step(data.previous,data.previous_clock_ns)));
 
   function hide(){tip.hidden=true;}
@@ -343,9 +354,6 @@ export async function logCanvas(host,s,{signal,get,el,href,link,ts,duration,pres
     return line;
   }
 
-  const first=data.rows[0];
-  const oneThread=data.rows.every(r=>r.guid===first.guid && r.thread===first.thread);
-  list.classList.toggle("lc-single-thread",oneThread);
   let prev=data.previous_ns, instant, activeRow, columns;
   for(const [index,r] of data.rows.entries()){
     if(!instant || prev!==r.clock_ns){

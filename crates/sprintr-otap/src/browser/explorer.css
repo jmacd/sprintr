@@ -1,5 +1,8 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+.ex-caption { font: .72rem/1.4 system-ui,sans-serif; color:var(--muted); }
+#views,#chips,#pages { align-items:baseline; }
 #views,#pages { display:flex; flex-wrap:wrap; gap:.25rem 1rem; font-size:.9rem; }
+#chips .ex-caption { margin-right:-.6rem; }
 #views a[aria-current] { font-weight:bold; color:var(--ink); text-decoration:underline; }
 #query { font-size:.875rem; }
 #query summary { color:var(--accent); width:max-content; font-weight:normal; }
@@ -15,6 +18,8 @@
 .region-view:has(.ex-overlay) :is(.region-match .span-face,.span-face.region-match) { stroke:#a22951; }
 .span-event.ex-hit circle { fill:#a22951; stroke:#fff; stroke-width:2; }
 .ex-table { width:100%; border-collapse:collapse; margin-top:.7rem; font-size:.94rem; }
+.ex-table th { vertical-align:top; }
+.ex-table th .ex-caption { display:block; }
 .ex-table :is(th,td) { text-align:right; padding:.55rem; border-bottom:1px solid var(--line); white-space:nowrap; }
 .ex-table :is(th,td):first-child { text-align:left; overflow-wrap:anywhere; white-space:normal; max-width:36rem; }
 .ex-table tr:hover { background:var(--tint); }
