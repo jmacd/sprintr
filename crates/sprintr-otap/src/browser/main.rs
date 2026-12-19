@@ -113,8 +113,8 @@ async fn canvas_scope(State(app): State<App>, Query(q): Query<Selection>) -> Rep
     run(app.clone(), app.recording.canvas_scope(q)).await
 }
 
-async fn vocabulary(State(app): State<App>) -> Reply {
-    run(app.clone(), app.recording.vocabulary()).await
+async fn vocabulary(State(app): State<App>, Query(q): Query<Selection>) -> Reply {
+    run(app.clone(), app.recording.vocabulary(q)).await
 }
 async fn groups(State(app): State<App>, Query(q): Query<Selection>) -> Reply {
     run(app.clone(), app.recording.groups(q)).await

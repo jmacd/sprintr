@@ -4,16 +4,16 @@
 <header>
   <strong>sprintr</strong>
   <nav id="views" aria-label="Presentation"></nav>
-  <a id="log" href="#view=log" hidden>← Back to log</a>
   <details id="log-actions" hidden>
     <summary title="Actions for these records"></summary>
     <nav aria-label="Log actions"></nav>
   </details>
   <span id="status" role="status">Loading...</span>
+  <div id="query" role="group" aria-label="Query shelves"></div>
 </header>
+<datalist id="ex-names"></datalist>
 <main>
-<div id="query"></div>
-<nav id="chips" aria-label="Active filters"></nav>
+<nav id="chips" aria-label="Highlights and time window"></nav>
 <div class="panes"><section>
 <div id="rows"></div><nav id="pages"></nav></section><aside><h2>Record details</h2><div id="details">Select a record.</div></aside></div>
 </main><div id="canvas-root" hidden></div><script src="/browser.js" type="module"></script></body></html>

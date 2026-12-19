@@ -1,11 +1,29 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use super::{Bind, PAGE, Recording, Selection, invalid};
+use super::{Bind, GlobalEntityRef, PAGE, Recording, Selection, invalid};
 use serde_json::{Value, json};
 use std::io;
 
 impl Recording {
-    pub(crate) async fn vocabulary(&self) -> io::Result<Value> {
+    pub(crate) async fn vocabulary(&self, q: Selection) -> io::Result<Value> {
+        let mut subject_label = Value::Null;
+        if let Some(target) = q.subject.filter(|s| s.contains("/defs/")) {
+            let entity = target
+                .parse::<GlobalEntityRef>()
+                .map_err(|_| invalid("invalid entity target"))?;
+            let names = self
+                .rows(
+                    "SELECT display_name FROM definitions WHERE origin=$1 AND field=$2 LIMIT 1",
+                    vec![
+                        entity.origin.to_string().into(),
+                        format!("defs.{}", entity.key).into(),
+                    ],
+                )
+                .await?;
+            if let Some(row) = names.first() {
+                subject_label = row["display_name"].clone();
+            }
+        }
         let fields = self
             .rows(
                 "SELECT DISTINCT name FROM declarations ORDER BY name LIMIT 1025",
@@ -13,6 +31,7 @@ impl Recording {
             )
             .await?;
         Ok(json!({
+            "subject_label":subject_label,
             "sources":self.inputs.iter().map(|input|&input.name).collect::<Vec<_>>(),
             "fields":fields.iter().take(1024).map(|r|&r["name"]).collect::<Vec<_>>(),
             "more":fields.len()>1024

@@ -313,37 +313,15 @@ async function draw() {
   canvasRoot.hidden=!document.body.classList.contains("region-view");
   canvasRoot.textContent=canvasRoot.hidden?"":"Loading trace…";
   document.body.classList.toggle("has-record",s.has("focus"));
-  $("log").hidden=view!=="waterfall";
-  $("log").href=href(s,{view:"log"});
   logActions.open=false;
   logActions.hidden=true;
   logActions.querySelector("nav").replaceChildren();
   $("chips").replaceChildren();
-  if(s.has("subject")){
-    const subject=s.get("subject"), action=s.get("mode")==="virtual"?"Virtual log":
-      s.get("mode")==="interacting"?"Traces using":s.get("role")||"Direct uses";
-    const chip=link(`${action}: ${subject.split("/defs/").at(-1)} ×`,s,
-      {...cursor,mode:null,role:null,subject:null,lane_offset:null,summary_lane:null});
-    chip.title=subject;
-    $("chips").append(chip);
-  }
-  if(s.get("mode")==="expand")$("chips").append(link("Expanded to traces ×",s,
-    {...cursor,mode:s.has("subject")?"uses":null,lane_offset:null,summary_lane:null}));
-  for(const k of filterKeys) if(s.has(k)){
-    const remove={...cursor,[k]:null,lane_offset:null,summary_lane:null};
-    if(k==="source"||k==="guid")Object.assign(remove,{focus_ns:null,from_ns:null,to_ns:null});
-    if(k==="attr"||k==="slot"||(k==="statement"&&s.has("slot"))){
-      Object.assign(remove,clearArg,{facet:"attribute",prefix:null});
-    }
-    const v=s.get(k);
-    const label=k==="slot"?`Argument: ${slotName(v,s.get("slot_label"))}`:k==="attr"?`Attribute: ${v}`:k==="val"?`Value: ${v.startsWith("at:")?"long text":v.startsWith("s:")?JSON.stringify(v.slice(2)):v.slice(2)}`:`${k}: ${v}`;
-    $("chips").append(link(`${label} ×`,s,remove));
-  }
   $("rows").replaceChildren();$("pages").replaceChildren();$("details").textContent="Select a record.";$("status").textContent="Loading...";
   $("status").removeAttribute("title");
   try{
     const ui={signal,get,el,link,href,ts,duration,presentation,filterKeys,waterfallLink,status:$("status")};
-    queryBar($("views"),$("query"),$("chips"),s,view,ui);
+    queryBar($("views"),$("query"),s,view,ui);
     if(["table","activity","relationships"].includes(view)){
       await explore($("rows"),$("pages"),s,view,ui);
       return;

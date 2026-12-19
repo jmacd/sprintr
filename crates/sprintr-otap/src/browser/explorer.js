@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-export const dimensions=[["","None"],["source","Source"],["trace","Trace"],["span","Span"],
+const dimensions=[["","None"],["source","Source"],["trace","Trace"],["span","Span"],
   ["thread","Thread"],["statement","Statement"],["role","Role or attribute"]];
 const paging={after_time:null,after_address:null,after_count:null,after_value:null,after_span:null,offset:null};
 const lanes={lane_search:null,lane_offset:null,pin:null,summary_lane:null};
@@ -22,9 +22,9 @@ function previous(s,filterKeys){
   return step;
 }
 
-export function queryBar(views,host,chips,s,view,{el,link,href,get,signal,filterKeys}){
+export function queryBar(views,host,s,view,{el,link,href,get,signal,filterKeys}){
   views.replaceChildren();host.replaceChildren();
-  if(view!=="waterfall")views.append(el("small","View","ex-caption"));
+  views.append(el("small","Display","ex-caption"));
   const tabs=[["log","Log"],["table","Table"],["relationships","Relationships"],["activity","Activity"],
     ["frequency","Frequency"],[s.has("chart")?"waterfall":"spans","Waterfall"]];
   for(const [key,title] of tabs){
@@ -36,80 +36,171 @@ export function queryBar(views,host,chips,s,view,{el,link,href,get,signal,filter
     const remove=link(`Overlay: ${short(s.get("overlay"))} ×`,s,{overlay:null});
     remove.title=s.get("overlay");remove.className="ex-overlay";views.append(remove);
   }
-  const inputs=stages(s);
-  if(!Array.isArray(inputs)||inputs.length>4)throw Error("Invalid input selections");
-  for(const [i,step] of [...inputs.entries()].reverse()){
-    const name=step.attr||step.by||step.source||step.group||step.mode||"records";
-    const a=link(`Input ${i+1}: ${name} ›`,new URLSearchParams(),{...step,view:"log",inputs:i?JSON.stringify(inputs.slice(0,i)):null});
-    a.title=Object.entries(step).map(([k,v])=>`${k}: ${v}`).join("\n");chips.prepend(a);
+  const note=el("small",undefined,"ex-caption");
+  note.setAttribute("role","status");
+  function shelf(title,value){
+    const editor=el("details"),summary=el("summary"),form=el("form"),caption=el("span");
+    editor.name="query-shelves";
+    summary.append(el("small",title,"ex-caption"),caption);
+    editor.append(summary,form);host.append(editor);
+    const show=text=>{caption.textContent=text;caption.title=text;};
+    show(value);
+    const apply=updates=>{
+      editor.open=false;
+      location.hash=href(s,{...paging,...updates});
+    };
+    form.onsubmit=e=>e.preventDefault();
+    return {form,show,apply};
   }
-  if(chips.childElementCount)chips.prepend(el("small","Selection","ex-caption"));
-  if(s.has("group"))chips.append(el("small","Group by","ex-caption"),link(`${s.get("by")||s.get("group")} ×`,s,regroup));
-  if(s.has("member"))chips.append(link(`Group: ${s.get("member")} ×`,s,{...camera,member:null}));
-  if(s.has("min_records"))chips.append(link(`Count ≥ ${s.get("min_records")} ×`,s,{...camera,min_records:null}));
-  if(s.has("metric"))chips.append(el("small","Measure","ex-caption"),link(`${s.get("metric")} ×`,s,{metric:null,order:null}));
-  const editor=el("details"),summary=el("summary","Query"),form=el("form"),note=el("span",undefined,"meta");
-  editor.append(summary,form);host.append(editor);
-  const input=(title,key,placeholder)=>{
+  const close=()=>{
+    const open=host.querySelector("details[open]");
+    if(open)open.open=false;
+    return open;
+  };
+  document.addEventListener("pointerdown",e=>{if(!host.contains(e.target))close();},{signal});
+  host.onkeydown=e=>{if(e.key==="Escape")close()?.querySelector("summary").focus();};
+  const input=(form,title,key,placeholder)=>{
     const field=el("input");field.placeholder=placeholder;field.value=label(s,key);
     const wrap=el("label",title);wrap.append(field);form.append(wrap);return field;
   };
-  const select=(title,key,options)=>{
+  const select=(form,title,current,options)=>{
     const field=el("select");
     for(const [value,name] of options)field.add(new Option(name,value));
-    if(s.has(key))field.value=s.get(key);
+    field.value=current;
     const wrap=el("label",title);wrap.append(field);form.append(wrap);return field;
   };
-  const source=select("From","source",[["","All recordings"]]);
+
+  const inputs=stages(s);
+  if(!Array.isArray(inputs)||inputs.length>4)throw Error("Invalid input selections");
+  const from=shelf("From",[(inputs.length?`Input ${inputs.length}`:null),s.get("source")].filter(Boolean).join(" · ")||"All recordings");
+  const source=select(from.form,"Recording","",[["","All recordings"]]);
   if(s.has("source"))source.add(new Option(s.get("source"),s.get("source"),true,true));
-  const attr=input("Where present","attr","Attribute");
-  const val=input("Equals","val","s:text or i:42");
-  const group=select("Group by","group",dimensions);
-  const by=input("Role or attribute","by","Declared name");
-  const minimum=input("Having count ≥","min_records","Any");
-  minimum.type="number";minimum.min=1;minimum.max=4294967295;
-  const metric=input("Measure","metric","Integer argument");
-  const order=select("Table order","order",[["count","Most records"],["sum","Largest sum"],["first","First seen"],["name","Name"]]);
-  const names=el("datalist");names.id="ex-names";
-  for(const f of [attr,by,metric])f.setAttribute("list",names.id);
-  function adjust(){
-    by.parentElement.hidden=group.value!=="role";by.required=group.value==="role";
-    order.options[1].disabled=!metric.value.trim();
-    if(order.options[1].disabled&&order.value==="sum")order.value="count";
+  source.onchange=()=>from.apply({...camera,source:source.value||null,chart:null,pick:null,mark:null,
+    center:null,overlay:null,...view==="waterfall"&&{view:"spans"}});
+  for(const [i,step] of inputs.entries()){
+    const name=step.attr||step.by||step.source||step.group||step.mode||"records";
+    const a=link(`Input ${i+1}: ${name}`,new URLSearchParams(),{...step,view:"log",inputs:i?JSON.stringify(inputs.slice(0,i)):null});
+    a.title=Object.entries(step).map(([k,v])=>`${k}: ${v}`).join("\n");from.form.append(a);
   }
-  group.onchange=adjust;metric.oninput=adjust;adjust();
-  const submit=el("button","Apply");form.append(names,submit,link("Reset",new URLSearchParams(),{view:"log"}));
   const step=previous(s,filterKeys);
   if(Object.keys(step).length){
-    form.append(inputs.length<4?link("Use current result as input",new URLSearchParams(),
+    from.form.append(inputs.length<4?link("Use current result as input",new URLSearchParams(),
       {view:"log",inputs:JSON.stringify([...inputs,step])}):el("span","Four input stages in use.","meta"));
   }
-  form.append(note);
-  editor.ontoggle=async()=>{
-    if(!editor.open||names.options.length)return;
+  from.form.append(link("Reset query",new URLSearchParams(),{view:"log"}));
+
+  const mode=s.get("mode"),subject=s.get("subject"),expanded=mode==="expand"||mode==="interacting";
+  const where=shelf("Where","All records"),predicates=[];
+  const clearArg={slot:null,slot_label:null,val:null,facet:"attribute",prefix:null};
+  const predicate=(text,changes)=>{
+    predicates.push(text);
+    const remove=link(`${text} ×`,s,{...camera,...changes});
+    where.form.append(remove);
+    return remove;
+  };
+  const uses=name=>`${mode==="virtual"?"Mentions or defines":s.has("role")?s.get("role")+" =":"Uses"} ${name}`;
+  const entity=subject&&mode&&mode!=="highlight"?
+    predicate(uses(short(subject)),{subject:null,role:null,mode:expanded?"expand":null}):null;
+  if(entity)entity.title=subject;
+  if(s.has("role"))where.form.append(link("Any role",s,{...camera,role:null}));
+  for(const key of filterKeys){
+    if(key==="source"||!s.has(key))continue;
+    const value=s.get(key);
+    const text=key==="attr"?value:key==="slot"?s.get("slot_label")||`args.${value}`:
+      key==="val"?`= ${value.startsWith("s:")?JSON.stringify(value.slice(2)):value.startsWith("i:")?value.slice(2):value}`:
+      `${key}: ${value}`;
+    const reset=key==="attr"||key==="slot"||(key==="statement"&&s.has("slot"));
+    predicate(text,{[key]:null,...reset&&clearArg});
+  }
+  const showWhere=()=>where.show(predicates.join(" · ").replace(" · = "," = "));
+  if(predicates.length)showWhere();
+  const attr=input(where.form,"Attribute present","attr","Declared name");
+  const val=input(where.form,"Equals","val","s:text or i:42");
+  where.form.append(el("button","Apply"));
+  val.oninput=attr.oninput=()=>val.setCustomValidity("");
+  where.form.onsubmit=e=>{
+    e.preventDefault();
+    const attribute=attr.value.trim();
+    if(val.value&&!attribute&&!s.has("slot")){
+      val.setCustomValidity("Choose the attribute for this value.");val.reportValidity();return;
+    }
+    where.apply({...camera,attr:attribute||null,...attribute&&{slot:null,slot_label:null},
+      val:val.value?(/^(s|i|at|r):/.test(val.value)?val.value:`s:${val.value}`):null,
+      facet:attribute||s.has("slot")?"value":"attribute",prefix:null,
+      ...mode==="interacting"&&attribute&&{mode:"expand"}});
+  };
+
+  const expand=shelf("Expand",expanded?"Participating traces":"Matches only");
+  expand.form.parentElement.className="ex-expand";
+  expand.form.append(link("Matches only",s,{...camera,mode:subject?(expanded?"uses":mode):null}),
+    link(mode==="virtual"?"Traces with direct uses":"Participating traces",s,{...camera,mode:"expand"}));
+
+  const dim=label(s,"group"),dimension=dimensions.find(([key])=>key===dim)?.[1];
+  const grouping=shelf("Group by",s.get("by")||dimension||dim);
+  if(s.has("member")){
+    grouping.show(`${s.get("by")||dimension} · ${s.get("member")}`);
+    grouping.form.append(link(`Only ${s.get("member")} ×`,s,{...camera,member:null}));
+  }
+  const group=select(grouping.form,"Group by",dim,dimensions);
+  const by=input(grouping.form,"Role or attribute","by","Declared name");
+  const submit=el("button","Apply");grouping.form.append(submit);
+  function adjust(){
+    submit.hidden=by.parentElement.hidden=group.value!=="role";
+    by.required=!submit.hidden;
+  }
+  adjust();
+  group.onchange=()=>{
+    adjust();
+    if(!submit.hidden)by.focus();
+    else grouping.apply({...camera,group:group.value||null,by:null,relative:group.value?s.get("relative"):null});
+  };
+  grouping.form.onsubmit=e=>{
+    e.preventDefault();
+    if(by.value.trim())grouping.apply({...camera,group:"role",by:by.value.trim()});
+  };
+
+  const measure=shelf("Measure",s.get("metric")||"Record count");
+  const metric=input(measure.form,"Integer argument","metric","Count only");
+  measure.form.append(el("button","Apply"));
+  measure.form.onsubmit=e=>{
+    e.preventDefault();
+    measure.apply({metric:metric.value.trim()||null,...!metric.value.trim()&&s.get("order")==="sum"&&{order:null}});
+  };
+  const having=shelf("Having",s.has("min_records")?`Count ≥ ${s.get("min_records")}`:"All groups");
+  const minimum=input(having.form,"Minimum records","min_records","Any");
+  minimum.type="number";minimum.min=1;minimum.max=4294967295;
+  having.form.append(el("button","Apply"));
+  having.form.onsubmit=e=>{e.preventDefault();having.apply({...camera,min_records:minimum.value||null});};
+  if(view==="table"){
+    const options=[["count","Most records"],["sum","Largest sum"],["first","First seen"],["name","Name"]];
+    const key=s.get("order")||"count";
+    const sort=shelf("Order by",options.find(([value])=>value===key)?.[1]||key);
+    const order=select(sort.form,"Order by",key,options);
+    order.options[1].disabled=!s.has("metric");
+    order.onchange=()=>sort.apply({order:order.value});
+  }
+  host.append(note);
+  for(const f of [attr,by,metric])f.setAttribute("list","ex-names");
+  async function populate(){
     try{
-      vocabulary??=await get("vocabulary",new URLSearchParams(),signal);
-      if(signal.aborted)return;
-      for(const name of vocabulary.fields)names.append(new Option(name,name));
+      if(vocabulary?.subject!==subject){
+        const data=await get("vocabulary",new URLSearchParams(subject?{subject}:{}),signal);
+        if(signal.aborted)return;
+        vocabulary={...data,subject};
+      }
+      const names=document.getElementById("ex-names");
+      if(!names.options.length)for(const name of vocabulary.fields)names.append(new Option(name,name));
       for(const name of vocabulary.sources)if(name!==s.get("source"))source.add(new Option(name,name));
+      if(!inputs.length&&!s.has("source")&&vocabulary.sources.length===1)from.show(vocabulary.sources[0]);
+      if(entity&&vocabulary.subject_label){
+        predicates[0]=uses(vocabulary.subject_label);
+        showWhere();
+        entity.textContent=`${predicates[0]} · ${short(subject)} ×`;
+      }
       if(vocabulary.more)note.textContent="Showing the first 1,024 declarations.";
     }catch(e){if(!signal.aborted)note.textContent=`Could not load suggestions: ${e.message}`;}
-  };
-  form.onsubmit=e=>{
-    e.preventDefault();
-    const attribute=attr.value.trim(),dimension=group.value,name=dimension==="role"?by.value.trim():"";
-    if(dimension==="role"&&!name){note.textContent="Choose a grouping attribute.";return;}
-    if(val.value&&!attribute&&!s.has("slot")){note.textContent="Choose the attribute for this value.";return;}
-    const groupingChanged=dimension!==label(s,"group")||name!==label(s,"by");
-    const changes={...camera,source:source.value||null,attr:attribute||null,
-      val:val.value?(/^(s|i|at|r):/.test(val.value)?val.value:`s:${val.value}`):null,
-      min_records:minimum.value||null,metric:metric.value.trim()||null,order:order.value==="count"?null:order.value,
-      ...(groupingChanged&&{group:dimension||null,by:name||null,relative:null}),
-      ...(attribute&&{slot:null,slot_label:null}),...(s.get("mode")==="interacting"&&attribute&&{mode:"expand"})};
-    Object.assign(changes,{facet:attribute?"value":"attribute",prefix:null});
-    if(source.value!==label(s,"source"))Object.assign(changes,{chart:null,pick:null,mark:null,center:null,overlay:null});
-    location.hash=href(s,changes);editor.open=false;
-  };
+  }
+  void populate();
 }
 
 function table(host,s,rows,{el,link,ts}){

@@ -10,7 +10,7 @@
 body:not(.waterfall-view):not(:has(.lc-grouped,.lc-inspector)) { max-width:76rem; margin:auto; }
 header { position:relative; flex-wrap:wrap; align-items:baseline; gap:.35rem 1.6rem; border:0; padding:1rem var(--margin) .45rem; }
 header strong { color:var(--ink); font:bold 1.12rem var(--typewriter); }
-#log,#log-actions { font-size:.94rem; }
+#log-actions { font-size:.94rem; }
 #log-actions summary,.lc-lane summary { color:var(--accent); font-weight:normal; }
 #log-actions[open] > nav { position:absolute; top:100%; left:var(--margin); z-index:4;
   display:grid; gap:.55rem; width:min(23rem,100% - 2 * var(--margin)); max-height:70dvh;
@@ -18,9 +18,6 @@ header strong { color:var(--ink); font:bold 1.12rem var(--typewriter); }
 #log-actions label,.lc-frequency { display:flex; align-items:baseline; gap:.6rem; }
 #log-actions a[aria-current] { color:var(--ink); font-weight:bold; }
 #log-actions select { max-width:100%; }
-.region-view > header { display:block; position:fixed; right:.75rem; bottom:.75rem; z-index:2;
-  padding:.2rem .5rem; }
-.region-view > header > :not(#log) { display:none; }
 #status { margin-left:auto; overflow-wrap:anywhere; text-align:right; }
 #chips { display:flex; flex-wrap:wrap; gap:.25rem 1rem; font-size:.875rem; }
 #chips:not(:empty) { padding:.45rem 0; }

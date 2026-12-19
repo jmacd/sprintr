@@ -147,6 +147,20 @@ async fn lock_uses_publications_and_participating_traces() {
     .await;
     let query = |q| db.canvas_records(serde_json::from_value(q).unwrap());
     let target = lock.to_string();
+    // The shelf must not borrow a name from another publication of the same key.
+    for (subject, expected) in [
+        (target.clone(), json!("L")),
+        (missing.to_string(), Value::Null),
+    ] {
+        let captions = db
+            .vocabulary(Selection {
+                subject: Some(subject),
+                ..Selection::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(captions["subject_label"], expected);
+    }
     let all = query(json!({"mode":"highlight","target":target}))
         .await
         .unwrap();

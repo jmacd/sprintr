@@ -248,7 +248,7 @@ Choose what you want to explore:
   traces. **Record details** returns to the whole event.
 - **The record count** beside `sprintr` opens actions for the current log.
   **Frequency** ranks distinct records across the selection. **Time overview**
-  groups them into time bins. Choose **Back to log** or **Back to records**
+  groups them into time bins. Choose **Log** or **Back to records**
   to resume reading.
 
 Use **Up/Down** to step through records, **Left/Right** to follow the first
@@ -257,10 +257,15 @@ Browser Back restores the previous selection.
 
 #### Explore one selection in several views
 
-Open **Query** to choose a recording, require an attribute, group the
-matching records and measure an integer argument. Leave **Equals** blank
-for presence, or use `i:42` for an integer and `s:42` for text. **Having
-count ≥** keeps whole groups after filtering. **Table** orders those groups
+The shelves above the records show the current query. Select a shelf to
+edit it, or select a value in a log sentence to see which shelves it can
+change. **Display** switches views while keeping the selection.
+
+**From** chooses the recording. **Where** selects matching records; leave
+**Equals** blank for presence, or use `i:42` for an integer and `s:42` for text.
+**Expand** adds the surrounding traces to the matches. **Group by** arranges
+the result, **Measure** selects an integer argument and **Having** keeps
+groups with at least the specified record count. In **Table**, **Order by** sorts groups
 by record count, sum, first appearance or name. Each group counts distinct
 records. Each matching argument slot contributes once to its sum, minimum
 and maximum. A dash means there were no numeric samples.
@@ -269,12 +274,12 @@ For example, in a Watertown rollup recording choose:
 
 | Query | Value |
 |---|---|
-| Where present | `watertown.io.bytes_read` |
+| Where → Attribute present | `watertown.io.bytes_read` |
 | Group by | Role or attribute → `watertown.io.target` |
 | Measure | `watertown.io.bytes_read` |
 
 Switch between **Table**, **Log** and **Activity**. Click a table row's
-name to read that group's records. **Query → Use current result as input**
+name to read that group's records. **From → Use current result as input**
 starts another selection from those record addresses, independent of the
 visible page, time window or focus. For example, regroup one object's reads
 by thread. Each **Input** link reopens an earlier selection. Up to four
@@ -300,24 +305,27 @@ output directory:
 
 ```sh
 "$bin/examples/recording" --locks target/lock-demo-0001
-"$bin/sprintr-serve" target/lock-demo-0001
+"$bin/sprintr-serve" --input 'Lock contention=target/lock-demo-0001'
 ```
 
 In **Log**, select `metadata` in “waiting for metadata” or in the
 `recording.contested` context below it. The active span identifies request B.
 Both occurrences open the same actions and count as one record.
-Choose **Compare traces using this entity** to see A beside B, including the
-query that ran while B waited. Follow the release reference on B's acquisition
+Choose **Compare traces using this entity**. The shelves now read
+**Where → Uses metadata**, **Expand → Participating traces**, and
+**Group by → Trace**. Switch **Expand** to **Matches only** to see the five
+direct uses. Switch back to see all twelve records in A and B, including
+the query that ran while B waited. Follow the release reference on B's acquisition
 to see the exact predecessor. The registration trace and an unrelated
 same-caption lock stay outside this comparison.
 
 For comparison, **Highlight uses** keeps the whole log. **Filter by
-recording.contested** selects just the waiter. From the record count,
-**Expand current matches to traces** brings back request B.
+recording.contested** selects just the waiter. **Expand → Participating
+traces** brings back request B.
 **Show all mentions and definitions** gives the five uses and the publication.
 
-From the record count, choose **Group by → Trace**, or choose **Role**, enter
-a declared name such as `recording.held` and select **Group**. Each lane's
+Choose **Group by → Trace**, or choose **Role or attribute**, enter
+a declared name such as `recording.held` and select **Apply**. Each lane's
 count offers **Pin** and **Summarize lane**. The log's **Summarize visible
 records** ranks statements and directly used entities across all visible
 lanes and the full time range in view, including records beyond the reading
@@ -338,10 +346,9 @@ the single positional directory:
 "$bin/sprintr-serve" --input cold=target/cold-0001 --input append=target/append-0001
 ```
 
-From the record count, choose **Group by → Source**, then open the count
-again for **Lane-relative**. Each lane starts at its first record in scope,
-before filtering. Choose a declared argument, then **Attribute actions →
-Highlight this attribute** to compare different
+Choose **Group by → Source**, then open the record count for
+**Lane-relative**. Each lane starts at its first record in scope,
+before filtering. Choose a declared argument, then **Highlight this attribute** to compare different
 values. Switch to **Group by → Trace** to align each trace at its own first record,
 or **Shared time** to compare recorded timestamps. The source selector
 limits the search, including any expansion to surrounding trace records.
