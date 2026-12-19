@@ -84,7 +84,7 @@ export function queryBar(views,host,s,view,{el,link,href,get,signal,filterKeys})
   }
   const step=previous(s,filterKeys);
   if(Object.keys(step).length){
-    from.form.append(inputs.length<4?link("Use current result as input",new URLSearchParams(),
+    from.form.append(inputs.length<4?link("Pivot from these records",new URLSearchParams(),
       {view:"log",inputs:JSON.stringify([...inputs,step])}):el("span","Four input stages in use.","meta"));
   }
   from.form.append(link("Reset query",new URLSearchParams(),{view:"log"}));

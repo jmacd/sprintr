@@ -279,7 +279,7 @@ For example, in a Watertown rollup recording choose:
 | Measure | `watertown.io.bytes_read` |
 
 Switch between **Table**, **Log** and **Activity**. Click a table row's
-name to read that group's records. **From → Use current result as input**
+name to read that group's records. **From → Pivot from these records**
 starts another selection from those record addresses, independent of the
 visible page, time window or focus. For example, regroup one object's reads
 by thread. Each **Input** link reopens an earlier selection. Up to four
