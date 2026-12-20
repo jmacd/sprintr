@@ -767,6 +767,15 @@ a `Context` replaces the whole bag, including when the replacement is an empty
 root. The one-binding scope instead overlays a role on a snapshot of the current
 bag. Both restore their predecessor on unwind.
 
+`with!` prepares a snapshot from the current context and the supplied
+bindings without emitting a context creation record. `#[sprintr::with(...)]`
+uses the same binding grammar around a function body. A synchronous body
+enters the snapshot once. An async body captures it on first poll and uses
+`Context::scope`, the same `Instrumented` wrapper as `future.instrument(context)`.
+Each independently scoped future owns its snapshot, including when siblings
+are interleaved on one executor task. Only the currently executing poll or
+cleanup borrows the thread-local slot.
+
 Each local logging scope defines a sequence of log records, emitted in
 ascending sequence order. The OTel instrumentation scope carries the
 defining attributes, and its associated records are grouped under that

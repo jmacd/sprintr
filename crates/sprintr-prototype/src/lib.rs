@@ -49,9 +49,17 @@ pub use sprintr_message::{
     Renderer, SOURCE, STACK, STATEMENT, STATEMENT_PREFIX, STRUCT_ENCODE, StatementSource,
     StatementTemplate, THREAD, TracePropagation, TraceState, format, format::FormatError,
 };
+pub use sprintr_prototype_macros::with_context as with;
 pub use structured::{StructuredValue, ValueWriter};
 
 pub use stack::{DEFAULT_STACK_DEPTH, MAX_STACK_DEPTH, set_stack_limit};
+
+/// Context helpers. Import `with!` here and use `#[sprintr_prototype::with]`
+/// on functions; Rust places both kinds of macro in the same namespace.
+pub mod prelude {
+    pub use crate::Instrument;
+    pub use sprintr_prototype_macros::with;
+}
 
 /// A [`Span`] owned by an application object. Borrow it with
 /// `work.instrument(&self.operation)` to run work without closing it.

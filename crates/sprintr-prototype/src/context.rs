@@ -128,12 +128,17 @@ impl EntityContext {
         }
     }
 
+    /// Capture the current context with this association, without entering it.
+    pub fn snapshot(&self) -> Context {
+        let mut next = Context::current();
+        next.insert(self.clone());
+        next
+    }
+
     /// Add this association for `f` on the calling thread. An inner binding of
     /// the same attribute shadows the outer one until return or unwind.
     pub fn in_scope<R>(&self, f: impl FnOnce() -> R) -> R {
-        let mut next = Context::current();
-        next.insert(self.clone());
-        next.in_scope(f)
+        self.snapshot().in_scope(f)
     }
 }
 
@@ -236,6 +241,12 @@ impl Context {
     /// Install this entire bag on the current thread until `f` returns or unwinds.
     pub fn in_scope<R>(&self, f: impl FnOnce() -> R) -> R {
         CURRENT.set(self, f)
+    }
+
+    /// Install this snapshot for each poll and for cleanup of `work`.
+    /// Equivalent to `work.instrument(self)`, including on cancellation.
+    pub fn scope<F: Future>(self, work: F) -> crate::Instrumented<F, Self> {
+        crate::Instrument::instrument(work, self)
     }
 
     /// Insert a validated role binding, replacing any binding of the same role.

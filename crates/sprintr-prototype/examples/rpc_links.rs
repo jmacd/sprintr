@@ -98,6 +98,7 @@ struct Origin {
     ids: OtelSpanIds,
 }
 
+#[sprintr_prototype::with(rpc_context = context)]
 fn capture(
     guid: NonZeroU128,
     context: &GlobalEntityRef,
@@ -112,8 +113,7 @@ fn capture(
     if let Some(remote) = remote {
         encoding.links.insert(remote.address, remote.ids);
     }
-    let binding = rpc_context.context(context)?;
-    let event = binding.in_scope(|| emit(&encoding));
+    let event = emit(&encoding);
     Ok(Origin {
         address: accepted(guid, event)?,
         ids,

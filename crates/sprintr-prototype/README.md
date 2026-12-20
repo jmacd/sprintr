@@ -275,11 +275,14 @@ Playback includes the level first on the association line, for example
 
 ## Scoped entity context
 
-Declare an entity-valued attribute for each role. Prepare its association once
-and enter it around ordinary application code:
+Declare an entity-valued attribute for each association. `with!` captures
+the current context plus these associations, without entering it or emitting
+a record. Import `with!` from the prelude; the function attribute uses the
+crate path `#[sprintr::with(...)]`.
 
 ```rust
-use sprintr_prototype::{Context, attributes, entities, info, start};
+use sprintr_prototype as sprintr;
+use sprintr::{EntityContext, attributes, entities, info, prelude::with, start};
 
 entities! {
     /// Application session
@@ -291,19 +294,44 @@ attributes! {
     active_session: entity(session) = "request.session";
 }
 
-struct Request { context: Context }
-fn serve() { info!("request received"); }
+#[sprintr::with(account)]
+async fn serve(account: &EntityContext) {
+    info!("request received");
+}
 
+# async fn example() -> std::io::Result<()> {
 start()?;
-let request = {
-    let login = session.new(serde_json::json!({"account":"Ada"}))?;
-    let mut context = Context::root();
-    context.insert(active_session.context(&login)?);
-    Request { context }
-};
-request.context.in_scope(serve);
-# Ok::<(), std::io::Error>(())
+let login = session.new(serde_json::json!({"account":"Ada"}))?;
+let scope = with!(active_session = &login)?;
+scope.in_scope(|| info!("signed in"));
+
+let account = active_session.context(&login)?;
+serve(&account).await;
+with!(account).scope(async { info!("sending reply") }).await;
+# Ok(())
+# }
 ```
+
+`with!(account, provider)` takes prepared `EntityContext` bindings and
+returns a `Context`. Each `attribute = value` entry prepares a binding
+using that attribute's `.context(value)`. If any entry uses this form,
+the macro returns `std::io::Result<Context>`. Entries apply from left to
+right; the last binding of a given attribute wins. A failed binding leaves
+the caller's context intact.
+
+`#[sprintr::with(...)]` accepts the same entries on functions and methods.
+For example, `#[sprintr::with(active_session = login)]` can use a parameter
+`login: &EntityHandle` directly. This form propagates setup errors with `?`
+before the body runs, so its return type must accept `std::io::Error`.
+Prepared bindings work with any return type.
+
+Synchronous functions use `.in_scope()`. An async function captures its
+snapshot on first poll. `.scope(future)` and `future.instrument(snapshot)`
+activate the snapshot on every poll and during cleanup, restoring the
+caller on yield, return or unwind. Give each branch of `join!` its own
+scope if their associations differ. To carry the caller's context into a
+new task, build the snapshot before spawning, e.g.
+`tokio::spawn(with!(account).scope(work()))`. The SDK requires no executor.
 
 For `session:1`, the event's `attrs` contains
 `"request.session":{"$ref":"session:1"}` alongside `log.stack`. This `$ref`
