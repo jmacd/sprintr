@@ -693,7 +693,7 @@ removed rather than maintained as a second implementation.
 
 ## Performance
 
-`info!` uses compile-time-encoded statement templates and a stack array of borrowed
+The JSON writer's `info!` uses compile-time-encoded statement templates and a stack array of borrowed
 arguments. It writes directly into reusable heap or fixed stack storage,
 without constructing an owned message or reparsing the format on the producer
 path. Successful steady-state recording makes zero library heap allocations
@@ -708,6 +708,40 @@ repeated use. JSON versus binary encoding is secondary to
 preserving direct encoding, reuse, and low per-event overhead. Allocation
 counts, throughput, latency, contention, and retained memory all matter.
 The current allocation assertions do not establish production readiness.
+
+### Direct OTAP producer baseline
+
+On a performance host with `tools/otel-arrow` initialized, run the two
+optimized binaries separately so the allocation counter stays out of timing:
+
+```sh
+manifest=crates/sprintr-otap/Cargo.toml
+cargo bench --locked --manifest-path "$manifest" --bench producer
+cargo bench --locked --manifest-path "$manifest" --bench producer_allocations
+```
+
+Each CSV compares three stages of the same workload on one thread:
+
+| Stage | What one measurement includes |
+| --- | --- |
+| `arrow` | Hand-written DFE builder appends replaying already staged values. The fixture checks both `LOGS` and `LOG_ATTRS` against `BatchSink`, including timestamps, IDs, stacks and reference maps. |
+| `sdk` | Capture and staging through a scoped OTAP logger into a counting sink. |
+| `sdk+arrow` | The same statements through `BatchSink`, including Arrow buffer growth. |
+
+Each batch has 256 calls. A call emits fixed text, changing scalars, a
+record reference, a published entity reference, or a statement in a
+prepared context. The `Span` case creates, enters and closes a fresh span
+per call (start, member and end: 768 rows). Startup, publication of the
+shared file, binding, callsite warmup and batch sealing are outside the
+measurement. Extra batches and missing rows fail the run.
+
+Timing reports percentiles of **101 batch means** in ns/call, not individual
+event latencies. Allocation counts and bytes are totals for one batch.
+Compare `sdk` with stack capture off and at the platform default. The
+`arrow` replay includes appending the captured stack but skips unwinding,
+clock reads, ID generation and CBOR encoding. Treat it as an append-only
+baseline. The process-wide writer, contention and Parquet output need
+separate measurements.
 
 ## Schema tooling
 
