@@ -3,7 +3,7 @@
 use super::{Bind, GlobalRecordRef, PAGE, Recording, Selection, invalid};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sprintr_prototype::GlobalEntityRef;
+use sprintr_prototype::GlobalEntityAddress;
 use std::io;
 
 mod explorer;
@@ -196,7 +196,7 @@ impl Recording {
             row["target"] = if row["field"] == "log.record" {
                 json!(origin)
             } else {
-                let entity = GlobalEntityRef {
+                let entity = GlobalEntityAddress {
                     origin,
                     key: super::text(row, "entity_key")?.to_owned(),
                 };
@@ -211,7 +211,7 @@ impl Recording {
     async fn canvas_subject(&self, target: &str) -> io::Result<(String, bool)> {
         let (origin, field) = if target.contains("/defs/") {
             let entity = target
-                .parse::<GlobalEntityRef>()
+                .parse::<GlobalEntityAddress>()
                 .map_err(|_| invalid("invalid entity target"))?;
             (entity.origin, format!("defs.{}", entity.key))
         } else {

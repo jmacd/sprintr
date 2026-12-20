@@ -13,6 +13,13 @@ fn report(depth: usize, case: Case, stage: &str, samples: &mut [AllocationInfo])
         counts.count_total,
         counts.bytes_total
     );
+    if stage == "sdk" && matches!(case, Case::Entity) {
+        assert_eq!(
+            (counts.count_total, counts.bytes_total),
+            (0, 0),
+            "reusing a published entity must not allocate"
+        );
+    }
 }
 
 fn main() {

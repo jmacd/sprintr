@@ -6,7 +6,7 @@ use sprintr_otap::{
     recording::{create_tables, write_partition},
 };
 use sprintr_prototype::{
-    Context, attributes, context, entities, info,
+    Context, GlobalEntityRef, attributes, context, entities, info,
     otap::{LogRow, Sink},
     span,
 };
@@ -102,10 +102,7 @@ async fn lock_uses_publications_and_participating_traces() {
         let lock = span!("registration only").in_scope(publish);
         let other = publish();
         span!("unrelated").in_scope(|| held.context(&other).unwrap().in_scope(|| info!("C0")));
-        let missing = GlobalEntityRef {
-            origin: other.origin,
-            key: lock.key.clone(),
-        };
+        let missing = GlobalEntityRef::new(other.origin, lock.key.clone());
         held.context(&missing)
             .unwrap()
             .in_scope(|| info!("missing target {}", held = &missing));
@@ -891,7 +888,7 @@ async fn named_sources_separate_physical_ids_and_keep_unfiltered_lane_origins() 
             .unwrap();
         assert_eq!(sparse["lanes"][1 - i]["visible"], "0");
         assert_eq!(sparse["rows"][0]["clock_ns"], "2000");
-        let published = GlobalEntityRef {
+        let published = GlobalEntityAddress {
             origin: record,
             key: format!("log.statement:{}", row["stmt"].as_str().unwrap()),
         };

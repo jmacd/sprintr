@@ -499,8 +499,8 @@ fn peer_context_is_the_same_entity_at_its_client_origin() {
     }
     let observed = dest.last().unwrap();
     assert_eq!(
-        observed.context["rpc.context"].external().unwrap(),
-        Some(reference.clone())
+        observed.context["rpc.context"].external().unwrap().as_ref(),
+        Some(&*reference)
     );
     assert!(!observed.defs.contains_key(&reference.key));
     let uses = reader.entity_memberships(server, observed).unwrap();

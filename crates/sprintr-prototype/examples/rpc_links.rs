@@ -165,7 +165,7 @@ impl Rpc {
             return Err(invalid("incomplete or oversized RPC packet"));
         }
         let packet: Packet = serde_json::from_slice(&bytes)?;
-        let context = packet.context.parse().map_err(invalid)?;
+        let context: GlobalEntityRef = packet.context.parse().map_err(invalid)?;
         if OtelSpanIds::from_span(&context).map_err(invalid)?.trace_id != packet.ids.trace_id {
             return Err(invalid(
                 "RPC context and observation belong to different traces",

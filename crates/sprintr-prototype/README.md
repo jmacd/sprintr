@@ -735,6 +735,13 @@ Both forms check the resolved declaration and refer to the same published
 object, including on another worker. The argument contains the exact
 qualified `$ref`; the statement binds the role to its argument slot.
 
+`publish` and `Span::export` prepare the qualified reference once, including
+its CBOR map when the `otap` feature is enabled. Cloning the handle shares
+the immutable encoding. Statements and context bindings borrow it. The
+`origin` and `key` fields are read-only so they always agree with the bytes.
+For an address received from another process, parse it as a `GlobalEntityRef`
+to prepare it for logging, or as a `GlobalEntityAddress` for inspection.
+
 ### Collisions
 
 The compiler cannot check declarations across independently compiled crates,

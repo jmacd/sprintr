@@ -42,14 +42,19 @@ pub(crate) struct Binding {
     pub(crate) relation: usize,
     pub(crate) definition: ContextDefinition,
     pub(crate) member: Box<[u8]>,
-    #[cfg(feature = "otap")]
-    pub(crate) otap: Option<(String, Vec<u8>)>,
 }
 
 pub(crate) enum ContextDefinition {
     Handle(EntityHandle),
-    External(GlobalEntityRef),
-    Named { index: usize, value: &'static Named },
+    External {
+        reference: GlobalEntityRef,
+        #[cfg(feature = "otap")]
+        otap_key: String,
+    },
+    Named {
+        index: usize,
+        value: &'static Named,
+    },
 }
 
 impl Attribute<EntityHandle> {
@@ -60,15 +65,19 @@ impl Attribute<EntityHandle> {
     ) -> io::Result<EntityContext> {
         let rt = runtime();
         let attribute = rt.relation(self.__meta()).map_err(io::Error::other)?;
+        let name = &rt.definitions[attribute].name;
         let named_key;
         let (relation, key, definition) = match value.into() {
             ContextEntity::External(reference) => {
                 let target = self.check_published(reference)?;
-                named_key = reference.to_string();
                 (
                     target,
-                    named_key.as_str(),
-                    ContextDefinition::External(reference.clone()),
+                    reference.target(),
+                    ContextDefinition::External {
+                        reference: reference.clone(),
+                        #[cfg(feature = "otap")]
+                        otap_key: format!("{}.{name}", crate::otap::CONTEXT_NAMESPACE),
+                    },
                 )
             }
             ContextEntity::Handle(handle) => (
@@ -96,21 +105,15 @@ impl Attribute<EntityHandle> {
             }
         };
         self.check_relation(relation)?;
-        let mut member = serde_json::to_vec(&rt.definitions[attribute].name).map_err(json_error)?;
+        let mut member = serde_json::to_vec(name).map_err(json_error)?;
         member.extend_from_slice(b":{\"$ref\":");
         serde_json::to_writer(&mut member, key).map_err(json_error)?;
         member.push(b'}');
-        #[cfg(feature = "otap")]
-        let otap = matches!(definition, ContextDefinition::External(_))
-            .then(|| crate::otap::encode_role(&rt.definitions[attribute].name, key))
-            .transpose()?;
         Ok(EntityContext(Arc::new(Binding {
             attribute,
             relation,
             definition,
             member: member.into(),
-            #[cfg(feature = "otap")]
-            otap,
         })))
     }
 }
@@ -123,7 +126,7 @@ impl EntityContext {
     fn value(&self) -> ContextEntity<'_> {
         match &self.0.definition {
             ContextDefinition::Handle(handle) => ContextEntity::Handle(handle),
-            ContextDefinition::External(reference) => ContextEntity::External(reference),
+            ContextDefinition::External { reference, .. } => ContextEntity::External(reference),
             ContextDefinition::Named { value, .. } => ContextEntity::Named(value),
         }
     }

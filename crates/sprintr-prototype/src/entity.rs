@@ -2,13 +2,16 @@
 
 use crate::runtime::runtime;
 use crate::{
-    Definition, Entity, IdentityValue, Named, RECORD, RelationDefinition, RelationType, SOURCE,
-    STATEMENT, SpanRef, THREAD, schema,
+    Definition, Entity, GlobalEntityAddress, GlobalRecordRef, IdentityValue, Named, RECORD,
+    RelationDefinition, RelationType, SOURCE, STATEMENT, SpanRef, THREAD, schema,
 };
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::cell::Cell;
+use std::fmt;
 use std::io;
+use std::ops::Deref;
+use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -27,6 +30,74 @@ pub(crate) struct EntityPayload {
     pub(crate) member: Box<[u8]>,
     body_offset: usize,
     identity: Arc<EntityIdentity>,
+}
+
+/// A published definition. Clones share one immutable address and its wire encoding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GlobalEntityRef(Arc<Published>);
+
+#[derive(Debug, PartialEq, Eq)]
+struct Published {
+    address: GlobalEntityAddress,
+    reference: crate::ContextRef,
+    #[cfg(feature = "otap")]
+    otap: Box<[u8]>,
+}
+
+impl GlobalEntityRef {
+    /// Qualify a definition at an accepted origin. This emits no record.
+    pub fn new(origin: GlobalRecordRef, key: String) -> Self {
+        GlobalEntityAddress { origin, key }.into()
+    }
+
+    pub(crate) fn target(&self) -> &str {
+        &self.0.reference.entity
+    }
+
+    #[cfg(feature = "otap")]
+    pub(crate) fn otap(&self) -> &[u8] {
+        &self.0.otap
+    }
+}
+
+impl From<GlobalEntityAddress> for GlobalEntityRef {
+    fn from(address: GlobalEntityAddress) -> Self {
+        let reference = crate::ContextRef {
+            entity: address.to_string(),
+        };
+        #[cfg(feature = "otap")]
+        let otap = serde_cbor::to_vec(&reference)
+            .expect("encoding a single string field into memory")
+            .into_boxed_slice();
+        Self(Arc::new(Published {
+            address,
+            reference,
+            #[cfg(feature = "otap")]
+            otap,
+        }))
+    }
+}
+
+impl Deref for GlobalEntityRef {
+    type Target = GlobalEntityAddress;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0.address
+    }
+}
+
+impl fmt::Display for GlobalEntityRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.target())
+    }
+}
+
+impl FromStr for GlobalEntityRef {
+    type Err = crate::FormatError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        value.parse::<GlobalEntityAddress>().map(Self::from)
+    }
 }
 
 /// One concrete level of an identity. A handle owns the typed keys of its
@@ -127,10 +198,10 @@ impl Entity<true> {
         let record = crate::__record!([crate::__private::RecordAttachment::Definition(&entity)]
             crate; [crate::schema::log_level::INFO]; "defined {kind:s}")?
         .ok_or_else(|| io::Error::other("entity publication requires a started output"))?;
-        Ok(crate::GlobalEntityRef {
-            origin: crate::GlobalRecordRef { guid, record },
-            key: entity.payload.key.clone(),
-        })
+        Ok(GlobalEntityRef::new(
+            GlobalRecordRef { guid, record },
+            entity.payload.key.clone(),
+        ))
     }
 
     /// Give a serializable object a new process-local identity. No record is written yet.

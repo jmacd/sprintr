@@ -145,7 +145,7 @@ impl Recording {
                     })?;
                     if value.contains("/defs/") {
                         let entity = value
-                            .parse::<sprintr_prototype::GlobalEntityRef>()
+                            .parse::<sprintr_prototype::GlobalEntityAddress>()
                             .map_err(|e| DataFusionError::Execution(e.to_string()))?;
                         out.append_value(format!("defs.{}", entity.key));
                     } else {
@@ -805,10 +805,7 @@ mod tests {
         };
         let ((a, id_a, mut first), (b, id_b, mut second)) =
             logger.with_default(|| (make(1), make(2)));
-        let wrong = GlobalEntityRef {
-            origin: a.origin,
-            key: b.key.clone(),
-        };
+        let wrong = GlobalEntityRef::new(a.origin, b.key.clone());
         let missing = wrong.to_string();
         std::thread::spawn(move || {
             logger.with_default(|| {

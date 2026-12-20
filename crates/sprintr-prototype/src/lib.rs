@@ -36,18 +36,21 @@ use stream::StreamState;
 pub use context::{Context, ContextEntity, EntityContext};
 pub use declare::{Attribute, Entity, Named, SpanAttribute};
 pub use entity::BorrowedArgument as Value;
-pub use entity::{EntityHandle, EntityIdentity, IdentityScopeRef, IdentityValues, Within};
+pub use entity::{
+    EntityHandle, EntityIdentity, GlobalEntityRef, IdentityScopeRef, IdentityValues, Within,
+};
 pub use exception::{ExceptionRef, StructuredError};
 pub use instrument::{Instrument, Instrumented};
 pub use replay::{ReplayMode, replay};
 pub use span::observation_ids;
 pub use span::{Span, SpanOwner, SpanRef, Trace};
 pub use sprintr_message::{
-    Argument, ArgumentBinding, ContextRef, Definition, EncodeDefinition, GlobalEntityRef,
-    GlobalRecordRef, IdScope, IdentityValue, Message, OtelEncoding, OtelSpanIds, RECORD, RELATION,
-    RELATION_PREFIX, RecordAddress, RecordingScope, RelationDefinition, RelationKind, RelationType,
-    Renderer, SOURCE, STACK, STATEMENT, STATEMENT_PREFIX, STRUCT_ENCODE, StatementSource,
-    StatementTemplate, THREAD, TracePropagation, TraceState, format, format::FormatError,
+    Argument, ArgumentBinding, ContextRef, Definition, EncodeDefinition,
+    GlobalEntityRef as GlobalEntityAddress, GlobalRecordRef, IdScope, IdentityValue, Message,
+    OtelEncoding, OtelSpanIds, RECORD, RELATION, RELATION_PREFIX, RecordAddress, RecordingScope,
+    RelationDefinition, RelationKind, RelationType, Renderer, SOURCE, STACK, STATEMENT,
+    STATEMENT_PREFIX, STRUCT_ENCODE, StatementSource, StatementTemplate, THREAD, TracePropagation,
+    TraceState, format, format::FormatError,
 };
 pub use sprintr_prototype_macros::with_context as with;
 pub use structured::{StructuredValue, ValueWriter};

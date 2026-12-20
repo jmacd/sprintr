@@ -6,6 +6,7 @@ on:
     paths:
       - .github/workflows/otap-producer.yml
       - crates/sprintr-otap/benches/**
+      - crates/sprintr-prototype/src/otap.rs
 
 permissions:
   contents: read
@@ -19,6 +20,8 @@ jobs:
         with:
           persist-credentials: false
       - run: git submodule update --init --depth 1 -- tools/otel-arrow
+      - name: Check published references and record budgets
+        run: cargo test --locked -p sprintr-prototype --features otap --lib --test entities --test spans
       - name: Record the producer baseline
         shell: bash
         run: |
@@ -32,3 +35,5 @@ jobs:
           cargo bench --locked --manifest-path crates/sprintr-otap/Cargo.toml \
             --bench producer --bench producer_allocations | tee -a "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
+      - name: Check native OTAP readback
+        run: cargo test --release --locked --manifest-path crates/sprintr-otap/Cargo.toml --lib
