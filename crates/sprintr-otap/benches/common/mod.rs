@@ -103,6 +103,16 @@ fn emit_batch(case: Case, input: &Input) {
     }
 }
 
+fn finish_batch(logger: &mut Logger<impl Sink>, output: &Cell<Option<Logs>>, case: Case) {
+    logger.flush().unwrap();
+    let batch = output.take().expect("missing OTAP batch");
+    assert_eq!(
+        batch.get(Payload::Logs).unwrap().num_rows(),
+        case.rows(),
+        "rejected OTAP event"
+    );
+}
+
 struct Count<'a>(&'a Cell<usize>);
 
 impl Sink for Count<'_> {
@@ -139,8 +149,11 @@ pub fn run<T>(
             let output = Cell::new(None);
             let (mut logger, input) = prepare(batch_sink(&output), case);
             drop(output.take().unwrap());
+            logger.with_default(|| emit_batch(case, &input));
+            finish_batch(&mut logger, &output, case);
             let count = Cell::new(0);
             let (mut staging, staged_input) = prepare(Count(&count), case);
+            staging.with_default(|| emit_batch(case, &staged_input));
             count.set(0);
             let mut arrow = Vec::with_capacity(rounds);
             let mut sdk = Vec::with_capacity(rounds);
@@ -153,13 +166,7 @@ pub fn run<T>(
                 assert_eq!(count.replace(0), case.rows(), "rejected SDK event");
 
                 full.push(logger.with_default(|| measure(&mut || emit_batch(case, &input))));
-                logger.flush().unwrap();
-                let batch = output.take().unwrap();
-                assert_eq!(
-                    batch.get(Payload::Logs).unwrap().num_rows(),
-                    case.rows(),
-                    "rejected OTAP event"
-                );
+                finish_batch(&mut logger, &output, case);
             }
             report(depth, case, "arrow", &mut arrow);
             report(depth, case, "sdk", &mut sdk);

@@ -12,6 +12,7 @@ use otel_arrow_dfe_pdata::{
     },
     otap::OtapBatchStore,
 };
+use sprintr_otap::Logs;
 use sprintr_prototype::{
     OtelSpanIds,
     otap::{LogRow, Scalar, Severity, Sink},
@@ -37,46 +38,41 @@ pub(super) struct Row {
 struct Capture<'a, S> {
     sink: S,
     rows: &'a mut Vec<Row>,
-    warmed: bool,
 }
 
 impl<S: Sink> Sink for Capture<'_, S> {
     fn accept(&mut self, row: LogRow<'_>) -> io::Result<()> {
-        if self.warmed {
-            let args = row.args.iter().map(|(key, value)| {
-                let value = match value {
-                    Scalar::String(s) => Value::Text(s.into()),
-                    Scalar::Int(i) => Value::Integer(i),
-                    Scalar::Kvlist(map) => Value::Map(map.into()),
-                };
-                (key.into(), value)
-            });
-            let maps = row
-                .defs
-                .iter()
-                .chain(row.context.iter())
-                .map(|(k, v)| (k.into(), Value::Map(v.into())));
-            self.rows.push(Row {
-                sequence: row.address.sequence().try_into().unwrap(),
-                statement: row.statement,
-                timestamp: row.timestamp_ns,
-                span: row.span,
-                info: match row.severity {
-                    Some(Severity::Info) => true,
-                    None => false,
-                    other => panic!("unexpected severity {other:?}"),
-                },
-                stack: row.stack.into(),
-                attrs: args.chain(maps).collect(),
-            });
-        }
+        let args = row.args.iter().map(|(key, value)| {
+            let value = match value {
+                Scalar::String(s) => Value::Text(s.into()),
+                Scalar::Int(i) => Value::Integer(i),
+                Scalar::Kvlist(map) => Value::Map(map.into()),
+            };
+            (key.into(), value)
+        });
+        let maps = row
+            .defs
+            .iter()
+            .chain(row.context.iter())
+            .map(|(k, v)| (k.into(), Value::Map(v.into())));
+        self.rows.push(Row {
+            sequence: row.address.sequence().try_into().unwrap(),
+            statement: row.statement,
+            timestamp: row.timestamp_ns,
+            span: row.span,
+            info: match row.severity {
+                Some(Severity::Info) => true,
+                None => false,
+                other => panic!("unexpected severity {other:?}"),
+            },
+            stack: row.stack.into(),
+            attrs: args.chain(maps).collect(),
+        });
         self.sink.accept(row)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.sink.flush()?;
-        self.warmed = true;
-        Ok(())
+        self.sink.flush()
     }
 }
 
@@ -86,20 +82,20 @@ pub(super) fn fixture(case: Case, builders: &mut Builders) -> Vec<Row> {
     let sink = Capture {
         sink: batch_sink(&output),
         rows: &mut rows,
-        warmed: false,
     };
     let (mut logger, input) = prepare(sink, case);
-    drop(output.take().unwrap());
+    let startup = output.take().unwrap();
     logger.with_default(|| emit_batch(case, &input));
     logger.flush().unwrap();
     drop(logger);
-    assert_eq!(rows.len(), case.rows());
-    let expected = output.take().unwrap();
-    builders.append(&rows);
-    let (logs, attrs) = builders.finish();
-    assert_eq!(&logs, expected.get(Payload::Logs).unwrap());
-    assert_eq!(&attrs, expected.get(Payload::LogAttrs).unwrap());
-    rows
+
+    // Optional columns activated at startup can persist as all-null columns
+    // after finish. Give both sets of builders the same history.
+    let calls = rows.split_off(startup.get(Payload::Logs).unwrap().num_rows());
+    assert_eq!(calls.len(), case.rows());
+    builders.verify(&rows, &startup);
+    builders.verify(&calls, &output.take().unwrap());
+    calls
 }
 
 pub(super) struct Builders {
@@ -108,6 +104,13 @@ pub(super) struct Builders {
 }
 
 impl Builders {
+    fn verify(&mut self, rows: &[Row], expected: &Logs) {
+        self.append(rows);
+        let (logs, attrs) = self.finish();
+        assert_eq!(&logs, expected.get(Payload::Logs).unwrap());
+        assert_eq!(&attrs, expected.get(Payload::LogAttrs).unwrap());
+    }
+
     pub(super) fn new() -> Self {
         Self {
             logs: LogsRecordBatchBuilder::new(),
