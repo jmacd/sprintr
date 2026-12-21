@@ -381,12 +381,11 @@ Send `wire/batch-0000000000000000.otap` from the generated directory with
 `"$bin/examples/send" FILE`. Stop DFE gracefully, then point `sprintr-serve`
 at its `parquet/`. A receiver acknowledgement is not proof of persistence.
 
-The pinned exporter offsets top-level record and attribute IDs but not
-nested resource/scope IDs when it combines successive batches in one
-partition. The reader rejects orphaned resource/scope IDs rather than
-displaying incorrect process or thread attribution. For large recordings
-use the bounded generator's independent partitions; the single-batch wire
-example is not a fix for the upstream issue.
+`tools/otel-arrow` temporarily pins [the Parquet ID fix on the fork](https://github.com/jmacd/otel-arrow/commit/d9fd366f2eb5d8d812eddb65bb710b36c1b19615).
+When appending multiple batches to one partition, the exporter must remap
+nested resource and scope IDs along with the attribute parent IDs. The
+reader rejects orphaned attributes rather than guessing process or thread
+identity.
 
 ### Measure span duration from logs
 
@@ -570,12 +569,9 @@ decode CBOR or prejoin rows outside DataFusion.
 
 To exercise separate OTLP batches rather than one combined request, export
 `spans server.jsonl` and `spans client.jsonl` individually and POST each to
-one fresh DFE run. **Known limitation at the pinned DFE revision:** all four
-native links resolve, but the second batch's spans retain the first batch's
-nested resource/scope IDs while the corresponding attribute parent IDs are
-renumbered. The verifier rejects this incorrect attribution. Use the combined
-request above for the working demonstration; do not treat split-batch resource
-or thread attribution as reliable until the exporter remaps both sides.
+one fresh DFE run. Check the second batch's resource and scope attribution
+as well as its native links. Older exporters could preserve all four links
+while assigning the second batch to the first batch's process or thread.
 
 ### Open the static record browser
 

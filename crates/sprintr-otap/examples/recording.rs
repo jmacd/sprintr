@@ -9,10 +9,8 @@
 //! files in `wire/`. E.g., `--otap target/wire-demo 3 64 16` fits the anchor
 //! and all three links in one DFE input batch. No receiver is started.
 //!
-//! The pinned DFE exporter offsets top-level `id` and `parent_id`, but not
-//! nested `resource.id` and `scope.id` on subsequent batches. Use its actual
-//! ID and schema transforms with a **new partition per batch**. This is not a
-//! claim that the multi-batch receiver/exporter pipeline preserves those IDs.
+//! This generator uses the DFE ID and schema transforms with an independent
+//! partition for each batch.
 //! Example dependencies: the pinned `otel-arrow-dfe-core-nodes` (`parquet`
 //! feature only) and `parquet` 59.3 (`arrow` feature).
 
