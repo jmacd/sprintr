@@ -6,7 +6,11 @@ on:
     paths:
       - .github/workflows/otap-producer.yml
       - crates/sprintr-otap/benches/**
+      - crates/sprintr-otap/src/lib.rs
+      - crates/sprintr-otap/src/recording.rs
+      - crates/sprintr-otap/src/recording/**
       - crates/sprintr-prototype/src/otap.rs
+      - crates/sprintr-prototype/src/otap/**
 
 permissions:
   contents: read
@@ -14,7 +18,7 @@ permissions:
 jobs:
   measure:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -35,5 +39,5 @@ jobs:
           cargo bench --locked --manifest-path crates/sprintr-otap/Cargo.toml \
             --bench producer --bench producer_allocations | tee -a "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
-      - name: Check native OTAP readback
-        run: cargo test --release --locked --manifest-path crates/sprintr-otap/Cargo.toml --lib
+      - name: Check native OTAP and mixed-thread Parquet readback
+        run: cargo test --release --locked --manifest-path crates/sprintr-otap/Cargo.toml --features recording --lib

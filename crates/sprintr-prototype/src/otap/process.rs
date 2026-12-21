@@ -26,6 +26,11 @@ pub fn is_writing() -> bool {
     WRITING.is_set()
 }
 
+/// Prevent diagnostics on a recording worker from feeding its own input.
+pub fn in_recorder<R>(work: impl FnOnce() -> R) -> R {
+    WRITING.set(&(), work)
+}
+
 pub(crate) fn process_output() -> Option<&'static dyn ProcessOutput> {
     OUTPUT.get().map(Box::as_ref)
 }

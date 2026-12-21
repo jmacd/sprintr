@@ -27,7 +27,7 @@ pub use sprintr_message::{OTAP_ARG_PREFIX, otap_arg_key};
 
 mod process;
 pub(crate) use process::process_output;
-pub use process::{ProcessRecording, is_writing};
+pub use process::{ProcessRecording, in_recorder, is_writing};
 
 #[derive(Serialize)]
 struct Reference<'a, T: ?Sized> {

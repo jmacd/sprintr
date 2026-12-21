@@ -11,7 +11,7 @@ publish = false
 
 [features]
 browser = ["dep:axum", "dep:datafusion", "dep:tokio", "dep:serde", "dep:serde_json", "dep:serde_cbor", "dep:tempfile", "dep:clap", "dep:arrow-json", "dep:hex", "dep:addr2line", "dep:object"]
-recording = ["dep:otel-arrow-dfe-core-nodes", "dep:parquet", "dep:arrow"]
+recording = ["dep:otel-arrow-dfe-core-nodes", "dep:parquet", "dep:arrow", "dep:flume", "dep:object_store", "dep:tokio"]
 send = ["dep:tokio", "dep:tokio-stream"]
 
 [[example]]
@@ -40,6 +40,8 @@ addr2line = { version = "0.25", optional = true, default-features = false, featu
 object = { version = "0.37", optional = true, default-features = false, features = ["read", "std"] }
 hex = { version = "0.4", optional = true }
 arrow = { version = "59.3", default-features = false, optional = true }
+flume = { version = "0.12", default-features = false, optional = true }
+object_store = { version = "0.13.2", default-features = false, features = ["fs"], optional = true }
 otel-arrow-dfe-pdata = { path = "../../tools/otel-arrow/rust/otap-dataflow/crates/pdata" }
 sprintr-prototype = { path = "../sprintr-prototype", features = ["otap"] }
 otel-arrow-dfe-core-nodes = { path = "../../tools/otel-arrow/rust/otap-dataflow/crates/core-nodes", default-features = false, features = ["parquet"], optional = true }
@@ -65,6 +67,7 @@ arrow-ipc = "59.3"
 getrandom = "0.3"
 prost = "0.14"
 serde_json = "1"
+tempfile = "3"
 
 [lints.rust]
 unsafe_code = "forbid"

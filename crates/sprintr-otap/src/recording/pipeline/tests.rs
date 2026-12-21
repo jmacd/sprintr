@@ -1,0 +1,193 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use super::*;
+use crate::Payload;
+use arrow::{
+    array::{Array, AsArray, RecordBatch},
+    compute::cast,
+    datatypes::{DataType, Int64Type, UInt32Type},
+};
+use otel_arrow_dfe_pdata::otap::OtapBatchStore;
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use sprintr_prototype::{RecordAddress, context};
+use std::{collections::BTreeMap, fs};
+
+const LIMIT: NonZeroUsize = NonZeroUsize::new(1 << 20).unwrap();
+
+/// Scenario: Eight producers alternate after every statement.
+/// Guarantees: Only the row budget seals batches and each batch carries all eight scopes.
+#[test]
+fn alternating_threads_share_batches() {
+    let mut batch = Batch::new(
+        NonZeroU128::MIN,
+        "test".into(),
+        1024.try_into().unwrap(),
+        LIMIT,
+    )
+    .unwrap();
+    let mut count = 0;
+    for i in 0..8192 {
+        let event = Event {
+            header: Header {
+                thread: 1 + i % 8,
+                sequence: i / 8,
+                timestamp_ns: i,
+                statement: 1,
+                span: None,
+                severity: None,
+            },
+            stack_len: 1,
+            bytes: 1,
+            buffer: Buffer {
+                binary: vec![0x80],
+                ..Default::default()
+            },
+        };
+        batch
+            .append(&event, &mut |logs| {
+                assert_eq!(logs.get(Payload::Logs).unwrap().num_rows(), 1024);
+                assert_eq!(logs.get(Payload::ScopeAttrs).unwrap().num_rows(), 8);
+                count += 1;
+                Ok(())
+            })
+            .unwrap();
+    }
+    assert_eq!(count, 8);
+    assert_eq!(batch.columns.rows, 0);
+}
+
+fn read_table(root: &Path, name: &str) -> (std::ffi::OsString, RecordBatch) {
+    let mut partitions = fs::read_dir(root.join(name)).unwrap();
+    let part = partitions.next().unwrap().unwrap();
+    assert!(part.file_name().to_str().unwrap().starts_with("_part_id="));
+    assert!(partitions.next().is_none());
+    let mut files = fs::read_dir(part.path()).unwrap();
+    let file = files.next().unwrap().unwrap();
+    assert!(files.next().is_none(), "expected one {name} file");
+    let mut reader = ParquetRecordBatchReaderBuilder::try_new(fs::File::open(file.path()).unwrap())
+        .unwrap()
+        .build()
+        .unwrap();
+    let rows = reader.next().unwrap().unwrap();
+    assert!(reader.next().is_none());
+    (part.file_name(), rows)
+}
+
+/// Scenario: The worker order reverses across batches and shutdown drains a partial tail.
+/// Guarantees: Four files preserve the exact emitting thread and sequence for every
+/// borrowed argument, including values dropped before the recording is closed.
+#[test]
+fn mixed_threads_round_trip_through_one_partition() {
+    let root = tempfile::tempdir().unwrap();
+    let store = LocalFileSystem::new_with_prefix(root.path()).unwrap();
+    let batch = Batch::new(
+        NonZeroU128::MIN,
+        "test".into(),
+        3.try_into().unwrap(),
+        LIMIT,
+    )
+    .unwrap();
+    let mut logger = Logger::new(Queue::start(batch, store).unwrap(), LIMIT);
+    logger.start().unwrap();
+    let emit = |n| {
+        let value = format!("event-{n}");
+        let address = context!("input {value:s}").origin().unwrap();
+        (value, address)
+    };
+    let first = logger.with_default(|| emit(1));
+    let middle = thread::scope(|s| {
+        s.spawn(|| logger.with_default(|| [emit(2), emit(3)]))
+            .join()
+            .unwrap()
+    });
+    let last = logger.with_default(|| emit(4));
+    let expected = BTreeMap::from([first, middle[0].clone(), middle[1].clone(), last]);
+    logger.flush().unwrap();
+
+    let (part, logs) = read_table(root.path(), "logs");
+    let (resources_part, resources) = read_table(root.path(), "resource_attrs");
+    let (scopes_part, scopes) = read_table(root.path(), "scope_attrs");
+    let (attrs_part, attrs) = read_table(root.path(), "log_attrs");
+    assert_eq!(part, resources_part);
+    assert_eq!(part, scopes_part);
+    assert_eq!(part, attrs_part);
+    assert_eq!(logs.num_rows(), 5);
+    let ids = |batch: &RecordBatch, name| {
+        batch
+            .column_by_name(name)
+            .unwrap()
+            .as_primitive::<UInt32Type>()
+            .clone()
+    };
+    let nested = |name| {
+        logs.column_by_name(name)
+            .unwrap()
+            .as_struct()
+            .column_by_name("id")
+            .unwrap()
+            .as_primitive::<UInt32Type>()
+    };
+    let threads = cast(scopes.column_by_name("int").unwrap(), &DataType::Int64).unwrap();
+    let keys = cast(attrs.column_by_name("key").unwrap(), &DataType::Utf8).unwrap();
+    let strings = cast(attrs.column_by_name("str").unwrap(), &DataType::Utf8).unwrap();
+    let ints = cast(attrs.column_by_name("int").unwrap(), &DataType::Int64).unwrap();
+    let mut actual = BTreeMap::new();
+    for (row, log_id) in ids(&logs, "id").values().iter().enumerate() {
+        let resource = nested("resource").value(row);
+        assert!(ids(&resources, "parent_id").values().contains(&resource));
+        let scope = nested("scope").value(row);
+        let index = ids(&scopes, "parent_id")
+            .values()
+            .iter()
+            .position(|id| *id == scope)
+            .unwrap();
+        let thread = threads.as_primitive::<Int64Type>().value(index) as u64;
+        let attr = |key: &str| {
+            ids(&attrs, "parent_id")
+                .values()
+                .iter()
+                .enumerate()
+                .find_map(|(i, id)| {
+                    (id == log_id && keys.as_string::<i32>().value(i) == key).then_some(i)
+                })
+                .unwrap()
+        };
+        let value = attr("args.0");
+        if strings.is_valid(value) {
+            let sequence = ints.as_primitive::<Int64Type>().value(attr("log.record")) as u64;
+            let address = RecordAddress::new(thread, sequence).unwrap();
+            assert!(
+                actual
+                    .insert(strings.as_string::<i32>().value(value).to_owned(), address)
+                    .is_none()
+            );
+        }
+    }
+    assert_eq!(actual, expected);
+}
+
+/// Scenario: A saturated channel rejects the first use of a statement.
+/// Guarantees: The next admitted occurrence still carries its definition.
+#[test]
+fn queue_rejection_does_not_consume_first_use() {
+    let (tx, rx) = flume::bounded(1);
+    let (_recycle, spare) = flume::bounded(1);
+    let (finish, done) = flume::bounded(1);
+    finish.send(Ok(())).unwrap();
+    let queue = Queue {
+        tx: Some(tx),
+        spare,
+        queued: Arc::default(),
+        limit: LIMIT.get(),
+        done,
+    };
+    let mut logger = Logger::new(queue, LIMIT);
+    logger.start().unwrap();
+    let emit = || context!("retry me").origin();
+    assert!(logger.with_default(emit).is_none());
+    drop(rx.try_recv().unwrap());
+    assert!(logger.with_default(emit).is_some());
+    let event = rx.try_recv().unwrap();
+    let key = format!("defs.log.statement:{}", event.header.statement);
+    assert!(event.buffer.fields().any(|(name, _)| name == key));
+}

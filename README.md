@@ -216,6 +216,21 @@ returned handle's `finish()` to flush and report rejected records. For local
 Parquet output, the `recording` feature exposes `recording::create_tables` and
 `recording::write_partition`; publish the staging directory after `finish()`.
 
+For a single process recording across threads, call `recording::start_pipeline`
+with the staging directory, execution GUID, scope name, batch row and byte
+limits and per-record byte limit. This installs the process logger. It copies
+each accepted event into reusable owned storage before the logging call
+returns. Admission uses a bounded `flume` channel (4,096 events and one
+batch's payload budget). A full queue rejects the event and the recording
+reports the failure at `finish()`.
+
+One consumer builds native OTAP batches with a scope per emitting thread.
+It seals on row or byte limits, after 200 ms, or at shutdown. The DFE
+Parquet exporter's writer manager appends these batches to four files per
+partition until rotation or close. No batch processor is involved. Stop
+producers and wait for `finish()` before publishing. A write failure or
+30-second drain timeout leaves the recording unpublished by the caller.
+
 ### Browse a recording larger than the query memory budget
 
 `sprintr-serve` opens **closed, partitioned Parquet** on the local machine.

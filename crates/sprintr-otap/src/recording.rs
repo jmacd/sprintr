@@ -2,6 +2,9 @@
 
 //! Publish sealed native OTAP batches in the layout read by `sprintr-serve`.
 
+mod pipeline;
+pub use pipeline::start_pipeline;
+
 use crate::Logs;
 use arrow::{
     array::RecordBatch,
@@ -38,20 +41,7 @@ pub fn create_tables(root: &Path) -> io::Result<()> {
 /// Write one independent partition, closing every Parquet footer before returning.
 /// Publish the staging directory only after all writes and the final flush succeed.
 pub fn write_partition(root: &Path, logs: &Logs) -> io::Result<()> {
-    let mut batch = OtapArrowRecords::from(logs.clone());
-    batch
-        .decode_transport_optimized_ids()
-        .map_err(io::Error::other)?;
-    let mut batch = OtapParquetRecords::from(batch);
-    PartitionSequenceIdGenerator::new()
-        .generate_unique_ids(&mut batch)
-        .map_err(io::Error::other)?;
-    transform_to_known_schema(&mut batch).map_err(io::Error::other)?;
-    let part_id = batch
-        .get(Payload::Logs)
-        .and_then(|rb| get_schema_metadata(rb.schema_ref(), PARTITION_METADATA_KEY))
-        .filter(|s| s.len() == 36 && s.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-'))
-        .ok_or_else(|| io::Error::other("missing or invalid DFE partition UUID"))?;
+    let (batch, part_id) = prepare(logs.clone(), &mut PartitionSequenceIdGenerator::new())?;
     let partition = format!("{PARTITION_METADATA_KEY}={part_id}");
     for ty in TABLES {
         let rb = batch
@@ -64,18 +54,36 @@ pub fn write_partition(root: &Path, logs: &Logs) -> io::Result<()> {
         let file = fs::File::create_new(dir.join("part.parquet"))?;
         // Dictionary types can vary across files. The Hive directory carries the partition ID.
         let options = ArrowWriterOptions::new().with_skip_arrow_metadata(true);
-        // parquet-rs 59 can encode dictionary<fixed binary> values with spurious length prefixes.
-        let rb = if ty == Payload::Logs {
-            plain_ids(rb)?
-        } else {
-            rb.clone()
-        };
         let mut writer = ArrowWriter::try_new_with_options(file, rb.schema(), options)
             .map_err(io::Error::other)?;
-        writer.write(&rb).map_err(io::Error::other)?;
+        writer.write(rb).map_err(io::Error::other)?;
         writer.close().map_err(io::Error::other)?;
     }
     Ok(())
+}
+
+fn prepare(
+    logs: Logs,
+    ids: &mut PartitionSequenceIdGenerator,
+) -> io::Result<(OtapParquetRecords, String)> {
+    let mut batch = OtapArrowRecords::from(logs);
+    batch
+        .decode_transport_optimized_ids()
+        .map_err(io::Error::other)?;
+    let mut batch = OtapParquetRecords::from(batch);
+    ids.generate_unique_ids(&mut batch)
+        .map_err(io::Error::other)?;
+    transform_to_known_schema(&mut batch).map_err(io::Error::other)?;
+    let logs = batch
+        .get(Payload::Logs)
+        .ok_or_else(|| io::Error::other("missing logs"))?;
+    let part_id = get_schema_metadata(logs.schema_ref(), PARTITION_METADATA_KEY)
+        .filter(|s| s.len() == 36 && s.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-'))
+        .ok_or_else(|| io::Error::other("missing or invalid DFE partition UUID"))?
+        .to_owned();
+    // parquet-rs 59 can encode dictionary<fixed binary> values with spurious length prefixes.
+    batch.set(Payload::Logs, plain_ids(logs)?);
+    Ok((batch, part_id))
 }
 
 fn plain_ids(rb: &RecordBatch) -> io::Result<RecordBatch> {
