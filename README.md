@@ -224,8 +224,11 @@ with the staging directory, execution GUID, scope name, batch row and byte
 limits and per-record byte limit. Each thread encodes independently and copies
 each accepted event into reusable owned storage before the logging call
 returns. Admission uses a bounded `flume` channel (4,096 events and one
-batch's payload budget). A full queue rejects the event and the recording
-reports the failure at `finish()`.
+batch's payload budget). For debugging, the emitting thread waits when
+either limit is reached. This can slow the application, including an async
+worker. An event larger than the entire payload budget fails immediately.
+If the consumer exits, blocked producers wake and the recording reports
+the failure at `finish()`.
 
 One consumer builds native OTAP batches with a scope per emitting thread.
 It seals on row or byte limits, after 200 ms, or at shutdown. The DFE
@@ -773,12 +776,12 @@ cargo bench --locked --manifest-path crates/sprintr-otap/Cargo.toml \
 ```
 
 One or four producers offer 65,536 events with stacks disabled. The
-consumer either runs throughout or waits for the producers to finish.
+consumer either runs throughout or starts draining when a producer
+encounters a full queue.
 The two stalls exercise the 4,096-row limit and a 64 KiB payload limit
-separately. The drain includes the startup announcement. Every admitted
-event must drain, the reservation count must return to zero, and `finish()`
-must report any rejection. The running case can reject a different number
-of events each time. Use release builds for timing comparisons.
+separately. Each case must admit all 65,536 events, drain those plus the
+startup announcement, return the reservation count to zero and finish
+successfully. Use release builds for timing comparisons.
 
 ## Schema tooling
 

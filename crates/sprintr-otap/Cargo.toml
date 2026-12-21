@@ -11,7 +11,7 @@ publish = false
 
 [features]
 browser = ["dep:axum", "dep:datafusion", "dep:tokio", "dep:serde", "dep:serde_json", "dep:serde_cbor", "dep:tempfile", "dep:clap", "dep:arrow-json", "dep:hex", "dep:addr2line", "dep:object"]
-recording = ["dep:otel-arrow-dfe-core-nodes", "dep:parquet", "dep:arrow", "dep:flume", "dep:object_store", "dep:tokio"]
+recording = ["dep:otel-arrow-dfe-core-nodes", "dep:parquet", "dep:arrow", "dep:event-listener", "dep:flume", "dep:object_store", "dep:tokio"]
 recording-bench = ["recording", "sprintr-prototype/recording-bench"]
 send = ["dep:tokio", "dep:tokio-stream"]
 
@@ -51,6 +51,7 @@ addr2line = { version = "0.25", optional = true, default-features = false, featu
 object = { version = "0.37", optional = true, default-features = false, features = ["read", "std"] }
 hex = { version = "0.4", optional = true }
 arrow = { version = "59.3", default-features = false, optional = true }
+event-listener = { version = "5", optional = true }
 flume = { version = "0.12", default-features = false, optional = true }
 object_store = { version = "0.13.2", default-features = false, features = ["fs"], optional = true }
 otel-arrow-dfe-pdata = { path = "../../tools/otel-arrow/rust/otap-dataflow/crates/pdata" }

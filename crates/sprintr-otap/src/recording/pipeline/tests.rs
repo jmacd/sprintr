@@ -166,37 +166,77 @@ fn mixed_threads_round_trip_through_one_partition() {
     assert_eq!(actual, expected);
 }
 
-/// Scenario: A saturated channel rejects the first use of a statement.
-/// Guarantees: The next admitted occurrence still carries its definition.
+/// The first use of a statement waits behind startup and arrives intact.
 #[test]
-fn queue_rejection_does_not_consume_first_use() {
+fn full_queue_blocks_until_a_row_is_received() {
     let (tx, rx) = flume::bounded(1);
-    let (_recycle, spare) = flume::bounded(1);
+    let (recycle, spare) = flume::bounded(1);
     let (finish, done) = flume::bounded(1);
     finish.send(Ok(())).unwrap();
-    let pending = Arc::new(AtomicUsize::new(0));
+    let (signal, full) = flume::bounded(1);
+    let pending = Arc::new(PayloadBudget::default());
     let queue = Queue {
         tx: Some(tx),
         spare,
         queued: Arc::clone(&pending),
         limit: LIMIT.get(),
         done,
+        on_full: Some(signal),
         #[cfg(feature = "recording-bench")]
         stats: None,
     };
+    let inbox = Inbox {
+        rx,
+        recycle,
+        pending,
+    };
     let mut logger = Logger::new(queue, LIMIT);
     logger.start().unwrap();
-    let emit = || context!("retry me").origin();
-    assert!(logger.with_default(emit).is_none());
-    let first = rx.try_recv().unwrap();
-    assert_eq!(
-        pending.fetch_sub(first.bytes, Ordering::Relaxed),
-        first.bytes
-    );
-    assert!(logger.with_default(emit).is_some());
-    let event = rx.try_recv().unwrap();
+    let producer =
+        thread::spawn(move || logger.with_default(|| context!("wait for space").origin().unwrap()));
+    full.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(!producer.is_finished());
+    let deadline = Some(Instant::now() + Duration::from_secs(5));
+    drop(inbox.receive(deadline).unwrap());
+    let event = inbox.receive(deadline).unwrap();
+    let address = producer.join().unwrap();
+    assert_eq!(event.header.thread as u64, address.thread());
+    assert_eq!(event.header.sequence as u64, address.sequence());
+    assert_eq!(inbox.pending.used.load(Ordering::Relaxed), 0);
     let key = format!("defs.log.statement:{}", event.header.statement);
     assert!(event.buffer.fields().any(|(name, _)| name == key));
+}
+
+/// A worker that exits before draining must wake byte waiters and preserve
+/// its original error for the owner at flush.
+#[test]
+fn exporter_failure_releases_byte_waiters() {
+    let (signal, full) = flume::bounded(1);
+    let mut queue = Queue::spawn(64, move |_inbox| {
+        full.recv_timeout(Duration::from_secs(5)).unwrap();
+        Err(io::Error::other("export failed"))
+    })
+    .unwrap();
+    queue.on_full = Some(signal);
+    assert_eq!(
+        queue.reserve(65).unwrap_err().kind(),
+        io::ErrorKind::StorageFull
+    );
+    queue.reserve(64).unwrap();
+    let (sent, result) = flume::bounded(1);
+    let producer = thread::spawn(move || {
+        sent.send(queue.reserve(1)).unwrap();
+        queue.flush()
+    });
+    let error = result
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+    assert_eq!(
+        producer.join().unwrap().unwrap_err().to_string(),
+        "export failed"
+    );
 }
 
 /// Independent encoders repeat the catalog. A publication, even one with

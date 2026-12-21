@@ -4,6 +4,7 @@
 
 use super::{PARTITION_METADATA_KEY, PartitionSequenceIdGenerator, prepare};
 use crate::{Columns, Header, Logs, fields};
+use event_listener::Listener;
 use object_store::local::LocalFileSystem;
 use otel_arrow_dfe_core_nodes::exporters::parquet_exporter::{
     config::WriterOptions,
@@ -23,7 +24,7 @@ use std::{
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -38,7 +39,8 @@ mod tests;
 
 /// Start a threaded process recorder writing to a caller-owned staging directory.
 /// Publish the directory only after `ProcessRecording::finish` succeeds.
-/// The event queue allows up to 4096 rows and one batch's variable payload.
+/// Producers wait for room in the 4096-row queue and its one-batch byte budget.
+/// A single event larger than that budget fails immediately.
 pub fn start_pipeline(
     root: &Path,
     guid: NonZeroU128,
@@ -134,10 +136,34 @@ struct Event {
     buffer: Buffer,
 }
 
+#[derive(Default)]
+struct PayloadBudget {
+    used: AtomicUsize,
+    closed: AtomicBool,
+    available: event_listener::Event,
+}
+
+impl PayloadBudget {
+    fn release(&self, bytes: usize) {
+        self.used.fetch_sub(bytes, Ordering::Release);
+        // Waiters can require different amounts of space.
+        self.available.notify(usize::MAX);
+    }
+}
+
 struct Inbox {
     rx: flume::Receiver<Event>,
     recycle: flume::Sender<Buffer>,
-    pending: Arc<AtomicUsize>,
+    pending: Arc<PayloadBudget>,
+}
+
+impl Drop for Inbox {
+    fn drop(&mut self) {
+        // flume wakes blocked sends on disconnect. Wake byte waiters too,
+        // including when the exporter fails or unwinds before its first read.
+        self.pending.closed.store(true, Ordering::Release);
+        self.pending.available.notify(usize::MAX);
+    }
 }
 
 impl Inbox {
@@ -151,7 +177,7 @@ impl Inbox {
                 .recv()
                 .map_err(|_| flume::RecvTimeoutError::Disconnected)?,
         };
-        self.pending.fetch_sub(event.bytes, Ordering::Relaxed);
+        self.pending.release(event.bytes);
         Ok(event)
     }
 
@@ -198,11 +224,13 @@ impl QueueStats {
 struct Queue {
     tx: Option<flume::Sender<Event>>,
     spare: flume::Receiver<Buffer>,
-    queued: Arc<AtomicUsize>,
+    queued: Arc<PayloadBudget>,
     limit: usize,
     done: flume::Receiver<io::Result<()>>,
     #[cfg(feature = "recording-bench")]
     stats: Option<QueueStats>,
+    #[cfg(any(test, feature = "recording-bench"))]
+    on_full: Option<flume::Sender<usize>>,
 }
 
 impl Queue {
@@ -220,7 +248,7 @@ impl Queue {
     ) -> io::Result<Self> {
         let (tx, rx) = flume::bounded(QUEUE_ROWS);
         let (recycle, spare) = flume::bounded(256);
-        let queued = Arc::new(AtomicUsize::new(0));
+        let queued = Arc::new(PayloadBudget::default());
         let pending = Arc::clone(&queued);
         let (finish, done) = flume::bounded(1);
         thread::Builder::new()
@@ -245,24 +273,53 @@ impl Queue {
             done,
             #[cfg(feature = "recording-bench")]
             stats: sprintr_prototype::otap::profile::enabled().then(Default::default),
+            #[cfg(any(test, feature = "recording-bench"))]
+            on_full: None,
         })
+    }
+
+    #[cfg(any(test, feature = "recording-bench"))]
+    fn signal_full(&self, bytes: usize) {
+        if let Some(signal) = &self.on_full {
+            // Full or disconnected means the one-shot probe has already fired.
+            let _ = signal.try_send(bytes);
+        }
+    }
+
+    fn reserve(&self, bytes: usize) -> io::Result<usize> {
+        if bytes > self.limit {
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+        let mut listener: Option<event_listener::EventListener> = None;
+        loop {
+            if self.queued.closed.load(Ordering::Acquire) {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            if let Ok(previous) =
+                self.queued
+                    .used
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                        (used <= self.limit - bytes).then(|| used + bytes)
+                    })
+            {
+                return Ok(previous);
+            }
+            // Subscribe before rechecking capacity and closure to avoid a lost wakeup.
+            if let Some(wait) = listener.take() {
+                #[cfg(any(test, feature = "recording-bench"))]
+                self.signal_full(bytes);
+                wait.wait();
+            } else {
+                listener = Some(self.queued.available.listen());
+            }
+        }
     }
 
     fn enqueue(&self, row: LogRow<'_>) -> io::Result<()> {
         let tx = self.tx.as_ref().ok_or(io::ErrorKind::BrokenPipe)?;
         let header = Header::from_row(&row)?;
         let bytes = row.payload_bytes();
-        if bytes > self.limit {
-            return Err(io::ErrorKind::StorageFull.into());
-        }
-        // Reserve before copying. Only a successful send transfers the
-        // reservation to Inbox::receive; try_send enforces the row limit.
-        let _previous = self
-            .queued
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                (used <= self.limit - bytes).then(|| used + bytes)
-            })
-            .map_err(|_| io::ErrorKind::WouldBlock)?;
+        let _previous = self.reserve(bytes)?;
         let mut buffer = match self.spare.try_recv() {
             Ok(buffer) => {
                 #[cfg(feature = "recording-bench")]
@@ -273,7 +330,7 @@ impl Queue {
             }
             Err(flume::TryRecvError::Empty) => Buffer::default(),
             Err(flume::TryRecvError::Disconnected) => {
-                self.queued.fetch_sub(bytes, Ordering::Relaxed);
+                self.queued.release(bytes);
                 return Err(io::ErrorKind::BrokenPipe.into());
             }
         };
@@ -286,7 +343,11 @@ impl Queue {
         };
         #[cfg(feature = "recording-bench")]
         let start = self.stats.as_ref().map(|_| Instant::now());
-        let sent = tx.try_send(event);
+        #[cfg(any(test, feature = "recording-bench"))]
+        if self.on_full.is_some() && tx.is_full() {
+            self.signal_full(bytes);
+        }
+        let sent = tx.send(event);
         #[cfg(feature = "recording-bench")]
         if let (Some(stats), Some(start)) = (&self.stats, start) {
             stats
@@ -299,12 +360,9 @@ impl Queue {
                     .fetch_max(_previous + bytes, Ordering::Relaxed);
             }
         }
-        sent.map_err(|err| {
-            self.queued.fetch_sub(bytes, Ordering::Relaxed);
-            match err {
-                flume::TrySendError::Full(_) => io::ErrorKind::WouldBlock.into(),
-                flume::TrySendError::Disconnected(_) => io::ErrorKind::BrokenPipe.into(),
-            }
+        sent.map_err(|_| {
+            self.queued.release(bytes);
+            io::ErrorKind::BrokenPipe.into()
         })
     }
 }
@@ -496,29 +554,49 @@ pub mod benchmark {
         Queue::spawn(max_bytes.get(), |inbox| drain(inbox).map(|_| ()))
     }
 
-    /// Hold the consumer until released, then report drained rows and payload bytes.
+    pub struct Pressure {
+        pub stalled_rows: usize,
+        pub stalled_bytes: usize,
+        pub waiting_bytes: usize,
+        pub drained: usize,
+    }
+
+    /// Optionally hold the consumer until a producer encounters a capacity limit.
     pub fn pressure_sink(
         max_bytes: NonZeroUsize,
-        release: flume::Receiver<()>,
-    ) -> io::Result<(impl ConcurrentSink, flume::Receiver<(usize, usize)>)> {
+        stall: bool,
+    ) -> io::Result<(impl ConcurrentSink, flume::Receiver<Pressure>)> {
+        let (signal, full) = flume::bounded(1);
         let (send, count) = flume::bounded(1);
-        let sink = Queue::spawn(max_bytes.get(), move |inbox| {
-            release
-                .recv_timeout(DRAIN_TIMEOUT)
-                .map_err(io::Error::other)?;
-            send.send(drain(inbox)?).map_err(io::Error::other)
+        let mut sink = Queue::spawn(max_bytes.get(), move |inbox| {
+            let (stalled_rows, stalled_bytes, waiting_bytes) = if stall {
+                let waiting = full.recv_timeout(DRAIN_TIMEOUT).map_err(io::Error::other)?;
+                (
+                    inbox.rx.len(),
+                    inbox.pending.used.load(Ordering::Acquire),
+                    waiting,
+                )
+            } else {
+                (0, 0, 0)
+            };
+            send.send(Pressure {
+                stalled_rows,
+                stalled_bytes,
+                waiting_bytes,
+                drained: drain(inbox)?,
+            })
+            .map_err(io::Error::other)
         })?;
+        sink.on_full = stall.then_some(signal);
         Ok((sink, count))
     }
 
-    fn drain(inbox: Inbox) -> io::Result<(usize, usize)> {
+    fn drain(inbox: Inbox) -> io::Result<usize> {
         let mut count = 0;
-        let mut bytes = 0;
         loop {
             match inbox.receive(None) {
                 Ok(event) => {
                     black_box(&event);
-                    bytes += event.bytes;
                     inbox.recycle(event);
                     count += 1;
                 }
@@ -526,10 +604,10 @@ pub mod benchmark {
                 Err(flume::RecvTimeoutError::Timeout) => unreachable!("no deadline"),
             }
         }
-        if inbox.pending.load(Ordering::Relaxed) != 0 {
+        if inbox.pending.used.load(Ordering::Relaxed) != 0 {
             return Err(io::Error::other("queued bytes remain after drain"));
         }
-        Ok((count, bytes))
+        Ok(count)
     }
 }
 
