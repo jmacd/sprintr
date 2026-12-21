@@ -757,13 +757,28 @@ clock reads, ID generation and CBOR encoding. Treat it as an append-only
 baseline. The process-wide writer, contention and Parquet output need
 separate measurements.
 
-For application comparisons, the `recording-bench` feature adds two discard
+For application comparisons, the `recording-bench` feature adds discard
 sinks under `sprintr_otap::recording::benchmark`. `copy_sink()` copies each
 staged event into one reusable buffer on the producer. `queue_sink(limit)`
 uses the pipeline's actual bounded channel with a draining worker that
 recycles buffers without building Arrow batches. Finish the process logger
 before stopping the clock. Compare each sink with and without caller stacks
 to separate that optional cost from the cost of transferring events.
+
+For a focused local check of queue pressure, use the development profile:
+
+```sh
+cargo bench --locked --manifest-path crates/sprintr-otap/Cargo.toml \
+  --profile dev --features recording-bench --bench pressure -j 2
+```
+
+One or four producers offer 65,536 events with stacks disabled. The
+consumer either runs throughout or waits for the producers to finish.
+The two stalls exercise the 4,096-row limit and a 64 KiB payload limit
+separately. The drain includes the startup announcement. Every admitted
+event must drain, the reservation count must return to zero, and `finish()`
+must report any rejection. The running case can reject a different number
+of events each time. Use release builds for timing comparisons.
 
 ## Schema tooling
 

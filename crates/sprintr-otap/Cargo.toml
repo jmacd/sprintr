@@ -36,6 +36,11 @@ name = "contention"
 harness = false
 required-features = ["recording-bench"]
 
+[[bench]]
+name = "pressure"
+harness = false
+required-features = ["recording-bench"]
+
 [[bin]]
 name = "sprintr-serve"
 path = "src/browser/main.rs"

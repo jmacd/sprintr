@@ -493,18 +493,43 @@ pub mod benchmark {
 
     /// Include queue admission, worker handoff, buffer recycling and drain.
     pub fn queue_sink(max_bytes: NonZeroUsize) -> io::Result<impl ConcurrentSink> {
-        Queue::spawn(max_bytes.get(), |inbox| {
-            loop {
-                match inbox.receive(None) {
-                    Ok(event) => {
-                        black_box(&event);
-                        inbox.recycle(event);
-                    }
-                    Err(flume::RecvTimeoutError::Disconnected) => return Ok(()),
-                    Err(flume::RecvTimeoutError::Timeout) => unreachable!("no deadline"),
+        Queue::spawn(max_bytes.get(), |inbox| drain(inbox).map(|_| ()))
+    }
+
+    /// Hold the consumer until released, then report drained rows and payload bytes.
+    pub fn pressure_sink(
+        max_bytes: NonZeroUsize,
+        release: flume::Receiver<()>,
+    ) -> io::Result<(impl ConcurrentSink, flume::Receiver<(usize, usize)>)> {
+        let (send, count) = flume::bounded(1);
+        let sink = Queue::spawn(max_bytes.get(), move |inbox| {
+            release
+                .recv_timeout(DRAIN_TIMEOUT)
+                .map_err(io::Error::other)?;
+            send.send(drain(inbox)?).map_err(io::Error::other)
+        })?;
+        Ok((sink, count))
+    }
+
+    fn drain(inbox: Inbox) -> io::Result<(usize, usize)> {
+        let mut count = 0;
+        let mut bytes = 0;
+        loop {
+            match inbox.receive(None) {
+                Ok(event) => {
+                    black_box(&event);
+                    bytes += event.bytes;
+                    inbox.recycle(event);
+                    count += 1;
                 }
+                Err(flume::RecvTimeoutError::Disconnected) => break,
+                Err(flume::RecvTimeoutError::Timeout) => unreachable!("no deadline"),
             }
-        })
+        }
+        if inbox.pending.load(Ordering::Relaxed) != 0 {
+            return Err(io::Error::other("queued bytes remain after drain"));
+        }
+        Ok((count, bytes))
     }
 }
 
