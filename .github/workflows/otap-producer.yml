@@ -38,6 +38,8 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           cargo bench --locked --manifest-path crates/sprintr-otap/Cargo.toml \
             --bench producer --bench producer_allocations | tee -a "$GITHUB_STEP_SUMMARY"
+          cargo bench --locked --manifest-path crates/sprintr-otap/Cargo.toml \
+            --features recording-bench --bench contention | tee -a "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
       - name: Check native OTAP and mixed-thread Parquet readback
         run: cargo test --release --locked --manifest-path crates/sprintr-otap/Cargo.toml --features recording-bench --lib

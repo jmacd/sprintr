@@ -12,7 +12,7 @@ publish = false
 [features]
 browser = ["dep:axum", "dep:datafusion", "dep:tokio", "dep:serde", "dep:serde_json", "dep:serde_cbor", "dep:tempfile", "dep:clap", "dep:arrow-json", "dep:hex", "dep:addr2line", "dep:object"]
 recording = ["dep:otel-arrow-dfe-core-nodes", "dep:parquet", "dep:arrow", "dep:flume", "dep:object_store", "dep:tokio"]
-recording-bench = ["recording"]
+recording-bench = ["recording", "sprintr-prototype/recording-bench"]
 send = ["dep:tokio", "dep:tokio-stream"]
 
 [[example]]
@@ -30,6 +30,11 @@ harness = false
 [[bench]]
 name = "producer_allocations"
 harness = false
+
+[[bench]]
+name = "contention"
+harness = false
+required-features = ["recording-bench"]
 
 [[bin]]
 name = "sprintr-serve"

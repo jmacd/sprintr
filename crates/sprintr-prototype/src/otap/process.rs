@@ -38,6 +38,93 @@ pub(crate) fn process_output() -> Option<&'static dyn ProcessOutput> {
 struct Writer<S: Sink> {
     logger: Logger<S>,
     first_error: Option<io::Error>,
+    #[cfg(feature = "recording-bench")]
+    stats: profile::LockStats,
+}
+
+/// Opt-in counters for a benchmark process. Enable before starting the logger.
+#[cfg(feature = "recording-bench")]
+pub mod profile {
+    use std::{
+        io::{self, Write},
+        sync::{
+            Mutex, MutexGuard, TryLockError,
+            atomic::{AtomicBool, Ordering},
+        },
+        time::{Duration, Instant},
+    };
+
+    static ENABLED: AtomicBool = AtomicBool::new(false);
+
+    /// Request one diagnostic report on stderr at process-recorder shutdown.
+    pub fn enable() {
+        ENABLED.store(true, Ordering::Relaxed);
+    }
+
+    pub fn enabled() -> bool {
+        ENABLED.load(Ordering::Relaxed)
+    }
+
+    #[derive(Default)]
+    pub(super) struct LockStats {
+        calls: u64,
+        contended: u64,
+        wait: Duration,
+        max_wait: Duration,
+        held: Duration,
+    }
+
+    pub(super) struct Sample {
+        wait: Option<Duration>,
+        acquired: Instant,
+    }
+
+    pub(super) fn acquire<T>(lock: &Mutex<T>) -> io::Result<(MutexGuard<'_, T>, Option<Sample>)> {
+        let poisoned = || io::Error::other("process OTAP writer poisoned");
+        if !enabled() {
+            return Ok((lock.lock().map_err(|_| poisoned())?, None));
+        }
+        let (guard, wait) = match lock.try_lock() {
+            Ok(guard) => (guard, None),
+            Err(TryLockError::WouldBlock) => {
+                let start = Instant::now();
+                let guard = lock.lock().map_err(|_| poisoned())?;
+                (guard, Some(start.elapsed()))
+            }
+            Err(TryLockError::Poisoned(_)) => return Err(poisoned()),
+        };
+        Ok((
+            guard,
+            Some(Sample {
+                wait,
+                acquired: Instant::now(),
+            }),
+        ))
+    }
+
+    impl LockStats {
+        pub(super) fn record(&mut self, sample: Sample) {
+            self.held += sample.acquired.elapsed();
+            self.calls += 1;
+            if let Some(wait) = sample.wait {
+                self.contended += 1;
+                self.wait += wait;
+                self.max_wait = self.max_wait.max(wait);
+            }
+        }
+
+        pub(super) fn report(&self) -> io::Result<()> {
+            writeln!(
+                io::stderr().lock(),
+                "sprintr_lock calls={} contended={} wait_ns={} max_wait_ns={} held_ns={}",
+                self.calls,
+                self.contended,
+                self.wait.as_nanos(),
+                self.max_wait.as_nanos(),
+                self.held.as_nanos()
+            )
+        }
+    }
 }
 
 impl<S: Sink + Send> ProcessOutput for Mutex<Option<Writer<S>>> {
@@ -51,6 +138,9 @@ impl<S: Sink + Send> ProcessOutput for Mutex<Option<Writer<S>>> {
             return Err(io::Error::other("recursive process OTAP recording"));
         }
         WRITING.set(&(), || {
+            #[cfg(feature = "recording-bench")]
+            let (mut slot, sample) = profile::acquire(self)?;
+            #[cfg(not(feature = "recording-bench"))]
             let mut slot = self
                 .lock()
                 .map_err(|_| io::Error::other("process OTAP writer poisoned"))?;
@@ -58,6 +148,10 @@ impl<S: Sink + Send> ProcessOutput for Mutex<Option<Writer<S>>> {
                 .as_mut()
                 .ok_or_else(|| io::Error::other("process OTAP recording is closed"))?;
             let result = stack.and_then(|stack| writer.logger.write(stmt, stack, args));
+            #[cfg(feature = "recording-bench")]
+            if let Some(sample) = sample {
+                writer.stats.record(sample);
+            }
             if let Err(e) = &result {
                 writer
                     .first_error
@@ -74,6 +168,10 @@ impl<S: Sink + Send> ProcessOutput for Mutex<Option<Writer<S>>> {
             .take()
             .ok_or_else(|| io::Error::other("process OTAP recording is closed"))?;
         writer.logger.flush()?;
+        #[cfg(feature = "recording-bench")]
+        if profile::enabled() {
+            writer.stats.report()?;
+        }
         writer.first_error.map_or(Ok(()), Err)
     }
 }
@@ -108,6 +206,8 @@ impl<S: Sink + Send + 'static> Logger<S> {
             Box::new(Mutex::new(Some(Writer {
                 logger: self,
                 first_error: None,
+                #[cfg(feature = "recording-bench")]
+                stats: profile::LockStats::default(),
             })))
         });
         Ok(ProcessRecording(output.as_ref()))

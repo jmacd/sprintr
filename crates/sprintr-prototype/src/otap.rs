@@ -27,6 +27,8 @@ pub use sprintr_message::{OTAP_ARG_PREFIX, otap_arg_key};
 
 mod process;
 pub(crate) use process::process_output;
+#[cfg(feature = "recording-bench")]
+pub use process::profile;
 pub use process::{ProcessRecording, in_recorder, is_writing};
 
 #[derive(Serialize)]

@@ -180,6 +180,8 @@ fn queue_rejection_does_not_consume_first_use() {
         queued: Arc::default(),
         limit: LIMIT.get(),
         done,
+        #[cfg(feature = "recording-bench")]
+        stats: None,
     };
     let mut logger = Logger::new(queue, LIMIT);
     logger.start().unwrap();

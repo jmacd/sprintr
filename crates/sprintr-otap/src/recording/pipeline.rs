@@ -137,6 +137,37 @@ impl Inbox {
     }
 }
 
+#[cfg(feature = "recording-bench")]
+#[derive(Default)]
+struct QueueStats {
+    attempts: usize,
+    rejected: usize,
+    reused: usize,
+    payload: usize,
+    peak_pending: usize,
+    accept: Duration,
+    send: Duration,
+}
+
+#[cfg(feature = "recording-bench")]
+impl QueueStats {
+    fn report(&self, drain: Duration) -> io::Result<()> {
+        use std::io::Write;
+        writeln!(
+            io::stderr().lock(),
+            "sprintr_queue attempts={} rejected={} reused={} payload_bytes={} peak_pending_bytes={} accept_ns={} send_ns={} drain_ns={}",
+            self.attempts,
+            self.rejected,
+            self.reused,
+            self.payload,
+            self.peak_pending,
+            self.accept.as_nanos(),
+            self.send.as_nanos(),
+            drain.as_nanos()
+        )
+    }
+}
+
 // Private to the process logger: its one explicit flush is terminal.
 struct Queue {
     tx: Option<flume::Sender<Event>>,
@@ -144,6 +175,8 @@ struct Queue {
     queued: Arc<AtomicUsize>,
     limit: usize,
     done: flume::Receiver<io::Result<()>>,
+    #[cfg(feature = "recording-bench")]
+    stats: Option<QueueStats>,
 }
 
 impl Queue {
@@ -184,12 +217,12 @@ impl Queue {
             queued,
             limit,
             done,
+            #[cfg(feature = "recording-bench")]
+            stats: sprintr_prototype::otap::profile::enabled().then(Default::default),
         })
     }
-}
 
-impl Sink for Queue {
-    fn accept(&mut self, row: LogRow<'_>) -> io::Result<()> {
+    fn enqueue(&mut self, row: LogRow<'_>) -> io::Result<()> {
         let tx = self.tx.as_ref().ok_or(io::ErrorKind::BrokenPipe)?;
         let header = Header::from_row(&row)?;
         let bytes = row.payload_bytes();
@@ -202,7 +235,13 @@ impl Sink for Queue {
             return Err(io::ErrorKind::WouldBlock.into());
         }
         let mut buffer = match self.spare.try_recv() {
-            Ok(buffer) => buffer,
+            Ok(buffer) => {
+                #[cfg(feature = "recording-bench")]
+                if let Some(stats) = &mut self.stats {
+                    stats.reused += 1;
+                }
+                buffer
+            }
             Err(flume::TryRecvError::Empty) => Buffer::default(),
             Err(flume::TryRecvError::Disconnected) => return Err(io::ErrorKind::BrokenPipe.into()),
         };
@@ -213,8 +252,19 @@ impl Sink for Queue {
             stack_len: row.stack.len(),
             buffer,
         };
-        self.queued.fetch_add(bytes, Ordering::Relaxed);
-        tx.try_send(event).map_err(|err| {
+        let _previous = self.queued.fetch_add(bytes, Ordering::Relaxed);
+        #[cfg(feature = "recording-bench")]
+        let start = self.stats.as_ref().map(|_| Instant::now());
+        let sent = tx.try_send(event);
+        #[cfg(feature = "recording-bench")]
+        if let (Some(stats), Some(start)) = (&mut self.stats, start) {
+            stats.send += start.elapsed();
+            if sent.is_ok() {
+                stats.payload += bytes;
+                stats.peak_pending = stats.peak_pending.max(_previous + bytes);
+            }
+        }
+        sent.map_err(|err| {
             self.queued.fetch_sub(bytes, Ordering::Relaxed);
             match err {
                 flume::TrySendError::Full(_) => io::ErrorKind::WouldBlock.into(),
@@ -222,8 +272,25 @@ impl Sink for Queue {
             }
         })
     }
+}
+
+impl Sink for Queue {
+    fn accept(&mut self, row: LogRow<'_>) -> io::Result<()> {
+        #[cfg(feature = "recording-bench")]
+        let start = self.stats.as_ref().map(|_| Instant::now());
+        let result = self.enqueue(row);
+        #[cfg(feature = "recording-bench")]
+        if let (Some(stats), Some(start)) = (&mut self.stats, start) {
+            stats.accept += start.elapsed();
+            stats.attempts += 1;
+            stats.rejected += usize::from(result.is_err());
+        }
+        result
+    }
 
     fn flush(&mut self) -> io::Result<()> {
+        #[cfg(feature = "recording-bench")]
+        let start = self.stats.as_ref().map(|_| Instant::now());
         if self.tx.take().is_none() {
             return Ok(());
         }
@@ -236,7 +303,12 @@ impl Sink for Queue {
                 flume::RecvTimeoutError::Disconnected => {
                     io::Error::other("Parquet worker terminated without a result")
                 }
-            })?
+            })??;
+        #[cfg(feature = "recording-bench")]
+        if let (Some(stats), Some(start)) = (&self.stats, start) {
+            stats.report(start.elapsed())?;
+        }
+        Ok(())
     }
 }
 
