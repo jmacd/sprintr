@@ -132,8 +132,9 @@ impl Columns {
                 )
                 .map_err(io::Error::other)?;
         }
-        self.rows = 0;
-        self.payload_bytes = 0;
+        // The pinned adaptive builders retain all-null prefixes across finish().
+        // A span first seen in the next batch must start its ID columns at row zero.
+        *self = Self::new();
         Ok(batch)
     }
 }
@@ -249,6 +250,9 @@ mod tests {
         context!("accepted {n:x}")
     }
 
+    /// Scenario: startup, a span and its references each occupy their own batch.
+    /// Guarantees: span columns start at row zero and both kinds of reference
+    /// decode as single-entry maps after rollover.
     #[test]
     fn qualified_refs_are_one_entry_kvlists_not_strings() {
         let guid = 17u128.try_into().unwrap();

@@ -89,8 +89,7 @@ pub(super) fn fixture(case: Case, builders: &mut Builders) -> Vec<Row> {
     logger.flush().unwrap();
     drop(logger);
 
-    // Optional columns activated at startup can persist as all-null columns
-    // after finish. Give both sets of builders the same history.
+    // Compare both batches, including columns present only at startup.
     let calls = rows.split_off(startup.get(Payload::Logs).unwrap().num_rows());
     assert_eq!(calls.len(), case.rows());
     builders.verify(&rows, &startup);
@@ -173,6 +172,8 @@ impl Builders {
     }
 
     pub(super) fn finish(&mut self) -> (RecordBatch, RecordBatch) {
-        (self.logs.finish().unwrap(), self.attrs.finish().unwrap())
+        let batch = (self.logs.finish().unwrap(), self.attrs.finish().unwrap());
+        *self = Self::new();
+        batch
     }
 }
