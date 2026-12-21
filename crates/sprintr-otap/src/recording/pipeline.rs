@@ -36,7 +36,7 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 #[cfg(test)]
 mod tests;
 
-/// Start a process recorder writing to a caller-owned staging directory.
+/// Start a threaded process recorder writing to a caller-owned staging directory.
 /// Publish the directory only after `ProcessRecording::finish` succeeds.
 /// The event queue allows up to 4096 rows and one batch's variable payload.
 pub fn start_pipeline(
@@ -47,31 +47,10 @@ pub fn start_pipeline(
     max_payload_bytes: NonZeroUsize,
     max_record_bytes: NonZeroUsize,
 ) -> io::Result<ProcessRecording> {
-    pipeline_logger(
-        root,
-        guid,
-        scope,
-        max_rows,
-        max_payload_bytes,
-        max_record_bytes,
-    )?
-    .start_process()
-}
-
-/// Choose `start_threaded` for independent producers or `start_process`
-/// for one serialized encoder. Both drain the same consumer on finish.
-pub fn pipeline_logger(
-    root: &Path,
-    guid: NonZeroU128,
-    scope: String,
-    max_rows: NonZeroU16,
-    max_payload_bytes: NonZeroUsize,
-    max_record_bytes: NonZeroUsize,
-) -> io::Result<Logger<impl ConcurrentSink + use<>>> {
     let store = LocalFileSystem::new_with_prefix(root).map_err(io::Error::other)?;
     let batch = Batch::new(guid, scope, max_rows, max_payload_bytes)?;
     let sink = Queue::start(batch, store)?;
-    Ok(Logger::new(sink, max_record_bytes))
+    Logger::new(sink, max_record_bytes).start_threaded()
 }
 
 // Offsets into reusable storage keep borrowed arguments out of the channel.

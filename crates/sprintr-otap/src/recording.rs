@@ -5,7 +5,7 @@
 mod pipeline;
 #[cfg(feature = "recording-bench")]
 pub use pipeline::benchmark;
-pub use pipeline::{pipeline_logger, start_pipeline};
+pub use pipeline::start_pipeline;
 
 use crate::Logs;
 use arrow::{

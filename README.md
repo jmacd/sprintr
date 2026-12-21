@@ -5,7 +5,10 @@ and in-log references. **Production-quality producer performance is a core
 requirement of the experiment**, not an optimization postponed until later.
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the design and planned entity model.
 
-The current milestone is a standalone JSON Lines logger and plain-text reader.
+**Legible** is Sprintr's native JSON Lines form. Each line is a JSON
+object that can be embedded directly in another log format. Preserve the
+stream order so readers can resolve earlier definitions. It uses Sprintr's
+own schema, independently of OpenTelemetry.
 It pre-encodes statement templates and statically declared string attributes.
 `info!`, `warn!`, and `error!` attach named levels to those static templates.
 Call `start()` explicitly at application startup. Ordinary logging returns `()`;
@@ -218,7 +221,7 @@ Parquet output, the `recording` feature exposes `recording::create_tables` and
 
 For a single process recording across threads, call `recording::start_pipeline`
 with the staging directory, execution GUID, scope name, batch row and byte
-limits and per-record byte limit. This installs the process logger. It copies
+limits and per-record byte limit. Each thread encodes independently and copies
 each accepted event into reusable owned storage before the logging call
 returns. Admission uses a bounded `flume` channel (4,096 events and one
 batch's payload budget). A full queue rejects the event and the recording
