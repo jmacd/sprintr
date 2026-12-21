@@ -174,10 +174,11 @@ fn queue_rejection_does_not_consume_first_use() {
     let (_recycle, spare) = flume::bounded(1);
     let (finish, done) = flume::bounded(1);
     finish.send(Ok(())).unwrap();
+    let pending = Arc::new(AtomicUsize::new(0));
     let queue = Queue {
         tx: Some(tx),
         spare,
-        queued: Arc::default(),
+        queued: Arc::clone(&pending),
         limit: LIMIT.get(),
         done,
         #[cfg(feature = "recording-bench")]
@@ -187,9 +188,40 @@ fn queue_rejection_does_not_consume_first_use() {
     logger.start().unwrap();
     let emit = || context!("retry me").origin();
     assert!(logger.with_default(emit).is_none());
-    drop(rx.try_recv().unwrap());
+    let first = rx.try_recv().unwrap();
+    assert_eq!(
+        pending.fetch_sub(first.bytes, Ordering::Relaxed),
+        first.bytes
+    );
     assert!(logger.with_default(emit).is_some());
     let event = rx.try_recv().unwrap();
     let key = format!("defs.log.statement:{}", event.header.statement);
     assert!(event.buffer.fields().any(|(name, _)| name == key));
+}
+
+/// Independent encoders repeat the catalog. A publication, even one with
+/// the same entity key, is addressed by its own record and must survive.
+#[test]
+fn only_catalog_entries_are_coalesced() {
+    let mut seen = HashSet::new();
+    for n in 0..2 {
+        let mut buffer = Buffer {
+            text: "argstatemententitycontext".into(),
+            attrs: vec![
+                (0..3, Value::Int(n)),
+                (3..12, Value::Map(0..0)),
+                (12..18, Value::Map(0..0)),
+                (18..25, Value::Map(0..0)),
+            ],
+            catalog: 1..2,
+            ..Default::default()
+        };
+        buffer.coalesce_catalog(&mut seen);
+        let keys: Vec<_> = buffer.fields().map(|(key, _)| key).collect();
+        if n == 0 {
+            assert_eq!(keys, ["arg", "statement", "entity", "context"]);
+        } else {
+            assert_eq!(keys, ["arg", "entity", "context"]);
+        }
+    }
 }

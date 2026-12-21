@@ -10,8 +10,13 @@ use otel_arrow_dfe_core_nodes::exporters::parquet_exporter::{
     partition::{PartitionAttribute, PartitionAttributeValue},
     writer::{WriteBatch, WriterManager},
 };
-use sprintr_prototype::otap::{LogRow, Logger, ProcessRecording, Scalar, Sink, in_recorder};
+use sprintr_prototype::otap::{
+    ConcurrentSink, LogRow, Logger, ProcessRecording, Scalar, Sink, in_recorder,
+};
+#[cfg(feature = "recording-bench")]
+use std::sync::atomic::AtomicU64;
 use std::{
+    collections::HashSet,
     io,
     num::{NonZeroU16, NonZeroU128, NonZeroUsize},
     ops::Range,
@@ -42,10 +47,31 @@ pub fn start_pipeline(
     max_payload_bytes: NonZeroUsize,
     max_record_bytes: NonZeroUsize,
 ) -> io::Result<ProcessRecording> {
+    pipeline_logger(
+        root,
+        guid,
+        scope,
+        max_rows,
+        max_payload_bytes,
+        max_record_bytes,
+    )?
+    .start_process()
+}
+
+/// Choose `start_threaded` for independent producers or `start_process`
+/// for one serialized encoder. Both drain the same consumer on finish.
+pub fn pipeline_logger(
+    root: &Path,
+    guid: NonZeroU128,
+    scope: String,
+    max_rows: NonZeroU16,
+    max_payload_bytes: NonZeroUsize,
+    max_record_bytes: NonZeroUsize,
+) -> io::Result<Logger<impl ConcurrentSink + use<>>> {
     let store = LocalFileSystem::new_with_prefix(root).map_err(io::Error::other)?;
     let batch = Batch::new(guid, scope, max_rows, max_payload_bytes)?;
     let sink = Queue::start(batch, store)?;
-    Logger::new(sink, max_record_bytes).start_process()
+    Ok(Logger::new(sink, max_record_bytes))
 }
 
 // Offsets into reusable storage keep borrowed arguments out of the channel.
@@ -60,6 +86,7 @@ struct Buffer {
     text: String,
     binary: Vec<u8>,
     attrs: Vec<(Range<usize>, Value)>,
+    catalog: Range<usize>,
 }
 
 impl Buffer {
@@ -68,6 +95,8 @@ impl Buffer {
         self.binary.clear();
         self.attrs.clear();
         self.binary.extend_from_slice(row.stack);
+        let first = row.args.iter().len();
+        self.catalog = first..first + row.defs.catalog_len();
         for (key, value) in fields(row) {
             let start = self.text.len();
             self.text.push_str(key);
@@ -98,6 +127,24 @@ impl Buffer {
             };
             (&self.text[name.clone()], scalar)
         })
+    }
+
+    fn coalesce_catalog(&mut self, seen: &mut HashSet<String>) {
+        if self.catalog.is_empty() {
+            return;
+        }
+        // Consumer order, rather than a race on the producing threads,
+        // determines which accepted record carries each catalog entry.
+        let mut index = 0;
+        self.attrs.retain(|(name, _)| {
+            let catalog = self.catalog.contains(&index);
+            index += 1;
+            if !catalog {
+                return true;
+            }
+            let key = &self.text[name.clone()];
+            !seen.contains(key) && seen.insert(key.to_owned())
+        });
     }
 }
 
@@ -140,13 +187,13 @@ impl Inbox {
 #[cfg(feature = "recording-bench")]
 #[derive(Default)]
 struct QueueStats {
-    attempts: usize,
-    rejected: usize,
-    reused: usize,
-    payload: usize,
-    peak_pending: usize,
-    accept: Duration,
-    send: Duration,
+    attempts: AtomicUsize,
+    rejected: AtomicUsize,
+    reused: AtomicUsize,
+    payload: AtomicUsize,
+    peak_pending: AtomicUsize,
+    accept_ns: AtomicU64,
+    send_ns: AtomicU64,
 }
 
 #[cfg(feature = "recording-bench")]
@@ -156,13 +203,13 @@ impl QueueStats {
         writeln!(
             io::stderr().lock(),
             "sprintr_queue attempts={} rejected={} reused={} payload_bytes={} peak_pending_bytes={} accept_ns={} send_ns={} drain_ns={}",
-            self.attempts,
-            self.rejected,
-            self.reused,
-            self.payload,
-            self.peak_pending,
-            self.accept.as_nanos(),
-            self.send.as_nanos(),
+            self.attempts.load(Ordering::Relaxed),
+            self.rejected.load(Ordering::Relaxed),
+            self.reused.load(Ordering::Relaxed),
+            self.payload.load(Ordering::Relaxed),
+            self.peak_pending.load(Ordering::Relaxed),
+            self.accept_ns.load(Ordering::Relaxed),
+            self.send_ns.load(Ordering::Relaxed),
             drain.as_nanos()
         )
     }
@@ -222,28 +269,34 @@ impl Queue {
         })
     }
 
-    fn enqueue(&mut self, row: LogRow<'_>) -> io::Result<()> {
+    fn enqueue(&self, row: LogRow<'_>) -> io::Result<()> {
         let tx = self.tx.as_ref().ok_or(io::ErrorKind::BrokenPipe)?;
         let header = Header::from_row(&row)?;
         let bytes = row.payload_bytes();
         if bytes > self.limit {
             return Err(io::ErrorKind::StorageFull.into());
         }
-        // There is only one sender under the process logger's lock. The
-        // receiver can only decrease this count between the load and add.
-        if self.queued.load(Ordering::Relaxed) > self.limit - bytes || tx.is_full() {
-            return Err(io::ErrorKind::WouldBlock.into());
-        }
+        // Reserve before copying. Only a successful send transfers the
+        // reservation to Inbox::receive; try_send enforces the row limit.
+        let _previous = self
+            .queued
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                (used <= self.limit - bytes).then(|| used + bytes)
+            })
+            .map_err(|_| io::ErrorKind::WouldBlock)?;
         let mut buffer = match self.spare.try_recv() {
             Ok(buffer) => {
                 #[cfg(feature = "recording-bench")]
-                if let Some(stats) = &mut self.stats {
-                    stats.reused += 1;
+                if let Some(stats) = &self.stats {
+                    stats.reused.fetch_add(1, Ordering::Relaxed);
                 }
                 buffer
             }
             Err(flume::TryRecvError::Empty) => Buffer::default(),
-            Err(flume::TryRecvError::Disconnected) => return Err(io::ErrorKind::BrokenPipe.into()),
+            Err(flume::TryRecvError::Disconnected) => {
+                self.queued.fetch_sub(bytes, Ordering::Relaxed);
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
         };
         buffer.capture(&row);
         let event = Event {
@@ -252,16 +305,19 @@ impl Queue {
             stack_len: row.stack.len(),
             buffer,
         };
-        let _previous = self.queued.fetch_add(bytes, Ordering::Relaxed);
         #[cfg(feature = "recording-bench")]
         let start = self.stats.as_ref().map(|_| Instant::now());
         let sent = tx.try_send(event);
         #[cfg(feature = "recording-bench")]
-        if let (Some(stats), Some(start)) = (&mut self.stats, start) {
-            stats.send += start.elapsed();
+        if let (Some(stats), Some(start)) = (&self.stats, start) {
+            stats
+                .send_ns
+                .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
             if sent.is_ok() {
-                stats.payload += bytes;
-                stats.peak_pending = stats.peak_pending.max(_previous + bytes);
+                stats.payload.fetch_add(bytes, Ordering::Relaxed);
+                stats
+                    .peak_pending
+                    .fetch_max(_previous + bytes, Ordering::Relaxed);
             }
         }
         sent.map_err(|err| {
@@ -274,18 +330,28 @@ impl Queue {
     }
 }
 
-impl Sink for Queue {
-    fn accept(&mut self, row: LogRow<'_>) -> io::Result<()> {
+impl ConcurrentSink for Queue {
+    fn accept_shared(&self, row: LogRow<'_>) -> io::Result<()> {
         #[cfg(feature = "recording-bench")]
         let start = self.stats.as_ref().map(|_| Instant::now());
         let result = self.enqueue(row);
         #[cfg(feature = "recording-bench")]
-        if let (Some(stats), Some(start)) = (&mut self.stats, start) {
-            stats.accept += start.elapsed();
-            stats.attempts += 1;
-            stats.rejected += usize::from(result.is_err());
+        if let (Some(stats), Some(start)) = (&self.stats, start) {
+            stats
+                .accept_ns
+                .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            stats.attempts.fetch_add(1, Ordering::Relaxed);
+            if result.is_err() {
+                stats.rejected.fetch_add(1, Ordering::Relaxed);
+            }
         }
         result
+    }
+}
+
+impl Sink for Queue {
+    fn accept(&mut self, row: LogRow<'_>) -> io::Result<()> {
+        self.accept_shared(row)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -393,8 +459,9 @@ impl Batch {
         mut write: impl FnMut(Logs) -> io::Result<()>,
     ) -> io::Result<()> {
         let mut deadline = None;
+        let mut catalog = HashSet::new();
         loop {
-            let event = match inbox.receive(deadline) {
+            let mut event = match inbox.receive(deadline) {
                 Ok(event) => event,
                 Err(flume::RecvTimeoutError::Timeout) => {
                     write(self.seal()?)?;
@@ -403,6 +470,7 @@ impl Batch {
                 }
                 Err(flume::RecvTimeoutError::Disconnected) => break,
             };
+            event.buffer.coalesce_catalog(&mut catalog);
             self.append(&event, &mut write)?;
             inbox.recycle(event);
             deadline = match self.columns.rows {
@@ -445,7 +513,7 @@ pub mod benchmark {
     }
 
     /// Include queue admission, worker handoff, buffer recycling and drain.
-    pub fn queue_sink(max_bytes: NonZeroUsize) -> io::Result<impl Sink + Send> {
+    pub fn queue_sink(max_bytes: NonZeroUsize) -> io::Result<impl ConcurrentSink> {
         Queue::spawn(max_bytes.get(), |inbox| {
             loop {
                 match inbox.receive(None) {
