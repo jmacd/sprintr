@@ -1,40 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::{ConcurrentSink, Encoder, Logger, Sink};
-use crate::{EventArgs, RecordAddress, Statement};
-use std::{
-    cell::RefCell,
-    io,
-    sync::{Mutex, OnceLock, RwLock},
-};
-
-pub(crate) trait ProcessOutput: Send + Sync {
-    fn write(
-        &self,
-        stmt: &Statement,
-        stack: io::Result<&[u64]>,
-        args: EventArgs<'_>,
-    ) -> io::Result<Option<RecordAddress>>;
-    fn finish(&self) -> io::Result<()>;
-}
-
-static OUTPUT: OnceLock<Box<dyn ProcessOutput>> = OnceLock::new();
-scoped_tls_hkt::scoped_thread_local!(static WRITING: ());
-
-/// External log adapters must not feed the process writer's own sink diagnostics
-/// back into the same writer. Other threads and ordinary application events are unaffected.
-pub fn is_writing() -> bool {
-    WRITING.is_set()
-}
-
-/// Prevent diagnostics on a recording worker from feeding its own input.
-pub fn in_recorder<R>(work: impl FnOnce() -> R) -> R {
-    WRITING.set(&(), work)
-}
-
-pub(crate) fn process_output() -> Option<&'static dyn ProcessOutput> {
-    OUTPUT.get().map(Box::as_ref)
-}
+use crate::process::{ProcessOutput, ThreadOutput, install, threaded};
+use crate::{EventArgs, ProcessRecording, RecordAddress, Statement, in_recorder, is_writing};
+use std::{cell::RefCell, io, sync::Mutex};
 
 struct Writer<S: Sink> {
     logger: Logger<S>,
@@ -135,10 +104,10 @@ impl<S: Sink + Send> ProcessOutput for Mutex<Option<Writer<S>>> {
         stack: io::Result<&[u64]>,
         args: EventArgs<'_>,
     ) -> io::Result<Option<RecordAddress>> {
-        if WRITING.is_set() {
+        if is_writing() {
             return Err(io::Error::other("recursive process OTAP recording"));
         }
-        WRITING.set(&(), || {
+        in_recorder(|| {
             #[cfg(feature = "recording-bench")]
             let (mut slot, sample) = profile::acquire(self)?;
             #[cfg(not(feature = "recording-bench"))]
@@ -177,123 +146,56 @@ impl<S: Sink + Send> ProcessOutput for Mutex<Option<Writer<S>>> {
     }
 }
 
-struct Threaded<S: ConcurrentSink> {
-    // Readers run concurrently. Taking the writer for shutdown waits for
-    // in-flight admissions without leaving channel senders in thread locals.
-    output: RwLock<Option<Logger<S>>>,
-    first_error: OnceLock<io::Error>,
-}
-
-impl<S: ConcurrentSink> ProcessOutput for Threaded<S> {
-    fn write(
+impl<S: ConcurrentSink> ThreadOutput for Logger<S> {
+    fn write_local(
         &self,
         stmt: &Statement,
-        stack: io::Result<&[u64]>,
+        stack: &[u64],
         args: EventArgs<'_>,
-    ) -> io::Result<Option<RecordAddress>> {
+    ) -> io::Result<RecordAddress> {
         // OUTPUT is installed once for the lifetime of the process.
         thread_local! {
             static LOCAL: RefCell<Option<Encoder>> = const { RefCell::new(None) };
         }
-        if WRITING.is_set() {
-            return Err(io::Error::other("recursive process OTAP recording"));
-        }
-        WRITING.set(&(), || {
-            let output = self
-                .output
-                .read()
-                .map_err(|_| io::Error::other("process OTAP writer poisoned"))?;
-            let logger = output
-                .as_ref()
-                .ok_or_else(|| io::Error::other("process OTAP recording is closed"))?;
-            let result = stack.and_then(|stack| {
-                LOCAL
-                    .try_with(|slot| {
-                        let mut local = slot.borrow_mut();
-                        let encoder = local
-                            .get_or_insert_with(|| Encoder::new(logger.encoder.max_record_bytes));
-                        encoder.write(stmt, stack, args, |row| logger.sink.accept_shared(row))
-                    })
-                    .map_err(|_| io::Error::other("thread OTAP encoder unavailable"))?
-            });
-            if let Err(error) = &result {
-                self.first_error
-                    .get_or_init(|| io::Error::new(error.kind(), error.to_string()));
-            }
-            result.map(Some)
-        })
+        LOCAL
+            .try_with(|slot| {
+                let mut local = slot.borrow_mut();
+                let encoder =
+                    local.get_or_insert_with(|| Encoder::new(self.encoder.max_record_bytes));
+                encoder.write(stmt, stack, args, |row| self.sink.accept_shared(row))
+            })
+            .map_err(|_| io::Error::other("thread OTAP encoder unavailable"))?
     }
 
-    fn finish(&self) -> io::Result<()> {
-        let mut logger = self
-            .output
-            .write()
-            .map_err(|_| io::Error::other("process OTAP writer poisoned"))?
-            .take()
-            .ok_or_else(|| io::Error::other("process OTAP recording is closed"))?;
-        logger.flush()?;
-        if let Some(error) = self.first_error.get() {
-            return Err(io::Error::new(error.kind(), error.to_string()));
-        }
-        Ok(())
-    }
-}
-
-/// One process-wide OTAP stream. Finish after all instrumented work has stopped.
-#[must_use = "finish the recording to observe delivery errors"]
-pub struct ProcessRecording(&'static dyn ProcessOutput);
-
-impl ProcessRecording {
-    /// Close the stream, returning a sink failure or the first rejected record.
-    pub fn finish(self) -> io::Result<()> {
-        self.0.finish()
+    fn flush(&mut self) -> io::Result<()> {
+        Logger::flush(self)
     }
 }
 
 impl<S: Sink + Send + 'static> Logger<S> {
     /// Start a process-wide output, including executor worker threads. A scoped
     /// logger still takes precedence. Only event encoding is serialized.
-    pub fn start_process(self) -> io::Result<ProcessRecording> {
-        self.install(|logger| {
-            Box::new(Mutex::new(Some(Writer {
-                logger,
+    pub fn start_process(mut self) -> io::Result<ProcessRecording> {
+        install(|| {
+            self.start()?;
+            Ok(Box::new(Mutex::new(Some(Writer {
+                logger: self,
                 first_error: None,
                 #[cfg(feature = "recording-bench")]
                 stats: profile::LockStats::default(),
-            })))
+            }))))
         })
     }
 
     /// Start one process stream with independent encoders on emitting threads.
     /// Publication returns a shareable reference only after sink admission.
-    pub fn start_threaded(self) -> io::Result<ProcessRecording>
+    pub fn start_threaded(mut self) -> io::Result<ProcessRecording>
     where
         S: ConcurrentSink,
     {
-        self.install(|logger| {
-            Box::new(Threaded {
-                output: RwLock::new(Some(logger)),
-                first_error: OnceLock::new(),
-            })
+        install(|| {
+            self.start()?;
+            Ok(threaded(self))
         })
-    }
-
-    fn install(
-        mut self,
-        wrap: impl FnOnce(Self) -> Box<dyn ProcessOutput>,
-    ) -> io::Result<ProcessRecording> {
-        static START: Mutex<()> = Mutex::new(());
-        let _start = START
-            .lock()
-            .map_err(|_| io::Error::other("process OTAP startup poisoned"))?;
-        if OUTPUT.get().is_some() {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "process OTAP output already installed",
-            ));
-        }
-        self.start()?;
-        let output = OUTPUT.get_or_init(|| wrap(self));
-        Ok(ProcessRecording(output.as_ref()))
     }
 }

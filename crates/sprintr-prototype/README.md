@@ -759,6 +759,13 @@ log.level = WARN
 
 ## Startup announcement
 
+For one **legible** JSON Lines stream across all workers, call
+`start_legible(writer, max_record_bytes)` and call `finish()` on the
+returned handle after joining the workers. Each thread prepares a complete
+Sprintr object before locking the destination. The byte limit includes the
+newline. An enclosing log can embed the object as a field and replay the
+extracted objects in order. This form requires no OpenTelemetry encoding.
+
 Call `start()` once for stdout or `logger.start()` for a caller-owned output.
 `logger.with_default(f)` selects that output for `f` on the current thread.
 Nested scopes restore the previous output on return or panic. Spawned threads

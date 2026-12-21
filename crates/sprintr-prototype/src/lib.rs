@@ -17,6 +17,7 @@ mod exception;
 mod instrument;
 #[cfg(feature = "otap")]
 pub mod otap;
+mod process;
 mod replay;
 mod runtime;
 pub mod schema;
@@ -41,6 +42,7 @@ pub use entity::{
 };
 pub use exception::{ExceptionRef, StructuredError};
 pub use instrument::{Instrument, Instrumented};
+pub use process::{ProcessRecording, in_recorder, is_writing, start_legible};
 pub use replay::{ReplayMode, replay};
 pub use span::observation_ids;
 pub use span::{Span, SpanOwner, SpanRef, Trace};
@@ -738,8 +740,7 @@ pub mod __private {
         if super::CURRENT.is_set() {
             return super::CURRENT.with(|dispatch| dispatch(statement, stack, arguments));
         }
-        #[cfg(feature = "otap")]
-        if let Some(output) = crate::otap::process_output() {
+        if let Some(output) = crate::process::process_output() {
             return output.write(statement, stack, arguments);
         }
         if STDOUT_START.get().is_none() {
