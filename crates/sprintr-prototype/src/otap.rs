@@ -43,9 +43,16 @@ struct Reference<'a, T: ?Sized> {
 pub struct DefinitionAttrs<'a> {
     bytes: &'a [u8],
     lengths: &'a [(usize, usize)],
+    catalog_len: usize,
 }
 
 impl<'a> DefinitionAttrs<'a> {
+    /// Leading schema, thread and statement definitions can be coalesced by
+    /// key within this output. All later definitions belong to this record.
+    pub fn catalog_len(self) -> usize {
+        self.catalog_len
+    }
+
     pub fn iter(self) -> impl ExactSizeIterator<Item = (&'a str, &'a [u8])> {
         let mut bytes = self.bytes;
         self.lengths.iter().map(move |&(k, v)| {
@@ -257,6 +264,12 @@ pub trait Sink {
     fn flush(&mut self) -> io::Result<()>;
 }
 
+/// A sink that can admit independent producers concurrently. Each producer
+/// sends its own first-use schema and statement definitions. Flush is exclusive.
+pub trait ConcurrentSink: Sink + Send + Sync {
+    fn accept_shared(&self, row: LogRow<'_>) -> io::Result<()>;
+}
+
 pub(crate) struct Layout {
     template: StatementTemplate,
     key: String,
@@ -291,12 +304,16 @@ impl Layout {
 #[must_use = "start the logger and flush it before dropping it"]
 pub struct Logger<S: Sink> {
     sink: S,
+    encoder: Encoder,
+    startup: Option<io::Result<()>>,
+}
+
+struct Encoder {
     scratch: HeapBuffer,
     max_record_bytes: NonZeroUsize,
     def_lengths: Vec<(usize, usize)>,
     map_lengths: Vec<usize>,
     accepted: Accepted,
-    startup: Option<io::Result<()>>,
 }
 
 impl<S: Sink> Drop for Logger<S> {
@@ -311,14 +328,7 @@ impl<S: Sink> Logger<S> {
     pub fn new(sink: S, max_record_bytes: NonZeroUsize) -> Self {
         Self {
             sink,
-            scratch: HeapBuffer::with_capacity_and_limit(
-                2048.min(max_record_bytes.get()),
-                max_record_bytes.get(),
-            ),
-            accepted: Accepted::default(),
-            def_lengths: Vec::new(),
-            map_lengths: Vec::new(),
-            max_record_bytes,
+            encoder: Encoder::new(max_record_bytes),
             startup: None,
         }
     }
@@ -361,7 +371,33 @@ impl<S: Sink> Logger<S> {
         stack: &[u64],
         args: EventArgs<'_>,
     ) -> io::Result<RecordAddress> {
-        context::with_current(|cx| self.write_scoped(cx, stmt, stack, args))
+        self.encoder
+            .write(stmt, stack, args, |row| self.sink.accept(row))
+    }
+}
+
+impl Encoder {
+    fn new(max_record_bytes: NonZeroUsize) -> Self {
+        Self {
+            scratch: HeapBuffer::with_capacity_and_limit(
+                2048.min(max_record_bytes.get()),
+                max_record_bytes.get(),
+            ),
+            accepted: Accepted::default(),
+            def_lengths: Vec::new(),
+            map_lengths: Vec::new(),
+            max_record_bytes,
+        }
+    }
+
+    fn write(
+        &mut self,
+        stmt: &Statement,
+        stack: &[u64],
+        args: EventArgs<'_>,
+        accept: impl FnOnce(LogRow<'_>) -> io::Result<()>,
+    ) -> io::Result<RecordAddress> {
+        context::with_current(|cx| self.write_scoped(cx, stmt, stack, args, accept))
     }
 
     fn write_scoped(
@@ -370,6 +406,7 @@ impl<S: Sink> Logger<S> {
         stmt: &Statement,
         stack: &[u64],
         args: EventArgs<'_>,
+        accept: impl FnOnce(LogRow<'_>) -> io::Result<()>,
     ) -> io::Result<RecordAddress> {
         let roles = ContextAttrs::new(cx.entries())?;
         let span = match args.kind {
@@ -466,6 +503,7 @@ impl<S: Sink> Logger<S> {
                     &plan.template,
                 )?;
             }
+            let catalog_len = self.def_lengths.len();
             if let EventKind::Definition(e) = args.kind {
                 let body: serde_json::Value =
                     serde_json::from_str(e.encoded_body()).map_err(crate::json_error)?;
@@ -513,6 +551,7 @@ impl<S: Sink> Logger<S> {
                 defs: DefinitionAttrs {
                     bytes: &bytes[stack_end..],
                     lengths: &self.def_lengths,
+                    catalog_len,
                 },
             };
             if row.payload_bytes() > self.max_record_bytes.get() {
@@ -521,7 +560,7 @@ impl<S: Sink> Logger<S> {
                     "record exceeds OTAP record payload budget",
                 ));
             }
-            self.sink.accept(row)?;
+            accept(row)?;
             if first {
                 self.accepted.statements.insert(stmt.id);
             }

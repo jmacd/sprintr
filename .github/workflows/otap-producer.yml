@@ -11,6 +11,7 @@ on:
       - crates/sprintr-otap/src/recording/**
       - crates/sprintr-prototype/src/otap.rs
       - crates/sprintr-prototype/src/otap/**
+      - crates/sprintr-prototype/tests/threaded_otap.rs
 
 permissions:
   contents: read
@@ -25,7 +26,7 @@ jobs:
           persist-credentials: false
       - run: git submodule update --init --depth 1 -- tools/otel-arrow
       - name: Check published references and record budgets
-        run: cargo test --locked -p sprintr-prototype --features otap --lib --test entities --test spans --test stack_limit
+        run: cargo test --locked -p sprintr-prototype --features otap --lib --test entities --test spans --test stack_limit --test process_otap --test threaded_otap
       - name: Record the producer baseline
         shell: bash
         run: |
