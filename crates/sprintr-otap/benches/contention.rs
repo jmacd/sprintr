@@ -12,7 +12,13 @@ use std::{env, hint::black_box, num::NonZeroUsize, process::Command, thread, tim
 // Even a paused consumer can admit the entire burst plus startup and warmup.
 const EVENTS: usize = 4000;
 const LIMIT: NonZeroUsize = NonZeroUsize::new(8 << 20).unwrap();
-const MODES: [&str; 4] = ["off", "scoped-copy", "process-copy", "process-queue"];
+const MODES: [&str; 5] = [
+    "off",
+    "scoped-copy",
+    "process-copy",
+    "process-queue",
+    "threaded-queue",
+];
 
 fn sample(mode: &str, workers: usize) {
     set_stack_limit(0).unwrap();
@@ -22,6 +28,11 @@ fn sample(mode: &str, workers: usize) {
         "process-queue" => Some(
             Logger::new(queue_sink(LIMIT).unwrap(), LIMIT)
                 .start_process()
+                .unwrap(),
+        ),
+        "threaded-queue" => Some(
+            Logger::new(queue_sink(LIMIT).unwrap(), LIMIT)
+                .start_threaded()
                 .unwrap(),
         ),
         _ => panic!("unknown mode: {mode}"),
@@ -96,7 +107,7 @@ fn main() {
     let exe = env::current_exe().unwrap();
     println!("workers,mode,events,round,producer_ns");
     for workers in [1, 2, 4] {
-        for round in 0..12 {
+        for round in 0..3 * MODES.len() {
             for offset in 0..MODES.len() {
                 let mode = MODES[(round + offset) % MODES.len()];
                 let output = Command::new(&exe)
@@ -120,7 +131,7 @@ fn main() {
     }
     // Probe separately: clock reads and try_lock change the critical section.
     for workers in [1, 2, 4] {
-        for mode in ["process-copy", "process-queue"] {
+        for mode in ["process-copy", "process-queue", "threaded-queue"] {
             let output = Command::new(&exe)
                 .args(["--sample", mode, &workers.to_string(), "--profile"])
                 .output()
@@ -128,8 +139,12 @@ fn main() {
             let stats = String::from_utf8(output.stderr).unwrap();
             println!("workers={workers} mode={mode}\n{stats}");
             assert!(output.status.success());
-            assert!(stats.contains(&format!("sprintr_lock calls={} ", EVENTS + workers)));
-            if mode == "process-queue" {
+            if mode == "threaded-queue" {
+                assert!(!stats.contains("sprintr_lock"));
+            } else {
+                assert!(stats.contains(&format!("sprintr_lock calls={} ", EVENTS + workers)));
+            }
+            if mode.ends_with("-queue") {
                 assert!(stats.contains(&format!(
                     "sprintr_queue attempts={} rejected=0 ",
                     EVENTS + workers + 1
