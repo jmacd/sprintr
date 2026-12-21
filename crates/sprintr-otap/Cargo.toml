@@ -12,6 +12,7 @@ publish = false
 [features]
 browser = ["dep:axum", "dep:datafusion", "dep:tokio", "dep:serde", "dep:serde_json", "dep:serde_cbor", "dep:tempfile", "dep:clap", "dep:arrow-json", "dep:hex", "dep:addr2line", "dep:object"]
 recording = ["dep:otel-arrow-dfe-core-nodes", "dep:parquet", "dep:arrow", "dep:flume", "dep:object_store", "dep:tokio"]
+recording-bench = ["recording"]
 send = ["dep:tokio", "dep:tokio-stream"]
 
 [[example]]

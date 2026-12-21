@@ -108,6 +108,35 @@ struct Event {
     buffer: Buffer,
 }
 
+struct Inbox {
+    rx: flume::Receiver<Event>,
+    recycle: flume::Sender<Buffer>,
+    pending: Arc<AtomicUsize>,
+}
+
+impl Inbox {
+    fn receive(&self, deadline: Option<Instant>) -> Result<Event, flume::RecvTimeoutError> {
+        let event = match deadline {
+            // Even a continuously ready queue must respect the batch deadline.
+            Some(end) if Instant::now() >= end => return Err(flume::RecvTimeoutError::Timeout),
+            Some(end) => self.rx.recv_deadline(end)?,
+            None => self
+                .rx
+                .recv()
+                .map_err(|_| flume::RecvTimeoutError::Disconnected)?,
+        };
+        self.pending.fetch_sub(event.bytes, Ordering::Relaxed);
+        Ok(event)
+    }
+
+    fn recycle(&self, event: Event) {
+        // Recycling is optional. Don't keep oversized scratch for the next small event.
+        if event.bytes <= 4096 {
+            drop(self.recycle.try_send(event.buffer));
+        }
+    }
+}
+
 // Private to the process logger: its one explicit flush is terminal.
 struct Queue {
     tx: Option<flume::Sender<Event>>,
@@ -119,7 +148,17 @@ struct Queue {
 
 impl Queue {
     fn start(batch: Batch, store: LocalFileSystem) -> io::Result<Self> {
-        let limit = batch.max_bytes;
+        Self::spawn(batch.max_bytes, move |inbox| {
+            let mut exporter = Exporter::new(store)?;
+            batch.consume(inbox, |logs| exporter.write(logs))?;
+            exporter.finish()
+        })
+    }
+
+    fn spawn(
+        limit: usize,
+        consume: impl FnOnce(Inbox) -> io::Result<()> + Send + 'static,
+    ) -> io::Result<Self> {
         let (tx, rx) = flume::bounded(QUEUE_ROWS);
         let (recycle, spare) = flume::bounded(256);
         let queued = Arc::new(AtomicUsize::new(0));
@@ -129,9 +168,11 @@ impl Queue {
             .name("sprintr-parquet".into())
             .spawn(move || {
                 let result = in_recorder(|| {
-                    let mut exporter = Exporter::new(store)?;
-                    batch.consume(rx, recycle, pending, |logs| exporter.write(logs))?;
-                    exporter.finish()
+                    consume(Inbox {
+                        rx,
+                        recycle,
+                        pending,
+                    })
                 });
                 if let Err(error) = finish.send(result) {
                     eprintln!("sprintr: recorder finished after shutdown: {:?}", error.0);
@@ -276,44 +317,75 @@ impl Batch {
 
     fn consume(
         mut self,
-        rx: flume::Receiver<Event>,
-        recycle: flume::Sender<Buffer>,
-        pending: Arc<AtomicUsize>,
+        inbox: Inbox,
         mut write: impl FnMut(Logs) -> io::Result<()>,
     ) -> io::Result<()> {
-        let mut deadline = Instant::now();
+        let mut deadline = None;
         loop {
-            let event = if self.columns.rows == 0 {
-                let Ok(event) = rx.recv() else { break };
-                event
-            } else {
-                if Instant::now() >= deadline {
+            let event = match inbox.receive(deadline) {
+                Ok(event) => event,
+                Err(flume::RecvTimeoutError::Timeout) => {
                     write(self.seal()?)?;
+                    deadline = None;
                     continue;
                 }
-                match rx.recv_deadline(deadline) {
-                    Ok(event) => event,
-                    Err(flume::RecvTimeoutError::Timeout) => {
-                        write(self.seal()?)?;
-                        continue;
-                    }
-                    Err(flume::RecvTimeoutError::Disconnected) => break,
-                }
+                Err(flume::RecvTimeoutError::Disconnected) => break,
             };
-            pending.fetch_sub(event.bytes, Ordering::Relaxed);
             self.append(&event, &mut write)?;
-            if self.columns.rows == 1 {
-                deadline = Instant::now() + MAX_AGE;
-            }
-            // Recycling is optional. Don't keep oversized scratch for the next small event.
-            if event.bytes <= 4096 {
-                drop(recycle.try_send(event.buffer));
-            }
+            inbox.recycle(event);
+            deadline = match self.columns.rows {
+                0 => None,
+                1 => Some(Instant::now() + MAX_AGE),
+                _ => deadline,
+            };
         }
         if self.columns.rows != 0 {
             write(self.seal()?)?;
         }
         Ok(())
+    }
+}
+
+/// Discard sinks for measuring one process recording. Like the pipeline,
+/// the queue drains and closes on its first flush.
+#[cfg(feature = "recording-bench")]
+pub mod benchmark {
+    use super::*;
+    use std::hint::black_box;
+
+    /// Copy the same event fields as the pipeline, reusing one producer buffer.
+    pub fn copy_sink() -> impl Sink + Send {
+        Buffer::default()
+    }
+
+    impl Sink for Buffer {
+        fn accept(&mut self, row: LogRow<'_>) -> io::Result<()> {
+            let header = Header::from_row(&row)?;
+            let bytes = row.payload_bytes();
+            self.capture(&row);
+            black_box((header, bytes, &*self));
+            Ok(())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Include queue admission, worker handoff, buffer recycling and drain.
+    pub fn queue_sink(max_bytes: NonZeroUsize) -> io::Result<impl Sink + Send> {
+        Queue::spawn(max_bytes.get(), |inbox| {
+            loop {
+                match inbox.receive(None) {
+                    Ok(event) => {
+                        black_box(&event);
+                        inbox.recycle(event);
+                    }
+                    Err(flume::RecvTimeoutError::Disconnected) => return Ok(()),
+                    Err(flume::RecvTimeoutError::Timeout) => unreachable!("no deadline"),
+                }
+            }
+        })
     }
 }
 

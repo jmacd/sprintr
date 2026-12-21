@@ -25,7 +25,7 @@ jobs:
           persist-credentials: false
       - run: git submodule update --init --depth 1 -- tools/otel-arrow
       - name: Check published references and record budgets
-        run: cargo test --locked -p sprintr-prototype --features otap --lib --test entities --test spans
+        run: cargo test --locked -p sprintr-prototype --features otap --lib --test entities --test spans --test stack_limit
       - name: Record the producer baseline
         shell: bash
         run: |
@@ -40,4 +40,4 @@ jobs:
             --bench producer --bench producer_allocations | tee -a "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
       - name: Check native OTAP and mixed-thread Parquet readback
-        run: cargo test --release --locked --manifest-path crates/sprintr-otap/Cargo.toml --features recording --lib
+        run: cargo test --release --locked --manifest-path crates/sprintr-otap/Cargo.toml --features recording-bench --lib

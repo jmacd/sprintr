@@ -3,6 +3,8 @@
 //! Publish sealed native OTAP batches in the layout read by `sprintr-serve`.
 
 mod pipeline;
+#[cfg(feature = "recording-bench")]
+pub use pipeline::benchmark;
 pub use pipeline::start_pipeline;
 
 use crate::Logs;

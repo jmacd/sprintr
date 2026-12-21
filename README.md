@@ -754,6 +754,14 @@ clock reads, ID generation and CBOR encoding. Treat it as an append-only
 baseline. The process-wide writer, contention and Parquet output need
 separate measurements.
 
+For application comparisons, the `recording-bench` feature adds two discard
+sinks under `sprintr_otap::recording::benchmark`. `copy_sink()` copies each
+staged event into one reusable buffer on the producer. `queue_sink(limit)`
+uses the pipeline's actual bounded channel with a draining worker that
+recycles buffers without building Arrow batches. Finish the process logger
+before stopping the clock. Compare each sink with and without caller stacks
+to separate that optional cost from the cost of transferring events.
+
 ## Schema tooling
 
 The `tools/weaver` submodule is retained for future schema work. It is not a
