@@ -17,6 +17,7 @@ mod exception;
 mod instrument;
 #[cfg(feature = "otap")]
 pub mod otap;
+mod process;
 mod replay;
 mod runtime;
 pub mod schema;
@@ -36,22 +37,38 @@ use stream::StreamState;
 pub use context::{Context, ContextEntity, EntityContext};
 pub use declare::{Attribute, Entity, Named, SpanAttribute};
 pub use entity::BorrowedArgument as Value;
-pub use entity::{EntityHandle, EntityIdentity, IdentityScopeRef, IdentityValues, Within};
+pub use entity::{
+    EntityHandle, EntityIdentity, GlobalEntityRef, IdentityScopeRef, IdentityValues, Within,
+};
 pub use exception::{ExceptionRef, StructuredError};
 pub use instrument::{Instrument, Instrumented};
+pub use process::{ProcessRecording, in_recorder, is_writing, start_legible};
 pub use replay::{ReplayMode, replay};
 pub use span::observation_ids;
 pub use span::{Span, SpanOwner, SpanRef, Trace};
 pub use sprintr_message::{
-    Argument, ArgumentBinding, ContextRef, Definition, EncodeDefinition, GlobalEntityRef,
-    GlobalRecordRef, IdScope, IdentityValue, Message, OtelEncoding, OtelSpanIds, RECORD, RELATION,
-    RELATION_PREFIX, RecordAddress, RecordingScope, RelationDefinition, RelationKind, RelationType,
-    Renderer, SOURCE, STACK, STATEMENT, STATEMENT_PREFIX, STRUCT_ENCODE, StatementSource,
-    StatementTemplate, THREAD, TracePropagation, TraceState, format, format::FormatError,
+    Argument, ArgumentBinding, ContextRef, Definition, EncodeDefinition,
+    GlobalEntityRef as GlobalEntityAddress, GlobalRecordRef, IdScope, IdentityValue, Message,
+    OtelEncoding, OtelSpanIds, RECORD, RELATION, RELATION_PREFIX, RecordAddress, RecordingScope,
+    RelationDefinition, RelationKind, RelationType, Renderer, SOURCE, STACK, STATEMENT,
+    STATEMENT_PREFIX, STRUCT_ENCODE, StatementSource, StatementTemplate, THREAD, TracePropagation,
+    TraceState, format, format::FormatError,
 };
+pub use sprintr_prototype_macros::with_context as with;
 pub use structured::{StructuredValue, ValueWriter};
 
 pub use stack::{DEFAULT_STACK_DEPTH, MAX_STACK_DEPTH, set_stack_limit};
+
+/// Context helpers. Import `with!` here and use `#[sprintr_prototype::with]`
+/// on functions; Rust places both kinds of macro in the same namespace.
+pub mod prelude {
+    pub use crate::Instrument;
+    pub use sprintr_prototype_macros::with;
+}
+
+/// A [`Span`] owned by an application object. Borrow it with
+/// `work.instrument(&self.operation)` to run work without closing it.
+pub type Operation = Span;
 
 #[cfg(feature = "log-bridge")]
 pub mod log_bridge;
@@ -317,6 +334,13 @@ macro_rules! span {
         $crate::__span!([$attributes] $crate; [$crate::schema::log_kind::SPAN_START]; $($input)*)
     };
     ($($input:tt)*) => { $crate::__span!($crate; [$crate::schema::log_kind::SPAN_START]; $($input)*) };
+}
+
+/// Start an [`Operation`] to store and enter as needed. This is the same
+/// recording and lifetime as [`span!`], including its attribute syntax.
+#[macro_export]
+macro_rules! operation {
+    ($($input:tt)*) => { $crate::span!($($input)*) };
 }
 
 /// Capture one error occurrence and return the supplied tuple variant. The
@@ -716,8 +740,7 @@ pub mod __private {
         if super::CURRENT.is_set() {
             return super::CURRENT.with(|dispatch| dispatch(statement, stack, arguments));
         }
-        #[cfg(feature = "otap")]
-        if let Some(output) = crate::otap::process_output() {
+        if let Some(output) = crate::process::process_output() {
             return output.write(statement, stack, arguments);
         }
         if STDOUT_START.get().is_none() {

@@ -696,6 +696,85 @@ fn compile(input: &Input, capture: Capture) -> syn::Result<Compiled> {
     })
 }
 
+struct Associations {
+    snapshot: Tokens,
+    fallible: bool,
+}
+
+impl Parse for Associations {
+    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
+        let entries = Punctuated::<Expr, Token![,]>::parse_terminated(input)?;
+        let mut bindings = Vec::new();
+        let mut fallible = false;
+        for entry in entries {
+            if let Expr::Assign(assignment) = entry {
+                let Expr::Path(attribute) = *assignment.left else {
+                    return Err(syn::Error::new_spanned(
+                        assignment.left,
+                        "expected an attribute path",
+                    ));
+                };
+                let value = assignment.right;
+                bindings.push(quote!((#attribute).context(#value)?));
+                fallible = true;
+            } else {
+                bindings.push(quote!(#entry));
+            }
+        }
+        let Some((first, rest)) = bindings.split_first() else {
+            return Err(input.error("expected a prepared association or attribute = value"));
+        };
+        // Resolve through the binding itself so renamed SDK dependencies work too.
+        let cx = Ident::new("__sprintr_context", Span::mixed_site());
+        let snapshot = if rest.is_empty() {
+            quote!((#first).snapshot())
+        } else {
+            quote!({
+                let mut #cx = (#first).snapshot();
+                #(#cx.insert((#rest).clone());)*
+                #cx
+            })
+        };
+        Ok(Self { snapshot, fallible })
+    }
+}
+
+/// Capture the current context plus one or more entity associations.
+/// `with!(binding)` accepts a prepared `EntityContext`. With any
+/// `attribute = value` entries the result is `std::io::Result<Context>`.
+/// This does not enter the snapshot or emit an event.
+#[proc_macro]
+pub fn with(input: TokenStream) -> TokenStream {
+    let Associations { snapshot, fallible } = parse_macro_input!(input as Associations);
+    if fallible {
+        quote!((|| -> ::std::io::Result<_> { ::std::result::Result::Ok(#snapshot) })()).into()
+    } else {
+        snapshot.into()
+    }
+}
+
+/// Run a function or method inside the supplied entity associations.
+/// Async functions capture the context on first poll and restore it on
+/// every yield. `attribute = value` bindings propagate setup errors with `?`.
+#[proc_macro_attribute]
+pub fn with_context(args: TokenStream, item: TokenStream) -> TokenStream {
+    let Associations { snapshot, .. } = parse_macro_input!(args as Associations);
+    let mut function = parse_macro_input!(item as syn::ItemFn);
+    if let Some(token) = function.sig.constness {
+        return syn::Error::new_spanned(token, "a context scope requires a non-const function")
+            .into_compile_error()
+            .into();
+    }
+    let body = &function.block;
+    let scoped = if function.sig.asyncness.is_some() {
+        quote!((#snapshot).scope(async move #body).await)
+    } else {
+        quote!((#snapshot).in_scope(|| #body))
+    };
+    *function.block = syn::parse_quote!({ #scoped });
+    quote!(#function).into()
+}
+
 struct EventInput(Option<Expr>, Input);
 impl Parse for EventInput {
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {

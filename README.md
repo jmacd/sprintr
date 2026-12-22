@@ -5,7 +5,10 @@ and in-log references. **Production-quality producer performance is a core
 requirement of the experiment**, not an optimization postponed until later.
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the design and planned entity model.
 
-The current milestone is a standalone JSON Lines logger and plain-text reader.
+**Legible** is Sprintr's native JSON Lines form. Each line is a JSON
+object that can be embedded directly in another log format. Preserve the
+stream order so readers can resolve earlier definitions. It uses Sprintr's
+own schema, independently of OpenTelemetry.
 It pre-encodes statement templates and statically declared string attributes.
 `info!`, `warn!`, and `error!` attach named levels to those static templates.
 Call `start()` explicitly at application startup. Ordinary logging returns `()`;
@@ -216,6 +219,24 @@ returned handle's `finish()` to flush and report rejected records. For local
 Parquet output, the `recording` feature exposes `recording::create_tables` and
 `recording::write_partition`; publish the staging directory after `finish()`.
 
+For a single process recording across threads, call `recording::start_pipeline`
+with the staging directory, execution GUID, scope name, batch row and byte
+limits and per-record byte limit. Each thread encodes independently and copies
+each accepted event into reusable owned storage before the logging call
+returns. Admission uses a bounded `flume` channel (4,096 events and one
+batch's payload budget). For debugging, the emitting thread waits when
+either limit is reached. This can slow the application, including an async
+worker. An event larger than the entire payload budget fails immediately.
+If the consumer exits, blocked producers wake and the recording reports
+the failure at `finish()`.
+
+One consumer builds native OTAP batches with a scope per emitting thread.
+It seals on row or byte limits, after 200 ms, or at shutdown. The DFE
+Parquet exporter's writer manager appends these batches to four files per
+partition until rotation or close. No batch processor is involved. Stop
+producers and wait for `finish()` before publishing. A write failure or
+30-second drain timeout leaves the recording unpublished by the caller.
+
 ### Browse a recording larger than the query memory budget
 
 `sprintr-serve` opens **closed, partitioned Parquet** on the local machine.
@@ -381,12 +402,11 @@ Send `wire/batch-0000000000000000.otap` from the generated directory with
 `"$bin/examples/send" FILE`. Stop DFE gracefully, then point `sprintr-serve`
 at its `parquet/`. A receiver acknowledgement is not proof of persistence.
 
-The pinned exporter offsets top-level record and attribute IDs but not
-nested resource/scope IDs when it combines successive batches in one
-partition. The reader rejects orphaned resource/scope IDs rather than
-displaying incorrect process or thread attribution. For large recordings
-use the bounded generator's independent partitions; the single-batch wire
-example is not a fix for the upstream issue.
+`tools/otel-arrow` temporarily pins [the Parquet ID fix on the fork](https://github.com/jmacd/otel-arrow/commit/d9fd366f2eb5d8d812eddb65bb710b36c1b19615).
+When appending multiple batches to one partition, the exporter must remap
+nested resource and scope IDs along with the attribute parent IDs. The
+reader rejects orphaned attributes rather than guessing process or thread
+identity.
 
 ### Measure span duration from logs
 
@@ -570,12 +590,9 @@ decode CBOR or prejoin rows outside DataFusion.
 
 To exercise separate OTLP batches rather than one combined request, export
 `spans server.jsonl` and `spans client.jsonl` individually and POST each to
-one fresh DFE run. **Known limitation at the pinned DFE revision:** all four
-native links resolve, but the second batch's spans retain the first batch's
-nested resource/scope IDs while the corresponding attribute parent IDs are
-renumbered. The verifier rejects this incorrect attribution. Use the combined
-request above for the working demonstration; do not treat split-batch resource
-or thread attribution as reliable until the exporter remaps both sides.
+one fresh DFE run. Check the second batch's resource and scope attribution
+as well as its native links. Older exporters could preserve all four links
+while assigning the second batch to the first batch's process or thread.
 
 ### Open the static record browser
 
@@ -693,7 +710,7 @@ removed rather than maintained as a second implementation.
 
 ## Performance
 
-`info!` uses compile-time-encoded statement templates and a stack array of borrowed
+The JSON writer's `info!` uses compile-time-encoded statement templates and a stack array of borrowed
 arguments. It writes directly into reusable heap or fixed stack storage,
 without constructing an owned message or reparsing the format on the producer
 path. Successful steady-state recording makes zero library heap allocations
@@ -708,6 +725,63 @@ repeated use. JSON versus binary encoding is secondary to
 preserving direct encoding, reuse, and low per-event overhead. Allocation
 counts, throughput, latency, contention, and retained memory all matter.
 The current allocation assertions do not establish production readiness.
+
+### Direct OTAP producer baseline
+
+On a performance host with `tools/otel-arrow` initialized, run the two
+optimized binaries separately so the allocation counter stays out of timing:
+
+```sh
+manifest=crates/sprintr-otap/Cargo.toml
+cargo bench --locked --manifest-path "$manifest" --bench producer
+cargo bench --locked --manifest-path "$manifest" --bench producer_allocations
+```
+
+Each CSV compares three stages of the same workload on one thread:
+
+| Stage | What one measurement includes |
+| --- | --- |
+| `arrow` | Hand-written DFE builder appends replaying already staged values. The fixture checks both `LOGS` and `LOG_ATTRS` against `BatchSink`, including timestamps, IDs, stacks and reference maps. |
+| `sdk` | Capture and staging through a scoped OTAP logger into a counting sink. |
+| `sdk+arrow` | The same statements through `BatchSink`, including Arrow buffer growth. |
+
+Each batch has 256 calls. A call emits fixed text, changing scalars, a
+record reference, a published entity reference, or a statement in a
+prepared context. The `Span` case creates, enters and closes a fresh span
+per call (start, member and end: 768 rows). Startup, publication of the
+shared file, binding, callsite warmup and batch sealing are outside the
+measurement. Extra batches and missing rows fail the run.
+
+Timing reports percentiles of **101 batch means** in ns/call, not individual
+event latencies. Allocation counts and bytes are totals for one batch.
+Compare `sdk` with stack capture off and at the platform default. The
+`arrow` replay includes appending the captured stack but skips unwinding,
+clock reads, ID generation and CBOR encoding. Treat it as an append-only
+baseline. The process-wide writer, contention and Parquet output need
+separate measurements.
+
+For application comparisons, the `recording-bench` feature adds discard
+sinks under `sprintr_otap::recording::benchmark`. `copy_sink()` copies each
+staged event into one reusable buffer on the producer. `queue_sink(limit)`
+uses the pipeline's actual bounded channel with a draining worker that
+recycles buffers without building Arrow batches. Finish the process logger
+before stopping the clock. Compare each sink with and without caller stacks
+to separate that optional cost from the cost of transferring events.
+
+For a focused local check of queue pressure, use the development profile:
+
+```sh
+cargo bench --locked --manifest-path crates/sprintr-otap/Cargo.toml \
+  --profile dev --features recording-bench --bench pressure -j 2
+```
+
+One or four producers offer 65,536 events with stacks disabled. The
+consumer either runs throughout or starts draining when a producer
+encounters a full queue.
+The two stalls exercise the 4,096-row limit and a 64 KiB payload limit
+separately. Each case must admit all 65,536 events, drain those plus the
+startup announcement, return the reservation count to zero and finish
+successfully. Use release builds for timing comparisons.
 
 ## Schema tooling
 

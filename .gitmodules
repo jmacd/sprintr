@@ -3,7 +3,7 @@
 	url = https://github.com/jmacd/weaver.git
 [submodule "tools/otel-arrow"]
 	path = tools/otel-arrow
-	url = https://github.com/open-telemetry/otel-arrow.git
+	url = https://github.com/jmacd/otel-arrow.git
 [submodule "tools/watertown"]
 	path = tools/watertown
 	url = https://github.com/jmacd/watertown.git

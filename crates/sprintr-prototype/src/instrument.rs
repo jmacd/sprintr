@@ -21,6 +21,12 @@ impl Activate for Span {
         self.in_scope(f)
     }
 }
+impl private::Sealed for &Span {}
+impl Activate for &Span {
+    fn activate<R>(&self, f: impl FnOnce() -> R) -> R {
+        self.in_scope(f)
+    }
+}
 impl private::Sealed for SpanOwner {}
 impl Activate for SpanOwner {
     fn activate<R>(&self, f: impl FnOnce() -> R) -> R {
@@ -44,6 +50,7 @@ impl Activate for crate::Context {
 
 /// Scope every poll and cancellation to a span, context snapshot or role binding. Passing a
 /// `Span` carries its captured context; `SpanOwner` uses the worker's baggage.
+/// Borrow a `Span` or `Operation` to leave its lifetime with the caller.
 pub trait Instrument: Future + Sized {
     fn instrument<O: Activate>(self, owner: O) -> Instrumented<Self, O> {
         Instrumented {

@@ -2,7 +2,7 @@
 
 use super::super::{Bind, Recording, Selection, invalid, text};
 use serde_json::{Value, json};
-use sprintr_prototype::GlobalEntityRef;
+use sprintr_prototype::GlobalEntityAddress;
 use std::io;
 
 const LANES: usize = 3;
@@ -343,7 +343,7 @@ impl Recording {
             if entity["target"].is_null() {
                 let origin = text(entity, "origin")?.parse().map_err(io::Error::other)?;
                 let key = text(entity, "entity_key")?.to_owned();
-                entity["target"] = json!(GlobalEntityRef { origin, key }.to_string());
+                entity["target"] = json!(GlobalEntityAddress { origin, key }.to_string());
             }
         }
         summary["statements"] = Value::Array(statements);

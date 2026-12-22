@@ -206,7 +206,7 @@ impl Recording {
                 .target
                 .as_deref()
                 .unwrap_or("")
-                .parse::<sprintr_prototype::GlobalEntityRef>()
+                .parse::<sprintr_prototype::GlobalEntityAddress>()
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
             args.push(target.to_string().into());
         }

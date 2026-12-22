@@ -5,7 +5,7 @@
 use crate::{
     CURRENT, EventArgs, EventKind, RecordAddress, Statement, StatementTemplate, Value, announce,
     buffer::{HeapBuffer, RecordBuffer},
-    context,
+    context::{self, ContextDefinition},
     entity::with_record,
     runtime::runtime,
     startup_result,
@@ -26,18 +26,14 @@ pub const CONTEXT_NAMESPACE: &str = "context";
 pub use sprintr_message::{OTAP_ARG_PREFIX, otap_arg_key};
 
 mod process;
-pub(crate) use process::process_output;
-pub use process::{ProcessRecording, is_writing};
+pub use crate::{ProcessRecording, in_recorder, is_writing};
+#[cfg(feature = "recording-bench")]
+pub use process::profile;
 
 #[derive(Serialize)]
 struct Reference<'a, T: ?Sized> {
     #[serde(rename = "$ref")]
     target: &'a T,
-}
-
-pub(crate) fn encode_role(name: &str, target: &str) -> io::Result<(String, Vec<u8>)> {
-    let value = serde_cbor::to_vec(&Reference { target }).map_err(io::Error::other)?;
-    Ok((format!("{CONTEXT_NAMESPACE}.{name}"), value))
 }
 
 /// One OTAP map-valued attribute per definition. Keys and CBOR values share
@@ -46,9 +42,16 @@ pub(crate) fn encode_role(name: &str, target: &str) -> io::Result<(String, Vec<u
 pub struct DefinitionAttrs<'a> {
     bytes: &'a [u8],
     lengths: &'a [(usize, usize)],
+    catalog_len: usize,
 }
 
 impl<'a> DefinitionAttrs<'a> {
+    /// Leading schema, thread and statement definitions can be coalesced by
+    /// key within this output. All later definitions belong to this record.
+    pub fn catalog_len(self) -> usize {
+        self.catalog_len
+    }
+
     pub fn iter(self) -> impl ExactSizeIterator<Item = (&'a str, &'a [u8])> {
         let mut bytes = self.bytes;
         self.lengths.iter().map(move |&(k, v)| {
@@ -67,8 +70,8 @@ impl<'a> DefinitionAttrs<'a> {
     }
 }
 
-/// A positional OTAP AnyValue. Strings borrow the argument; reference maps
-/// borrow the logger's bounded CBOR staging buffer.
+/// A positional OTAP AnyValue. Reference maps borrow the published handle
+/// or the logger's CBOR staging buffer.
 #[derive(Clone, Copy, Debug)]
 pub enum Scalar<'a> {
     String(&'a str),
@@ -104,8 +107,8 @@ pub struct ScalarArgs<'a> {
 }
 
 impl<'a> ScalarArgs<'a> {
-    /// Append only maps to scratch, returning its preceding stack/definitions
-    /// separately. No per-occurrence allocation for ordinary scalar arguments.
+    /// Stage record addresses in scratch. Published entity maps are already
+    /// encoded, but still count against the same record budget.
     fn stage(
         keys: &'static [&'static str],
         values: &'a [Value<'a>],
@@ -121,30 +124,23 @@ impl<'a> ScalarArgs<'a> {
         }
         map_lengths.clear();
         let start = scratch.as_slice().len();
+        let mut remaining = scratch.remaining();
         let mut bytes = 0usize;
         for (&key, &value) in keys.iter().zip(values) {
-            let offset = scratch.as_slice().len();
             let scalar = match value {
                 Value::GlobalRecord(role, target) => {
                     if let Some(role) = role {
                         role.check_relation(record_relation)?;
                     }
+                    let offset = scratch.as_slice().len();
                     encode(scratch, &Reference { target })?;
-                    Scalar::Kvlist(&scratch.as_slice()[offset..])
+                    let map = &scratch.as_slice()[offset..];
+                    map_lengths.push(map.len());
+                    Scalar::Kvlist(map)
                 }
                 Value::GlobalEntity(role, target) => {
                     role.check_published(target)?;
-                    // Reject oversize external keys before allocating their escaped spelling.
-                    if target.key.len() > scratch.remaining() {
-                        return Err(io::ErrorKind::StorageFull.into());
-                    }
-                    encode(
-                        scratch,
-                        &Reference {
-                            target: &target.to_string(),
-                        },
-                    )?;
-                    Scalar::Kvlist(&scratch.as_slice()[offset..])
+                    Scalar::Kvlist(target.otap())
                 }
                 other => Scalar::try_from(other)?,
             };
@@ -152,7 +148,9 @@ impl<'a> ScalarArgs<'a> {
                 Scalar::String(s) => s.len(),
                 Scalar::Int(_) => size_of::<i64>(),
                 Scalar::Kvlist(map) => {
-                    map_lengths.push(map.len());
+                    remaining = remaining
+                        .checked_sub(map.len())
+                        .ok_or(io::ErrorKind::StorageFull)?;
                     map.len()
                 }
             };
@@ -177,25 +175,28 @@ impl<'a> ScalarArgs<'a> {
         self.keys
             .iter()
             .copied()
-            .zip(self.values.iter().map(move |&v| {
-                if matches!(v, Value::GlobalRecord(..) | Value::GlobalEntity(..)) {
+            .zip(self.values.iter().map(move |&v| match v {
+                Value::GlobalEntity(_, target) => Scalar::Kvlist(target.otap()),
+                Value::GlobalRecord(..) => {
                     let (map, tail) = maps.split_at(*lengths.next().expect("staged reference"));
                     maps = tail;
                     Scalar::Kvlist(map)
-                } else {
-                    Scalar::try_from(v).expect("validated immutable args")
                 }
+                _ => Scalar::try_from(v).expect("validated immutable args"),
             }))
     }
 }
 
-/// Typed role bindings to already-published entities, pre-encoded when bound.
+/// Typed role keys paired with the reference maps prepared at publication.
 #[derive(Clone, Copy)]
 pub struct ContextAttrs<'a>(&'a [crate::EntityContext]);
 
 impl<'a> ContextAttrs<'a> {
     fn new(entries: &'a [crate::EntityContext]) -> io::Result<Self> {
-        if entries.iter().any(|e| e.data().otap.is_none()) {
+        if entries
+            .iter()
+            .any(|e| !matches!(e.data().definition, ContextDefinition::External { .. }))
+        {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "OTAP context requires an exported entity definition reference",
@@ -206,8 +207,14 @@ impl<'a> ContextAttrs<'a> {
 
     pub fn iter(self) -> impl ExactSizeIterator<Item = (&'a str, &'a [u8])> {
         self.0.iter().map(|e| {
-            let (key, value) = e.data().otap.as_ref().expect("validated role");
-            (key.as_str(), value.as_slice())
+            let ContextDefinition::External {
+                reference,
+                otap_key,
+            } = &e.data().definition
+            else {
+                unreachable!("validated external role")
+            };
+            (otap_key.as_str(), reference.otap())
         })
     }
 }
@@ -256,6 +263,12 @@ pub trait Sink {
     fn flush(&mut self) -> io::Result<()>;
 }
 
+/// A sink that can admit independent producers concurrently. Each producer
+/// sends its own first-use schema and statement definitions. Flush is exclusive.
+pub trait ConcurrentSink: Sink + Send + Sync {
+    fn accept_shared(&self, row: LogRow<'_>) -> io::Result<()>;
+}
+
 pub(crate) struct Layout {
     template: StatementTemplate,
     key: String,
@@ -290,12 +303,16 @@ impl Layout {
 #[must_use = "start the logger and flush it before dropping it"]
 pub struct Logger<S: Sink> {
     sink: S,
+    encoder: Encoder,
+    startup: Option<io::Result<()>>,
+}
+
+struct Encoder {
     scratch: HeapBuffer,
     max_record_bytes: NonZeroUsize,
     def_lengths: Vec<(usize, usize)>,
     map_lengths: Vec<usize>,
     accepted: Accepted,
-    startup: Option<io::Result<()>>,
 }
 
 impl<S: Sink> Drop for Logger<S> {
@@ -310,14 +327,7 @@ impl<S: Sink> Logger<S> {
     pub fn new(sink: S, max_record_bytes: NonZeroUsize) -> Self {
         Self {
             sink,
-            scratch: HeapBuffer::with_capacity_and_limit(
-                2048.min(max_record_bytes.get()),
-                max_record_bytes.get(),
-            ),
-            accepted: Accepted::default(),
-            def_lengths: Vec::new(),
-            map_lengths: Vec::new(),
-            max_record_bytes,
+            encoder: Encoder::new(max_record_bytes),
             startup: None,
         }
     }
@@ -360,7 +370,33 @@ impl<S: Sink> Logger<S> {
         stack: &[u64],
         args: EventArgs<'_>,
     ) -> io::Result<RecordAddress> {
-        context::with_current(|cx| self.write_scoped(cx, stmt, stack, args))
+        self.encoder
+            .write(stmt, stack, args, |row| self.sink.accept(row))
+    }
+}
+
+impl Encoder {
+    fn new(max_record_bytes: NonZeroUsize) -> Self {
+        Self {
+            scratch: HeapBuffer::with_capacity_and_limit(
+                2048.min(max_record_bytes.get()),
+                max_record_bytes.get(),
+            ),
+            accepted: Accepted::default(),
+            def_lengths: Vec::new(),
+            map_lengths: Vec::new(),
+            max_record_bytes,
+        }
+    }
+
+    fn write(
+        &mut self,
+        stmt: &Statement,
+        stack: &[u64],
+        args: EventArgs<'_>,
+        accept: impl FnOnce(LogRow<'_>) -> io::Result<()>,
+    ) -> io::Result<RecordAddress> {
+        context::with_current(|cx| self.write_scoped(cx, stmt, stack, args, accept))
     }
 
     fn write_scoped(
@@ -369,6 +405,7 @@ impl<S: Sink> Logger<S> {
         stmt: &Statement,
         stack: &[u64],
         args: EventArgs<'_>,
+        accept: impl FnOnce(LogRow<'_>) -> io::Result<()>,
     ) -> io::Result<RecordAddress> {
         let roles = ContextAttrs::new(cx.entries())?;
         let span = match args.kind {
@@ -465,6 +502,7 @@ impl<S: Sink> Logger<S> {
                     &plan.template,
                 )?;
             }
+            let catalog_len = self.def_lengths.len();
             if let EventKind::Definition(e) = args.kind {
                 let body: serde_json::Value =
                     serde_json::from_str(e.encoded_body()).map_err(crate::json_error)?;
@@ -512,6 +550,7 @@ impl<S: Sink> Logger<S> {
                 defs: DefinitionAttrs {
                     bytes: &bytes[stack_end..],
                     lengths: &self.def_lengths,
+                    catalog_len,
                 },
             };
             if row.payload_bytes() > self.max_record_bytes.get() {
@@ -520,7 +559,7 @@ impl<S: Sink> Logger<S> {
                     "record exceeds OTAP record payload budget",
                 ));
             }
-            self.sink.accept(row)?;
+            accept(row)?;
             if first {
                 self.accepted.statements.insert(stmt.id);
             }
@@ -583,15 +622,17 @@ mod tests {
         assert!(ScalarArgs::stage(keys, &values, 0, &mut short, &mut lengths).is_err());
     }
 
+    /// Scenario: a published symbol bundle is mentioned both directly and in context.
+    /// Guarantees: both borrow the same map, charged in full even beside staged fields.
     #[test]
     fn published_entity_maps_share_the_limit_with_prior_fields() {
-        let target = crate::GlobalEntityRef {
-            origin: crate::GlobalRecordRef {
+        let target = crate::GlobalEntityRef::new(
+            crate::GlobalRecordRef {
                 guid: 17u128.try_into().unwrap(),
                 record: RecordAddress::new(9, 3).unwrap(),
             },
-            key: "log.symbol_bundle:1".into(),
-        };
+            "log.symbol_bundle:~/#%".into(),
+        );
         let values = [Value::GlobalEntity(
             &crate::schema::recorded_symbols,
             &target,
@@ -609,6 +650,41 @@ mod tests {
             ScalarArgs::stage(&["args.0"], &values, 0, &mut scratch, &mut lengths).unwrap();
         assert_eq!(prefix, b"a");
         assert_eq!(args.bytes, "args.0".len() + map.len());
-        assert!(matches!(args.iter().next(),Some(("args.0",Scalar::Kvlist(bytes))) if bytes==map));
+        let Some(("args.0", Scalar::Kvlist(bytes))) = args.iter().next() else {
+            panic!("missing published reference");
+        };
+        assert_eq!(bytes, map);
+        assert!(std::ptr::eq(bytes, target.otap()));
+        let binding = crate::schema::recorded_symbols.context(&target).unwrap();
+        let roles = ContextAttrs::new(std::slice::from_ref(&binding)).unwrap();
+        assert!(std::ptr::eq(bytes, roles.iter().next().unwrap().1));
+    }
+
+    /// Scenario: a statement interleaves published entities with raw record addresses.
+    /// Guarantees: each map counts toward the limit and retains its position.
+    #[test]
+    fn borrowed_and_staged_maps_share_one_budget() {
+        let origin = crate::GlobalRecordRef {
+            guid: 17u128.try_into().unwrap(),
+            record: RecordAddress::new(9, 3).unwrap(),
+        };
+        let target = crate::GlobalEntityRef::new(origin, "log.symbol_bundle:1".into());
+        let entity = Value::GlobalEntity(&crate::schema::recorded_symbols, &target);
+        let values = [entity, Value::GlobalRecord(None, &origin), entity];
+        let record = serde_cbor::to_vec(&Reference { target: &origin }).unwrap();
+        let total = target.otap().len() * 2 + record.len();
+        let keys = &["args.0", "args.1", "args.2"];
+        let mut lengths = Vec::new();
+        let mut short = HeapBuffer::with_capacity_and_limit(0, total - 1);
+        assert!(ScalarArgs::stage(keys, &values, 0, &mut short, &mut lengths).is_err());
+        let mut scratch = HeapBuffer::with_capacity_and_limit(0, total);
+        let (args, _) = ScalarArgs::stage(keys, &values, 0, &mut scratch, &mut lengths).unwrap();
+        assert_eq!(
+            args.bytes,
+            total + keys.iter().map(|k| k.len()).sum::<usize>()
+        );
+        for ((_, value), expected) in args.iter().zip([target.otap(), &record, target.otap()]) {
+            assert!(matches!(value, Scalar::Kvlist(bytes) if bytes == expected));
+        }
     }
 }

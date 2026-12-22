@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use super::{Bind, GlobalEntityRef, PAGE, Recording, Selection, invalid};
+use super::{Bind, GlobalEntityAddress, PAGE, Recording, Selection, invalid};
 use serde_json::{Value, json};
 use std::io;
 
@@ -9,7 +9,7 @@ impl Recording {
         let mut subject_label = Value::Null;
         if let Some(target) = q.subject.filter(|s| s.contains("/defs/")) {
             let entity = target
-                .parse::<GlobalEntityRef>()
+                .parse::<GlobalEntityAddress>()
                 .map_err(|_| invalid("invalid entity target"))?;
             let names = self
                 .rows(

@@ -24,12 +24,46 @@ use std::{
 
 use schema::KEYS;
 type Attributes = StrKeysAttributesRecordBatchBuilder<u16, KnownKeyArrayBuilder<{ KEYS.len() }>>;
+
+struct Header {
+    thread: i64,
+    sequence: i64,
+    timestamp_ns: i64,
+    statement: i64,
+    severity: Option<Severity>,
+    span: Option<(sprintr_prototype::OtelSpanIds, u8)>,
+}
+
+impl Header {
+    fn from_row(row: &LogRow<'_>) -> io::Result<Self> {
+        Ok(Self {
+            thread: i64::try_from(row.address.thread()).map_err(io::Error::other)?,
+            sequence: i64::try_from(row.address.sequence()).map_err(io::Error::other)?,
+            timestamp_ns: row.timestamp_ns,
+            statement: row.statement,
+            severity: row.severity,
+            span: row.span,
+        })
+    }
+}
+
+fn fields<'a>(row: &LogRow<'a>) -> impl Iterator<Item = (&'a str, Scalar<'a>)> + use<'a> {
+    row.args
+        .iter()
+        .map(|(key, value)| (key as &'a str, value))
+        .chain(
+            row.defs
+                .iter()
+                .chain(row.context.iter())
+                .map(|(k, v)| (k, Scalar::Kvlist(v))),
+        )
+}
+
 struct Columns {
     logs: LogsRecordBatchBuilder,
     attrs: Attributes,
     rows: u16,
     payload_bytes: usize,
-    thread: i64,
 }
 
 impl Columns {
@@ -39,11 +73,18 @@ impl Columns {
             attrs: Attributes::new_with_known_keys(&KEYS),
             rows: 0,
             payload_bytes: 0,
-            thread: 0,
         }
     }
 
-    fn append(&mut self, row: LogRow<'_>, seq: i64, scope: &str) {
+    fn append<'a>(
+        &mut self,
+        row: &Header,
+        scope: &str,
+        scope_id: u16,
+        stack_bytes: &[u8],
+        count: usize,
+        fields: impl Iterator<Item = (&'a str, Scalar<'a>)>,
+    ) {
         let [record, statement, stack] = KnownKey::slots();
         let id = self.rows;
         self.logs.append_id(Some(id));
@@ -71,7 +112,7 @@ impl Columns {
         self.logs.body.append_null();
         self.logs.resource.append_id(Some(0));
         self.logs.resource.append_dropped_attributes_count(0);
-        self.logs.scope.append_id(Some(0));
+        self.logs.scope.append_id(Some(scope_id));
         self.logs.scope.append_name(Some(scope.as_bytes()));
         self.logs.scope.append_dropped_attributes_count(0);
         let severity = row.severity.map(|s| match s {
@@ -84,17 +125,14 @@ impl Columns {
         self.logs.append_severity_number(severity.map(|s| s.0));
         self.logs
             .append_severity_text(severity.map(|s| s.1.as_bytes()));
-        self.attrs.append_parent_id_n(
-            &id,
-            KEYS.len() + row.args.iter().len() + row.defs.iter().len() + row.context.iter().len(),
-        );
+        self.attrs.append_parent_id_n(&id, KEYS.len() + count);
         self.attrs.append_known_key(record);
-        self.attrs.any_values_builder.append_int(seq);
+        self.attrs.any_values_builder.append_int(row.sequence);
         self.attrs.append_known_key(statement);
         self.attrs.any_values_builder.append_int(row.statement);
         self.attrs.append_known_key(stack);
-        self.attrs.any_values_builder.append_slice(row.stack);
-        for (key, value) in row.args.iter() {
+        self.attrs.any_values_builder.append_slice(stack_bytes);
+        for (key, value) in fields {
             self.attrs.append_key(key);
             match value {
                 Scalar::String(s) => self.attrs.any_values_builder.append_str(s.as_bytes()),
@@ -102,22 +140,20 @@ impl Columns {
                 Scalar::Kvlist(map) => self.attrs.any_values_builder.append_map(map),
             }
         }
-        for (key, value) in row.defs.iter().chain(row.context.iter()) {
-            self.attrs.append_key(key);
-            self.attrs.any_values_builder.append_map(value);
-        }
         self.rows += 1;
     }
 
-    fn seal(&mut self, guid: &str) -> io::Result<Logs> {
+    fn seal(&mut self, guid: &str, threads: &[i64]) -> io::Result<Logs> {
         let mut resource = StrKeysAttributesRecordBatchBuilder::<u16>::new();
         resource.append_parent_id(&0);
         resource.append_key(schema::RESOURCE.0);
         resource.any_values_builder.append_str(guid.as_bytes());
         let mut scope = StrKeysAttributesRecordBatchBuilder::<u16>::new();
-        scope.append_parent_id(&0);
-        scope.append_key(schema::SCOPE.0);
-        scope.any_values_builder.append_int(self.thread);
+        for (id, &thread) in threads.iter().enumerate() {
+            scope.append_parent_id(&u16::try_from(id).map_err(io::Error::other)?);
+            scope.append_key(schema::SCOPE.0);
+            scope.any_values_builder.append_int(thread);
+        }
         let mut batch = Logs::new();
         for (ty, rb) in [
             (Payload::Logs, self.logs.finish()),
@@ -132,8 +168,9 @@ impl Columns {
                 )
                 .map_err(io::Error::other)?;
         }
-        self.rows = 0;
-        self.payload_bytes = 0;
+        // The pinned adaptive builders retain all-null prefixes across finish().
+        // A span first seen in the next batch must start its ID columns at row zero.
+        *self = Self::new();
         Ok(batch)
     }
 }
@@ -146,6 +183,7 @@ pub struct BatchSink<F> {
     scope: String,
     max_rows: NonZeroU16,
     max_payload_bytes: NonZeroUsize,
+    thread: i64,
     columns: Columns,
     sealed: Option<Logs>,
     seal_failure: Option<String>,
@@ -173,6 +211,7 @@ impl<F: FnMut(&Logs) -> io::Result<()>> BatchSink<F> {
             scope,
             max_rows,
             max_payload_bytes,
+            thread: 0,
             columns: Columns::new(),
             sealed: None,
             seal_failure: None,
@@ -190,19 +229,19 @@ impl<F: FnMut(&Logs) -> io::Result<()>> Sink for BatchSink<F> {
                 "record exceeds OTAP batch payload budget",
             ));
         }
-        let signed = |n| i64::try_from(n).map_err(io::Error::other);
-        let seq = signed(row.address.sequence())?;
-        let thread = signed(row.address.thread())?;
+        let header = Header::from_row(&row)?;
         if self.sealed.is_some()
             || self.seal_failure.is_some()
             || self.columns.rows == self.max_rows.get()
-            || (self.columns.rows != 0 && self.columns.thread != thread)
+            || (self.columns.rows != 0 && self.thread != header.thread)
             || self.columns.payload_bytes > self.max_payload_bytes.get() - bytes
         {
             self.flush()?;
         }
-        self.columns.thread = thread;
-        self.columns.append(row, seq, &self.scope);
+        self.thread = header.thread;
+        let count = row.args.iter().len() + row.defs.iter().len() + row.context.iter().len();
+        self.columns
+            .append(&header, &self.scope, 0, row.stack, count, fields(&row));
         self.columns.payload_bytes += bytes;
         Ok(())
     }
@@ -214,7 +253,7 @@ impl<F: FnMut(&Logs) -> io::Result<()>> Sink for BatchSink<F> {
         if self.sealed.is_none() && self.columns.rows != 0 {
             self.sealed = Some(
                 self.columns
-                    .seal(&self.guid)
+                    .seal(&self.guid, &[self.thread])
                     .inspect_err(|e| self.seal_failure = Some(e.to_string()))?,
             );
         }
@@ -249,6 +288,9 @@ mod tests {
         context!("accepted {n:x}")
     }
 
+    /// Scenario: startup, a span and its references each occupy their own batch.
+    /// Guarantees: span columns start at row zero and both kinds of reference
+    /// decode as single-entry maps after rollover.
     #[test]
     fn qualified_refs_are_one_entry_kvlists_not_strings() {
         let guid = 17u128.try_into().unwrap();

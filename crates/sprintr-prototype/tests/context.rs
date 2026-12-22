@@ -3,8 +3,10 @@
 mod common;
 
 use serde_json::json;
+use sprintr_prototype as sprintr;
+use sprintr_prototype::prelude::with;
 use sprintr_prototype::{
-    Context, ContextEntity, Logger, Renderer, attributes, context, entities, info,
+    Context, ContextEntity, EntityContext, Logger, Renderer, attributes, context, entities, info,
 };
 
 entities! {
@@ -31,6 +33,113 @@ attributes! {
 
 fn emit() {
     info!("ready");
+}
+
+/// Scenario: a request captures inherited associations and rebinds its session.
+/// Guarantees: both syntaxes isolate changes, emit no setup event and report
+/// invalid associations before running the function body.
+#[test]
+fn prepared_and_declared_associations_share_a_snapshot() {
+    #[sprintr::with(binding, active = login)]
+    fn serve<'a>(
+        binding: &EntityContext,
+        login: impl Into<ContextEntity<'a>>,
+    ) -> std::io::Result<u32> {
+        emit();
+        Ok(42)
+    }
+
+    let a = session.new(json!({"name":"A"})).unwrap();
+    let b = session.new(json!({"name":"B"})).unwrap();
+    let outer = active.context(&a).unwrap();
+    let ancestor = parent.context(&a).unwrap();
+    let snapshot = with!(outer, env = &environment::PROD).unwrap();
+    let mut logger = common::started_logger();
+    logger.with_default(|| {
+        snapshot.in_scope(|| {
+            assert_eq!(serve(&ancestor, &b).unwrap(), 42);
+            emit();
+            assert!(with!(active = &b, env = &a).is_err());
+            assert!(serve(&ancestor, &environment::PROD).is_err());
+        });
+        with!(outer, ancestor).in_scope(emit);
+        emit();
+    });
+    let events = common::records(&logger.into_inner());
+    assert_eq!(events.len(), 4);
+    let key = &events[1].context["request.session"].entity;
+    assert_eq!(&events[0].context["request.parent"].entity, key);
+    assert_ne!(&events[0].context["request.session"].entity, key);
+    assert_eq!(
+        events[0].context["deployment.env"],
+        events[1].context["deployment.env"]
+    );
+    assert!(!events[1].context.contains_key("request.parent"));
+    assert_eq!(events[2].context.len(), 2);
+    assert!(events[3].context.is_empty());
+}
+
+/// Scenario: sibling futures are polled in turn; the first completes while
+/// the second is suspended, then the second is cancelled.
+/// Guarantees: polls and cleanup see only their own session and the caller's
+/// context is restored between polls, without an executor.
+#[test]
+fn interleaved_scopes_are_future_local() {
+    use std::task::{Context as TaskContext, Poll, Waker};
+
+    struct Cleanup;
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            emit();
+        }
+    }
+    async fn work() {
+        let _cleanup = Cleanup;
+        let mut first = true;
+        std::future::poll_fn(|_| {
+            emit();
+            if std::mem::take(&mut first) {
+                Poll::Pending
+            } else {
+                Poll::Ready(())
+            }
+        })
+        .await;
+    }
+    #[sprintr::with(binding)]
+    async fn request(binding: &EntityContext) {
+        work().await;
+    }
+
+    let alice = active
+        .context(&session.new(json!({"name":"Alice"})).unwrap())
+        .unwrap();
+    let bob = active
+        .context(&session.new(json!({"name":"Bob"})).unwrap())
+        .unwrap();
+    let mut logger = common::started_logger();
+    logger.with_default(|| {
+        let mut cx = TaskContext::from_waker(Waker::noop());
+        let mut a = Box::pin(request(&alice));
+        let mut b = Box::pin(with!(bob).scope(work()));
+        assert!(a.as_mut().poll(&mut cx).is_pending());
+        emit();
+        assert!(b.as_mut().poll(&mut cx).is_pending());
+        assert!(a.as_mut().poll(&mut cx).is_ready());
+        emit();
+        drop(b);
+        emit();
+    });
+    let events = common::records(&logger.into_inner());
+    assert_eq!(events.len(), 8);
+    assert_ne!(
+        events[0].context["request.session"],
+        events[2].context["request.session"]
+    );
+    assert_eq!(events[0].context, events[3].context);
+    assert_eq!(events[0].context, events[4].context);
+    assert_eq!(events[2].context, events[6].context);
+    assert!([1, 5, 7].iter().all(|&i| events[i].context.is_empty()));
 }
 
 #[test]

@@ -275,11 +275,14 @@ Playback includes the level first on the association line, for example
 
 ## Scoped entity context
 
-Declare an entity-valued attribute for each role. Prepare its association once
-and enter it around ordinary application code:
+Declare an entity-valued attribute for each association. `with!` captures
+the current context plus these associations, without entering it or emitting
+a record. Import `with!` from the prelude; the function attribute uses the
+crate path `#[sprintr::with(...)]`.
 
 ```rust
-use sprintr_prototype::{Context, attributes, entities, info, start};
+use sprintr_prototype as sprintr;
+use sprintr::{EntityContext, attributes, entities, info, prelude::with, start};
 
 entities! {
     /// Application session
@@ -291,19 +294,44 @@ attributes! {
     active_session: entity(session) = "request.session";
 }
 
-struct Request { context: Context }
-fn serve() { info!("request received"); }
+#[sprintr::with(account)]
+async fn serve(account: &EntityContext) {
+    info!("request received");
+}
 
+# async fn example() -> std::io::Result<()> {
 start()?;
-let request = {
-    let login = session.new(serde_json::json!({"account":"Ada"}))?;
-    let mut context = Context::root();
-    context.insert(active_session.context(&login)?);
-    Request { context }
-};
-request.context.in_scope(serve);
-# Ok::<(), std::io::Error>(())
+let login = session.new(serde_json::json!({"account":"Ada"}))?;
+let scope = with!(active_session = &login)?;
+scope.in_scope(|| info!("signed in"));
+
+let account = active_session.context(&login)?;
+serve(&account).await;
+with!(account).scope(async { info!("sending reply") }).await;
+# Ok(())
+# }
 ```
+
+`with!(account, provider)` takes prepared `EntityContext` bindings and
+returns a `Context`. Each `attribute = value` entry prepares a binding
+using that attribute's `.context(value)`. If any entry uses this form,
+the macro returns `std::io::Result<Context>`. Entries apply from left to
+right; the last binding of a given attribute wins. A failed binding leaves
+the caller's context intact.
+
+`#[sprintr::with(...)]` accepts the same entries on functions and methods.
+For example, `#[sprintr::with(active_session = login)]` can use a parameter
+`login: &EntityHandle` directly. This form propagates setup errors with `?`
+before the body runs, so its return type must accept `std::io::Error`.
+Prepared bindings work with any return type.
+
+Synchronous functions use `.in_scope()`. An async function captures its
+snapshot on first poll. `.scope(future)` and `future.instrument(snapshot)`
+activate the snapshot on every poll and during cleanup, restoring the
+caller on yield, return or unwind. Give each branch of `join!` its own
+scope if their associations differ. To carry the caller's context into a
+new task, build the snapshot before spawning, e.g.
+`tokio::spawn(with!(account).scope(work()))`. The SDK requires no executor.
 
 For `session:1`, the event's `attrs` contains
 `"request.session":{"$ref":"session:1"}` alongside `log.stack`. This `$ref`
@@ -433,6 +461,49 @@ selects its own output. To use the destination's baggage instead, explicitly
 pass `span.into_owner()`. `future.instrument(role_binding)` overlays one role
 for polls and cancellation without creating a span. These wrappers are `Send`
 when the future is `Send`, independently of the executor.
+
+### Storing an operation on an object
+
+`operation!` is another spelling of `span!`, and `Operation` is a type alias
+for `Span`. Use them when an object owns the operation across several pieces
+of work. Creating the operation records its start and captures its parent.
+Borrow it to make it current for each piece of work:
+
+```rust
+use sprintr_prototype::{Instrument, Operation, info, operation, span};
+
+struct Query {
+    operation: Operation,
+}
+
+impl Query {
+    async fn execute(&self) {
+        self.operation.in_scope(|| info!("dispatching"));
+        async {
+            span!("read input").in_scope(|| info!("reading"));
+        }
+        .instrument(&self.operation)
+        .await;
+    }
+}
+
+# async fn example() {
+let query = Query { operation: operation!("process query") };
+query.execute().await;
+query.operation.end();
+# }
+```
+
+`work.instrument(&op)` borrows the operation. Completing or cancelling the
+future leaves `op` open for another attempt. `work.instrument(op)` moves
+ownership into the future and closes the operation when the future finishes
+or is dropped. Both forms use the same span identity, including during
+cleanup. The recorded duration includes time spent waiting between entries.
+
+In JSON Lines, `info!("scheduling {}", query.operation)` references the
+operation without entering it. For a native OTAP argument, pass the
+qualified reference from `query.operation.export(execution_guid)` through
+an attribute declared as `entity(sprintr_prototype::schema::span)`.
 
 An application span and an observation encoded using OTLP's span format
 are distinct. `Logger::enable_otel_encoding()` before `start()` opts that
@@ -664,6 +735,13 @@ Both forms check the resolved declaration and refer to the same published
 object, including on another worker. The argument contains the exact
 qualified `$ref`; the statement binds the role to its argument slot.
 
+`publish` and `Span::export` prepare the qualified reference once, including
+its CBOR map when the `otap` feature is enabled. Cloning the handle shares
+the immutable encoding. Statements and context bindings borrow it. The
+`origin` and `key` fields are read-only so they always agree with the bytes.
+For an address received from another process, parse it as a `GlobalEntityRef`
+to prepare it for logging, or as a `GlobalEntityAddress` for inspection.
+
 ### Collisions
 
 The compiler cannot check declarations across independently compiled crates,
@@ -680,6 +758,13 @@ log.level = WARN
 ```
 
 ## Startup announcement
+
+For one **legible** JSON Lines stream across all workers, call
+`start_legible(writer, max_record_bytes)` and call `finish()` on the
+returned handle after joining the workers. Each thread prepares a complete
+Sprintr object before locking the destination. The byte limit includes the
+newline. An enclosing log can embed the object as a field and replay the
+extracted objects in order. This form requires no OpenTelemetry encoding.
 
 Call `start()` once for stdout or `logger.start()` for a caller-owned output.
 `logger.with_default(f)` selects that output for `f` on the current thread.

@@ -56,8 +56,11 @@ fn published_argument_is_a_reference_not_a_second_definition() {
         0
     );
     assert_eq!(
-        events[1].context["test.resumed"].external().unwrap(),
-        Some(published.clone())
+        events[1].context["test.resumed"]
+            .external()
+            .unwrap()
+            .as_ref(),
+        Some(&*published)
     );
     assert!(replayed(&output).contains(&format!("resumed {published}")));
 }
