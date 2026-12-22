@@ -10,7 +10,7 @@
 
 Start with the chronological log. Select a row for its details, a value for its actions, or the record count for actions on the current log. Grouping changes the layout in place. **Frequency** under the count ranks the full displayed population before lane and time paging; **Back to log** restores the reading position. A traced record offers the waterfall and entity graph. A filtered record count offers **Matching spans**. Existing Timeline and Canvas bookmarks open Log.
 
-**Starting in sprintr alone:** Use the [native recording examples](README.md#browse-a-recording-larger-than-the-query-memory-budget) for paging and volume, the [span example](README.md#measure-span-duration-from-logs) for intervals, and the [two-request example](#d-explain-contention-across-traces) below for relationships. The Watertown recordings are external case studies. The design and first prototype should work without a Watertown checkout.
+**Starting in sprintr alone:** Use the [native recording examples](GUIDE.md#browse-a-recording-larger-than-the-query-memory-budget) for paging and volume, the [span example](GUIDE.md#measure-span-duration-from-logs) for intervals, and the [two-request example](#d-explain-contention-across-traces) below for relationships. The Watertown recordings are external case studies. The design and first prototype should work without a Watertown checkout.
 
 ## 1. Selection semantics
 
@@ -331,13 +331,13 @@ For the append case, take `target` from a `watertown.io.target` occurrence for `
 
 ### Gate 3: one-lane native prototype
 
-Open a [native recording](README.md#browse-a-recording-larger-than-the-query-memory-budget) in **Log**. Start with the untraced startup event. Step to a sample, inspect the colored argument, follow its request reference, and use Back. On a span recording, selecting the row shows the active operation and its recorded parents, with attributes grouped by owner. Open **Stack** and return to the selected event. **Time overview** shows the selection across time; drill into a nonempty bin by count or **Zoom**.
+Open a [native recording](GUIDE.md#browse-a-recording-larger-than-the-query-memory-budget) in **Log**. Start with the untraced startup event. Step to a sample, inspect the colored argument, follow its request reference, and use Back. On a span recording, selecting the row shows the active operation and its recorded parents, with attributes grouped by owner. Open **Stack** and return to the selected event. **Time overview** shows the selection across time; drill into a nonempty bin by count or **Zoom**.
 
 `/api/canvas/window` accepts the existing Timeline predicates, optional qualified `focus` and half-open `[from_ns,to_ns)` range. Reading returns up to 32 records around the selected address, including ordered formatting runs, associations and backlinks. `previous_ns` supplies the first delta even when the previous event lies outside the requested range. `previous` and `next` address the adjacent off-page records. `bins=1..128` requests an integer-nanosecond overview instead; counts precede paging. `/api/canvas/scope` follows up to 32 recorded parent links for one trace and span. Stacks and extended field previews load on demand.
 
 ### Gate 4: comparing traces and roles
 
-Use the [native browser walkthrough](README.md#browse-a-recording-larger-than-the-query-memory-budget) with `recording --locks`. The demo records the lock in context, the active request as a span and the release as an explicit record argument. From the waiter's `recording.contested` association compare the role filter (1 record), expansion of that filter (5), virtual log (6), and interacting traces (5 seed records, 12 displayed including span endpoints).
+Use the [native browser walkthrough](GUIDE.md#compare-requests-using-the-same-lock) with `recording --locks`. The demo records the lock in context, the active request as a span and the release as an explicit record argument. From the waiter's `recording.contested` association compare the role filter (1 record), expansion of that filter (5), virtual log (6), and interacting traces (5 seed records, 12 displayed including span endpoints).
 
 The window query shares Gate 1 selection semantics. `subject` names the exact seed target, `mode` and `role` choose the matching rule, and `highlight` independently marks an entity without changing the population. `scope_guid` and `scope_trace` apply to discovery and surrounding work together. The camera's `from_ns` and `to_ns` restrict visibility after expansion.
 
