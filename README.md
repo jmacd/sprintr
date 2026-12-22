@@ -2,24 +2,64 @@
 
 **What if every object in your program had its own log?**
 
-Sprintr (Structured PRINT in Rust) lets you refer to an **entity** directly
-in a `println!`-style message. An entity is a particular object you want
-to follow through the program, like a lock, a file or a user session.
+Sprintr (Structured PRINT in Rust) lets you refer to an **entity** in a log
+message. An entity is a particular object, like a file, a session or the
+lock protecting a database's metadata.
+
+## Who holds the lock my query is waiting for?
+
+Suppose two requests share a lock. `metadata_lock` is the recorder's
+reference to it. Here's how the query planner reports a wait:
 
 ```rust
-info!("waiting for {}", contested = &shared);
+span!("plan query").in_scope(|| {
+    info!("waiting for {}", contested = &metadata_lock);
+    // Acquire the lock and plan the query here.
+});
 ```
 
-You read `waiting for metadata`. Select `metadata` to see **that lock's
-virtual log**. The reader gathers its definition and every record that
-refers to it, across requests and threads. A second lock called `metadata`
-has a different identity and its own log.
+`span!` starts a timed operation. `in_scope` makes it current for the
+block. Here the span ends when the block returns and the span drops.
+The message tells us which lock; the span tells us which operation.
 
-## One entity, different roles
+The other request already holds the lock. It puts that fact in **context**:
+an association that every log call in a scope inherits. `read_metadata`
+doesn't even need a lock parameter.
 
-In the [lock example](crates/sprintr-otap/examples/recording.rs#L159-L198),
-`lock` says **what** the object is. The roles `held` and `contested` say
-**how** a request is using it.
+```rust
+fn read_metadata() {
+    info!("reading column types");
+    info!("rebuilding the index");
+}
+
+let while_holding_lock = held.context(&metadata_lock)?;
+span!("refresh catalog").in_scope(|| {
+    while_holding_lock.in_scope(read_metadata);
+});
+```
+
+`held` and `contested` are two **roles** for the same entity. Select
+`metadata` in the browser to see that lock's **virtual log**:
+
+| Span | Message | Link to the lock |
+|---|---|---|
+| `refresh catalog` | reading column types | `held` in context |
+| `plan query` | waiting for metadata | `contested` in the sentence |
+| `refresh catalog` | rebuilding the index | `held` in context |
+
+Now you can see what the holder was doing while the planner waited.
+A different lock also called `metadata` has its own log.
+
+## Where does `metadata_lock` come from?
+
+When the application creates the lock, `lock.publish` writes its definition
+to the current recording and returns a reference. Share that reference
+with both requests. Publishing twice would describe two distinct locks.
+
+<details>
+<summary>Declare the lock and its roles, then publish one instance</summary>
+
+`#[anonymous]` means Sprintr assigns each lock its own ID.
 
 ```rust
 entities! {
@@ -35,28 +75,20 @@ attributes! {
 }
 ```
 
-`#[anonymous]` asks Sprintr to assign the lock an ID. Publish it once in
-the recording identified by `guid`. Request A carries the reference in
-context. Request B uses it in the sentence:
+`execution_id` identifies this run of the program. The description is
+an ordinary Rust map. `display.name` supplies the browser label.
 
 ```rust
-let shared = lock.publish(guid, serde_json::json!({"display.name": "metadata"}))?;
+use std::collections::BTreeMap;
 
-let a = operation!("request A");
-let holder = held.context(&shared)?;
-a.in_scope(|| holder.in_scope(|| info!("A acquired the lock")));
-
-let b = operation!("request B");
-b.in_scope(|| info!("waiting for {}", contested = &shared));
+let description = BTreeMap::from([("display.name", "metadata")]);
+let metadata_lock = lock.publish(execution_id, description)?;
 ```
-
-Filter by `contested` to find the waiter. [Compare traces using this entity](GUIDE.md#compare-requests-using-the-same-lock)
-to see **what A did while B waited**: A ran a query. That query never
-mentions the lock. The entity connects the requests; their traces show
-the work around it. B's acquisition links back to A's exact release record.
 
 If your objects already have IDs, [declare where they're unique](crates/sprintr-prototype/README.md#globally-and-locally-named-entities).
 For example, two pipelines can each have a node named `batch`.
+
+</details>
 
 ## One argument, two jobs
 
