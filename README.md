@@ -1,52 +1,75 @@
 # sprintr
 
-**What if you could follow an argument in a log message the way you follow
-a symbol in your editor?**
+**What if every object in your program had its own log?**
 
-Sprintr (Structured PRINT in Rust) lets you write a sentence much like
-`println!` and keep its arguments as values you can query and links you
-can follow.
+Sprintr (Structured PRINT in Rust) lets you refer to an **entity** directly
+in a `println!`-style message. An entity is a particular object you want
+to follow through the program, like a lock, a file or a user session.
 
 ```rust
 info!("waiting for {}", contested = &shared);
 ```
 
-You read `waiting for metadata`. **Who holds the lock, and what are they doing?**
+You read `waiting for metadata`. Select `metadata` to see **that lock's
+virtual log**. The reader gathers its definition and every record that
+refers to it, across requests and threads. A second lock called `metadata`
+has a different identity and its own log.
+
+## One entity, different roles
 
 In the [lock example](crates/sprintr-otap/examples/recording.rs#L159-L198),
-click `metadata` to compare the two requests that used that particular lock.
-Request A was running a query while B waited. A third request used a
-different lock also called `metadata`. It stays out of the comparison.
+`lock` says **what** the object is. The roles `held` and `contested` say
+**how** a request is using it.
 
 ```rust
-info!("acquired {} after {}", held = &shared, released = link);
+entities! {
+    /// A process-local lock
+    #[anonymous]
+    lock = "recording.lock";
+}
+attributes! {
+    /// Lock acquired or released by the request
+    held: entity(lock) = "recording.held";
+    /// Lock the request is waiting for
+    contested: entity(lock) = "recording.contested";
+}
 ```
 
-`shared` identifies the lock. `contested` and `held` describe its role in
-each event. `link` points to the exact record where A released it, however
-many messages came in between.
+`#[anonymous]` asks Sprintr to assign the lock an ID. Publish it once in
+the recording identified by `guid`. Request A carries the reference in
+context. Request B uses it in the sentence:
+
+```rust
+let shared = lock.publish(guid, serde_json::json!({"display.name": "metadata"}))?;
+
+let a = operation!("request A");
+let holder = held.context(&shared)?;
+a.in_scope(|| holder.in_scope(|| info!("A acquired the lock")));
+
+let b = operation!("request B");
+b.in_scope(|| info!("waiting for {}", contested = &shared));
+```
+
+Filter by `contested` to find the waiter. [Compare traces using this entity](GUIDE.md#compare-requests-using-the-same-lock)
+to see **what A did while B waited**: A ran a query. That query never
+mentions the lock. The entity connects the requests; their traces show
+the work around it. B's acquisition links back to A's exact release record.
+
+If your objects already have IDs, [declare where they're unique](crates/sprintr-prototype/README.md#globally-and-locally-named-entities).
+For example, two pipelines can each have a node named `batch`.
 
 ## One argument, two jobs
 
-An argument can be both part of the sentence and a field shared across
-statements. Declare the field once:
+A [declared attribute](crates/sprintr-prototype/examples/tour.rs#L17-L27)
+lets one argument supply both the printed value and a typed field:
 
 ```rust
-attributes! {
-    /// Request identifier
-    request_id: u64 = "request.id";
-    /// Retry attempt
-    retry_count: u64 = "retry.count";
-}
-
 error!(
     "request {:016x} gave up after {} attempts",
     request_id = 0xdead_beef_u64,
     retry_count = 3u8,
 );
 ```
-
-Here's how the [example](crates/sprintr-prototype/examples/tour.rs) replays:
 
 ```text
 request 00000000deadbeef gave up after 3 attempts
@@ -60,7 +83,8 @@ comments travel with the recording.
 ## Keep the cause when you handle an error
 
 In the [pipeline example](crates/sprintr-prototype/examples/dfe_hierarchy.rs),
-a node reports a closed output. The pipeline knows which batch was lost:
+`flow` refers to the pipeline entity. When a node reports a closed output,
+the pipeline adds the batch ID and a link to the cause:
 
 ```rust
 sent.map_err(|NodeError::OutputClosed(inner)| {
