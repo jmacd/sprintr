@@ -53,6 +53,18 @@ struct Anchors {
 }
 
 impl Anchors {
+    fn reference(self, parent: Option<NonZeroU64>, propagation: TracePropagation) -> SpanRef {
+        let mut membership = Vec::new();
+        self.write_membership(&mut membership)
+            .expect("write to Vec");
+        SpanRef(Arc::new(RecordedSpan {
+            anchors: self,
+            parent,
+            propagation,
+            membership: membership.into_boxed_slice(),
+        }))
+    }
+
     fn write_membership(self, out: &mut Vec<u8>) -> io::Result<()> {
         write!(
             out,
@@ -243,17 +255,28 @@ impl Start {
     }
 
     pub(crate) fn accepted(&self, address: RecordAddress) -> SpanRef {
-        let anchors = self.anchors(address);
-        let mut membership = Vec::new();
-        anchors
-            .write_membership(&mut membership)
-            .expect("write to Vec");
-        SpanRef(Arc::new(RecordedSpan {
-            anchors,
-            parent: self.entities.parent,
-            propagation: self.propagation.clone(),
-            membership: membership.into_boxed_slice(),
-        }))
+        self.anchors(address)
+            .reference(self.entities.parent, self.propagation.clone())
+    }
+}
+
+impl Context {
+    /// Continue a root span from the **same recording** on this base context.
+    /// `start` must be the accepted local record for `ids`. A W3C trace ID
+    /// alone cannot identify that record. This does not transfer a close right.
+    pub fn with_recorded_root(
+        self,
+        ids: crate::OtelSpanIds,
+        start: RecordAddress,
+        propagation: TracePropagation,
+    ) -> Self {
+        let anchors = Anchors {
+            trace: ids.trace_id,
+            span: ids.span_id,
+            start,
+            root: start,
+        };
+        self.for_span(Some(anchors.reference(None, propagation)))
     }
 }
 
