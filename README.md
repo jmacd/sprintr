@@ -6,11 +6,22 @@ Sprintr (Structured PRINT in Rust) lets you refer to an **entity** in a log
 message. An entity is a particular object, like a file, a session or the
 lock protecting a database's metadata.
 
-**[Read a complete RPC example](crates/sprintr-prototype/examples/rpc_lock.rs).**
-Two clients each call `increment` over loopback TCP. Each call starts a
-separate trace. The server extracts the client's headers before starting
-its child span. Both handlers need the same `Mutex<u64>`, so the **lock
-entity** connects the two traces. [Record and replay the calls](GUIDE.md#two-clients-one-lock).
+In the [RPC example](crates/sprintr-prototype/examples/rpc_lock.rs), two
+clients call `increment`. Each call starts a separate trace. Both server
+handlers use the same counter:
+
+```rust
+let counter = InstrumentedMutex::new("counter", 0_u64);
+
+let mut value = counter.lock().unwrap();
+*value += 1;
+info!("counter is now {}", count = *value);
+```
+
+The [mutex wrapper](crates/sprintr-prototype/examples/rpc_lock/mutex.rs)
+records who waits and who acquires the lock. Its guard adds `server.held`
+to the `info!` record above. Dropping the guard releases the mutex and
+ends the association. [Follow the lock across both traces](GUIDE.md#two-clients-one-lock).
 
 ## Who holds the lock my query is waiting for?
 
@@ -105,14 +116,17 @@ attributes! {
 }
 ```
 
-`execution_id` identifies this run of the program. The description is
-an ordinary Rust map. `display.name` supplies the browser label.
+`execution_id` identifies this run of the program. A Rust struct describes
+the lock. `display.name` supplies the browser label.
 
 ```rust
-use std::collections::BTreeMap;
+#[derive(serde::Serialize)]
+struct LockDescription<'a> {
+    #[serde(rename = "display.name")]
+    name: &'a str,
+}
 
-let description = BTreeMap::from([("display.name", "metadata")]);
-let metadata_lock = lock.publish(execution_id, description)?;
+let metadata_lock = lock.publish(execution_id, LockDescription { name: "metadata" })?;
 ```
 
 If your objects already have IDs, [declare where they're unique](crates/sprintr-prototype/README.md#globally-and-locally-named-entities).

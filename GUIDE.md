@@ -48,9 +48,17 @@ a child with its own span ID. In the JSON, follow `span.parent` on the
 server start back to the matching client start. Their `trace.start`
 references agree. The two clients have different trace IDs.
 
-`Counter` keeps a real mutex beside one `server.lock` entity handle.
-`try_lock` tells the server which request found it busy. A barrier makes
-the contention repeatable without a sleep; either client can win.
+[`InstrumentedMutex`](crates/sprintr-prototype/examples/rpc_lock/mutex.rs)
+creates one `server.lock` entity for its `Mutex<u64>`. The `name` field
+describes it; two locks named `counter` still have distinct identities.
+`lock()` first tries `try_lock()` and reports a wait only on `WouldBlock`.
+The demo adds a two-party barrier so the winner holds the lock until the
+other handler tries it. Either client can win.
+
+The guard implements `Deref` and `DerefMut`, so `*value += 1` updates the
+protected counter. The guard also carries the `server.held` role. Both
+the lock and the role end before the server writes its reply.
+
 Find `waiting for` in replay, then follow `server.held` on the two
 `counter is now` records. The values change from 1 to 2, while the lock
 identity stays the same. Keep `calls.jsonl` for the references that a

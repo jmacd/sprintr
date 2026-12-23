@@ -300,7 +300,9 @@ fn read_columns() -> std::io::Result<()> {
 }
 
 sprintr_prototype::start()?;
-let metadata_lock = lock.new(std::collections::BTreeMap::from([("name", "metadata")]))?;
+#[derive(serde::Serialize)]
+struct LockDescription<'a> { name: &'a str }
+let metadata_lock = lock.new(LockDescription { name: "metadata" })?;
 {
     let _refresh = span!("refresh catalog").enter();
     let _held = with!(held = &metadata_lock).enter();
