@@ -16,11 +16,13 @@ fn headers_continue_the_client_root() -> io::Result<()> {
     };
     let mut client = logger.with_default(|| span!("client"));
     logger.with_default(|| client.set_propagation(state.clone()));
-    let local = lock.new(BTreeMap::from([("name", "client only")]))?;
+    let local = InstrumentedMutex::new("client only", ());
     let mut bytes = Vec::new();
-    client.in_scope(|| {
-        let _held = with!(held = &local).enter();
-        inject(&Context::current(), &mut bytes)
+    logger.with_default(|| {
+        client.in_scope(|| {
+            let _held = local.lock().unwrap();
+            inject(&Context::current(), &mut bytes)
+        })
     })?;
     let headers = read_headers(&mut bytes.as_slice())?;
     let server = thread::spawn(move || {
@@ -31,7 +33,7 @@ fn headers_continue_the_client_root() -> io::Result<()> {
             let _parent = extract(&headers).enter();
             let child = span!("server");
             assert_eq!(child.context().propagation(), &state);
-            assert!(child.context().get(&held).unwrap().is_none());
+            assert!(child.context().get(&mutex::held).unwrap().is_none());
         });
         assert!(!Context::has_current_span());
         logger.into_inner()
@@ -59,6 +61,79 @@ fn headers_continue_the_client_root() -> io::Result<()> {
     assert_eq!(starts[1].parent, Some(starts[0].current));
     assert_ne!(starts[1].current.id, starts[0].current.id);
     Ok(())
+}
+
+/// Scenario: nested critical sections reuse the same name on two different mutexes.
+/// Guarantees: each guard carries its own identity, restoring the caller on drop.
+#[test]
+fn guard_scopes_follow_the_actual_mutex() -> io::Result<()> {
+    let first = InstrumentedMutex::new("counter", 0);
+    let second = InstrumentedMutex::new("counter", 0);
+    let mut logger = Logger::new(Vec::new());
+    logger.start()?;
+    logger.with_default(|| {
+        let mut value = first.lock().unwrap();
+        *value += 1;
+        info!("first");
+        assert!(matches!(
+            first.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        ));
+        {
+            let other = second.try_lock().unwrap();
+            assert_eq!(*other, 0);
+            info!("second");
+        }
+        info!("first again");
+        drop(value);
+        info!("outside");
+        assert_eq!(*first.lock().unwrap(), 1);
+    });
+    let mut reader = Renderer::default();
+    let mut roles = BTreeMap::new();
+    for event in serde_json::Deserializer::from_slice(&logger.into_inner()).into_iter::<Message>() {
+        let event = event?;
+        let text = reader.render_body(&event).unwrap();
+        roles.insert(text, event.context.get("server.held").cloned());
+    }
+    assert!(roles["first"].is_some());
+    assert!(roles["second"].is_some());
+    assert_ne!(roles["first"], roles["second"]);
+    assert_eq!(roles["first"], roles["first again"]);
+    assert!(roles["outside"].is_none());
+    Ok(())
+}
+
+/// Scenario: another thread panics in the critical section.
+/// Guarantees: the poisoned guard still protects the data and carries the role.
+#[test]
+fn recover_a_poisoned_guard() {
+    let counter = InstrumentedMutex::new("counter", 0);
+    thread::scope(|scope| {
+        let panic = scope.spawn(|| {
+            let mut logger = Logger::new(io::sink());
+            logger.start().unwrap();
+            logger.with_default(|| {
+                let mut value = counter.lock().unwrap();
+                *value = 42;
+                panic!("leave the mutex poisoned");
+            });
+        });
+        assert!(panic.join().is_err());
+    });
+    assert!(counter.is_poisoned());
+    let mut logger = Logger::new(io::sink());
+    logger.start().unwrap();
+    logger.with_default(|| {
+        let Err(error) = counter.lock() else {
+            panic!("missing poison error")
+        };
+        let value = error.into_inner();
+        assert_eq!(*value, 42);
+        assert!(Context::current().get(&mutex::held).unwrap().is_some());
+        drop(value);
+        assert!(Context::current().get(&mutex::held).unwrap().is_none());
+    });
 }
 
 /// Scenario: tracing is absent or the transport lost the local start address.
