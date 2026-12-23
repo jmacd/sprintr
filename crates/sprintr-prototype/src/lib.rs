@@ -15,6 +15,7 @@ mod declare;
 mod entity;
 mod exception;
 mod instrument;
+mod named;
 #[cfg(feature = "otap")]
 pub mod otap;
 mod process;
@@ -42,6 +43,7 @@ pub use entity::{
 };
 pub use exception::{ExceptionRef, StructuredError};
 pub use instrument::{Instrument, Instrumented};
+pub use named::{EntityKey, NamedHandle};
 pub use process::{ProcessRecording, in_recorder, is_writing, start_legible};
 pub use replay::{ReplayMode, replay};
 pub use span::observation_ids;
@@ -571,6 +573,7 @@ pub mod __private {
     pub use crate::declare::{Declaration, RelationMeta};
     pub use crate::entity::BorrowedArgument;
     pub use crate::exception::{ErrorSite, OwnedField, RetainedArgument, capture_exception};
+    pub use crate::named::{NamedDeclaration, NamedSpec};
     pub use crate::schema::{CatalogSite, CatalogTemplate, LocatedDeclaration};
     pub use crate::stack::capture_stack;
     pub use crate::statement::{

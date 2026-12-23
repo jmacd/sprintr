@@ -49,15 +49,15 @@ impl RelationMeta {
     }
 
     #[doc(hidden)]
-    pub const fn __entity_attribute<const ANONYMOUS: bool, const LOCAL: bool>(
+    pub const fn __entity_attribute(
         name: &'static str,
         desc: &'static str,
-        target: &'static Entity<ANONYMOUS, LOCAL>,
+        target: &'static RelationMeta,
     ) -> Self {
         Self {
             name,
             kind: RelationKind::Attribute,
-            value_type: DeclaredType::Entity(target.__meta()),
+            value_type: DeclaredType::Entity(target),
             anonymous: false,
             identity: None,
             description: desc,

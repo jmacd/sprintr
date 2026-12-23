@@ -16,6 +16,8 @@ pub enum ContextEntity<'a> {
     Handle(&'a EntityHandle),
     External(&'a GlobalEntityRef),
     Named(&'static Named),
+    #[doc(hidden)]
+    Invalid(&'a io::Error),
 }
 
 impl<'a> From<&'a GlobalEntityRef> for ContextEntity<'a> {
@@ -68,6 +70,9 @@ impl Attribute<EntityHandle> {
         let name = &rt.definitions[attribute].name;
         let named_key;
         let (relation, key, definition) = match value.into() {
+            ContextEntity::Invalid(error) => {
+                return Err(io::Error::new(error.kind(), error.to_string()));
+            }
             ContextEntity::External(reference) => {
                 let target = self.check_published(reference)?;
                 (

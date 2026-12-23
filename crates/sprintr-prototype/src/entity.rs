@@ -280,7 +280,7 @@ impl Within<'_> {
     }
 }
 
-fn named_handle(
+pub(crate) fn named_handle(
     meta: &'static crate::declare::RelationMeta,
     container: Option<IdentityScopeRef<'_>>,
     id: impl Into<IdentityValues>,

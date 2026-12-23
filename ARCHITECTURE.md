@@ -192,11 +192,12 @@ the indicated type.
 
 ## Entities
 
-`entities!` declares a type and its identity rule. Today the prototype
-constructs instances with `.new(...)`, `.named(...)`, or
-`.within(&parent).named(...)`. The proposed entity form of `structured!`
-would replace those constructors. In both designs, ordinary log statements
-use a handle to record facts about the instance.
+`entities!` declares a type and its identity rule. A [typed name](crates/sprintr-prototype/README.md#globally-and-locally-named-entities)
+uses `.named(key)` or `.within(&parent).named(key)`. The handle retains
+the key path and prepares the wire definition on first use. The explicit
+`id = ...` form still accepts a descriptive payload and checks it at
+construction. The proposed entity form of `structured!` would also
+support custom presentation.
 
 ### Identity rule
 
@@ -219,8 +220,8 @@ and [the DFE entity-reporting RFC](https://github.com/open-telemetry/otel-arrow/
 ### Entity statements (proposed API)
 
 The following illustrates the intended declaration and call syntax. The
-prototype currently uses `#[named(...)]` or `#[anonymous]` declarations and
-`.named(...)` or `.new(...)` constructors with a serializable object.
+prototype uses `#[named(...)]` or `#[anonymous]` declarations. Only the
+typed name form currently omits a separate serializable payload.
 
 ```rust
 attributes! {

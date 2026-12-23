@@ -286,8 +286,8 @@ use sprintr_prototype::{attributes, entities, info, prelude::*, span};
 
 entities! {
     /// A catalog lock
-    #[anonymous]
-    lock = "lock";
+    #[named(global)]
+    lock: &'static str = "lock";
 }
 attributes! {
     /// Lock held during the operation
@@ -300,9 +300,7 @@ fn read_columns() -> std::io::Result<()> {
 }
 
 sprintr_prototype::start()?;
-#[derive(serde::Serialize)]
-struct LockDescription<'a> { name: &'a str }
-let metadata_lock = lock.new(LockDescription { name: "metadata" })?;
+let metadata_lock = lock.named("metadata");
 {
     let _refresh = span!("refresh catalog").enter();
     let _held = with!(held = &metadata_lock).enter();
@@ -735,6 +733,39 @@ sprintr's own relations (`log.statement`, `log.level`, `process.pid`,
 only `log.relation`, the relation of relations, is built into the wire format.
 
 ### Globally and locally named entities
+
+For an identity-only handle, give the declaration a Rust key type. The
+constructor returns a `NamedHandle` directly. First use in a statement or
+context prepares its wire representation. The first accepted record on
+each thread and output supplies the definition.
+
+```rust
+use sprintr_prototype::{entities, info};
+
+entities! {
+    /// Server incarnation
+    #[named(global)]
+    server: u64 = "server";
+    /// A lock unique within one server
+    #[named(within = server)]
+    lock: &'static str = "server.lock";
+}
+
+let service = server.named(42);
+let counter = lock.within(&service).named("counter");
+sprintr_prototype::start()?;
+info!("acquired {counter}");
+# Ok::<(), std::io::Error>(())
+```
+
+The key is `server.lock:[[42],["counter"]]`. A typed declaration supplies
+one `<relation>.id` attribute. The built-in key types are `u64`, `String`
+and `&'static str`; a newtype can implement `EntityKey` and convert to
+`IdentityValue`. A scoped handle owns a copy of its enclosing keys and
+may outlive its parent. Static strings and integers need no allocation at
+construction. Cloning an owned `String` can allocate.
+
+### Named entities with a descriptive payload
 
 Declare the identifying attributes separately from the descriptive object.
 `within` names a relation in the declaration and takes a concrete container

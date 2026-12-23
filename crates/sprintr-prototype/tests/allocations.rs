@@ -115,6 +115,38 @@ fn repeated_structured_recording_does_not_allocate() {
     assert_eq!(measured.count_total, 0, "{measured:?}");
 }
 
+/// Scenario: a server creates named locks but only observes one.
+/// Guarantees: static keys cost no allocations before use or on repeated logging.
+#[test]
+fn named_locks_allocate_only_on_first_use() {
+    entities! {
+        /// Service instance
+        #[named(global)]
+        server: u64 = "server";
+        /// One local lock
+        #[named(within = server)]
+        lock: &'static str = "server.lock";
+    }
+    let unused = allocation_counter::measure(|| {
+        let service = server.named(42);
+        std::hint::black_box(lock.within(&service).named("unused"));
+    });
+    assert_eq!(unused.count_total, 0, "{unused:?}");
+    let counter = lock.within(&server.named(42)).named("counter");
+    let mut logger = Logger::new(io::sink());
+    logger.start().unwrap();
+    let warm = logger.with_default(|| {
+        let emit = || info!("acquired {counter}");
+        emit();
+        allocation_counter::measure(|| {
+            for _ in 0..128 {
+                emit();
+            }
+        })
+    });
+    assert_eq!(warm.count_total, 0, "{warm:?}");
+}
+
 /// Scenario: a worker repeatedly detaches and re-enters a prepared multi-role bag.
 /// Guarantees: neither capturing the snapshot nor warm event encoding copies the bag.
 #[test]
