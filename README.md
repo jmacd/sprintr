@@ -6,6 +6,12 @@ Sprintr (Structured PRINT in Rust) lets you refer to an **entity** in a log
 message. An entity is a particular object, like a file, a session or the
 lock protecting a database's metadata.
 
+**[Read a complete RPC example](crates/sprintr-prototype/examples/rpc_lock.rs).**
+Two clients each call `increment` over loopback TCP. Each call starts a
+separate trace. The server extracts the client's headers before starting
+its child span. Both handlers need the same `Mutex<u64>`, so the **lock
+entity** connects the two traces. [Record and replay the calls](GUIDE.md#two-clients-one-lock).
+
 ## Who holds the lock my query is waiting for?
 
 Suppose two requests share a lock. `metadata_lock` is the recorder's

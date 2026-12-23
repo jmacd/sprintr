@@ -4,7 +4,7 @@ Start with [the Rust API](crates/sprintr-prototype/README.md#try-the-api) or
 the [examples in the README](README.md). Run the commands below from the
 repository root.
 
-- **JSON Lines:** [Record an example](#try-it), [install the CLI and replay](#read-a-recording), or [publish a static browser](#browse-a-recording).
+- **JSON Lines:** [Follow two RPCs through one lock](#two-clients-one-lock), [install the CLI and replay](#read-a-recording), or [publish a static browser](#browse-a-recording).
 - **Parquet:** [Write OTAP logs](#direct-otap-logs-scalar-prototype), [build the native browser](#browse-a-recording-larger-than-the-query-memory-budget), [compare requests waiting on a lock](#compare-requests-using-the-same-lock), or [measure spans](#measure-span-duration-from-logs).
 - **Across processes:** [Trace an RPC exchange](#an-rpc-exchange-as-otap-parquet) or [explore the ClickHouse experiment](#earlier-clickhouse-navigation-experiment).
 - **Development:** [Compare schemas](#compare-the-compiled-telemetry-schema), [measure producer cost](#performance), or [run the checks](#development).
@@ -23,6 +23,38 @@ Logging calls deliver each event to the SDK as it is created. Events carry
 a statement reference and typed arguments; first-use definitions
 bootstrap the reader. Playback executes the stored formatting. It is not production-ready.
 There is no Tokio, tracing, or OpenTelemetry SDK dependency.
+
+## Two clients, one lock
+
+The [whole example](crates/sprintr-prototype/examples/rpc_lock.rs) runs
+two clients and two server handlers on separate threads in one process.
+The calls use TCP. Only the request line and headers cross the socket.
+
+```sh
+cargo run --locked -q -p sprintr-prototype --example rpc_lock > calls.jsonl
+cargo run --locked -q -p sprintr-prototype --example json_lines -- replay < calls.jsonl
+```
+
+Read `client` and `server` together. Each client starts a root span.
+`inject` writes the W3C `traceparent` value (version, trace ID, client
+span ID, flags) and optional `tracestate`. The example adds `sprintr-start`,
+the address of the client's start record. This shortcut works because
+the caller is the root and both sides write **one recording**. Thread
+and sequence numbers are local to that execution. For separate processes
+see the [qualified RPC references](#an-rpc-exchange-as-otap-parquet).
+
+`extract` restores the parent on a fresh context. The next `span!` creates
+a child with its own span ID. In the JSON, follow `span.parent` on the
+server start back to the matching client start. Their `trace.start`
+references agree. The two clients have different trace IDs.
+
+`Counter` keeps a real mutex beside one `server.lock` entity handle.
+`try_lock` tells the server which request found it busy. A barrier makes
+the contention repeatable without a sleep; either client can win.
+Find `waiting for` in replay, then follow `server.held` on the two
+`counter is now` records. The values change from 1 to 2, while the lock
+identity stays the same. Keep `calls.jsonl` for the references that a
+plain-text rendering leaves out.
 
 ## Read a recording
 
