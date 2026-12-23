@@ -275,6 +275,96 @@ Playback includes the level first on the association line, for example
 
 ## Scoped entity context
 
+### Enter a scope or instrument a future
+
+Use `use sprintr_prototype::prelude::*;` for `with!`, `EnterContext` and
+`Instrument`. In synchronous code a named guard keeps the context active
+until the end of the block. `let _ = ...` drops the guard immediately.
+
+```rust
+use sprintr_prototype::{attributes, entities, info, prelude::*, span};
+
+entities! {
+    /// A catalog lock
+    #[anonymous]
+    lock = "lock";
+}
+attributes! {
+    /// Lock held during the operation
+    held: entity(lock) = "catalog.held";
+}
+
+fn read_columns() -> std::io::Result<()> {
+    info!("reading column types");
+    Ok(())
+}
+
+sprintr_prototype::start()?;
+let metadata_lock = lock.new(std::collections::BTreeMap::from([("name", "metadata")]))?;
+{
+    let _refresh = span!("refresh catalog").enter();
+    let _held = with!(held = &metadata_lock).enter();
+    read_columns()?;
+}
+info!("published catalog");
+# Ok::<(), std::io::Error>(())
+```
+
+`read_columns` sees the span and lock. The last message sees neither.
+Returning early, unwinding, or calling `drop` restores the previous scope.
+When the role lasts for the whole operation, combine the two guards:
+
+```rust
+# use sprintr_prototype::{attributes, entities, span, EntityHandle};
+# entities! { /// Lock
+#     #[anonymous] lock = "lock"; }
+# attributes! { /// Held lock
+#     held: entity(lock) = "catalog.held"; }
+# fn refresh(metadata_lock: EntityHandle) {
+let _refresh = span!("refresh catalog").with(held, &metadata_lock).enter();
+# }
+```
+
+`span!` emits the start immediately. `.with()` applies to the work inside
+the span, including child operations. The span's own start and end keep
+the roles present at creation. To include those endpoints too, enter the
+role **before** creating the span.
+
+For async work, keep guards out of `.await`, even on a single-threaded
+executor. Pass the same span to `.instrument()` or use `.scope()` for
+just the role. Both install the snapshot for each poll and for cleanup
+on cancellation, restoring the caller between polls.
+
+```rust
+# use sprintr_prototype::{attributes, entities, prelude::*, span, EntityHandle};
+# entities! { /// Lock
+#     #[anonymous] lock = "lock"; }
+# attributes! { /// Held lock
+#     held: entity(lock) = "catalog.held"; }
+# async fn read_columns() -> std::io::Result<()> { Ok(()) }
+# async fn refresh(metadata_lock: EntityHandle) -> std::io::Result<()> {
+read_columns()
+    .instrument(span!("refresh catalog").with(held, &metadata_lock))
+    .await?;
+
+with!(held = &metadata_lock).scope(read_columns()).await?;
+# Ok(())
+# }
+```
+
+If a role receives an entity of the wrong kind, the fluent calls report
+the error and keep the inherited context. A process
+recording also reports the gap at `finish()`. The application's result is
+independent of the association. Use the checked snapshot API below when
+the caller needs to handle setup errors itself.
+
+For repeated work, prepare a role once with `held.context(&metadata_lock)?`.
+Use `binding.enter()` in a loop or `span!("read").with_binding(binding.clone())`
+to reuse it across spans. Attaching it before polling avoids rebuilding
+the association every time a future wakes.
+
+### Prepare a snapshot
+
 Declare an entity-valued attribute for each association. `with!` captures
 the current context plus these associations, without entering it or emitting
 a record. Import `with!` from the prelude; the function attribute uses the

@@ -776,6 +776,20 @@ Each independently scoped future owns its snapshot, including when siblings
 are interleaved on one executor task. Only the currently executing poll or
 cleanup borrows the thread-local slot.
 
+For synchronous work, `span!("read").with(input, &file).enter()` installs
+a snapshot until its guard drops. `with!(input = &file).enter()` adds the
+role without creating a span. The span's own endpoints keep their original
+roles; adding a role to its work does not create two extra mentions of the
+entity. Invalid bindings produce a diagnostic and a process recording
+reports the gap at shutdown. Checked snapshot construction remains available.
+
+Guards stay on one thread. Each `in_scope` callback or instrumented poll
+starts from its borrowed snapshot, even inside a guard. The first guard
+inside that callback identifies its own stack of overrides. A thread reuses
+storage across entries; readers release the stack borrow before calling
+formatters and sinks. Futures use `.instrument(span)` or `with!(...).scope(work)`
+so yielding returns the thread to its previous context.
+
 Each local logging scope defines a sequence of log records, emitted in
 ascending sequence order. The OTel instrumentation scope carries the
 defining attributes, and its associated records are grouped under that

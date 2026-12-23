@@ -12,30 +12,25 @@ Suppose two requests share a lock. `metadata_lock` is the recorder's
 reference to it. Here's how the query planner reports a wait:
 
 ```rust
-span!("plan query").in_scope(|| {
-    info!("waiting for {}", contested = &metadata_lock);
-    // Acquire the lock and plan the query here.
-});
+let _plan = span!("plan query").enter();
+info!("waiting for {}", contested = &metadata_lock);
 ```
 
-`span!` starts a timed operation. `in_scope` makes it current for the
-block. Here the span ends when the block returns and the span drops.
-The message tells us which lock; the span tells us which operation.
+`span!` starts a timed operation. `.enter()` makes it current until
+`_plan` drops. The message tells us which lock; the span tells us
+which operation.
 
-The other request already holds the lock. It puts that fact in **context**:
-an association that every log call in a scope inherits. `read_metadata`
-doesn't even need a lock parameter.
+The other request already holds the lock. It puts that fact in **context**
+so every log call in the operation inherits it, even inside `read_metadata`.
 
 ```rust
+let _refresh = span!("refresh catalog").with(held, &metadata_lock).enter();
+read_metadata();
+
 fn read_metadata() {
     info!("reading column types");
     info!("rebuilding the index");
 }
-
-let while_holding_lock = held.context(&metadata_lock)?;
-span!("refresh catalog").in_scope(|| {
-    while_holding_lock.in_scope(read_metadata);
-});
 ```
 
 `held` and `contested` are two **roles** for the same entity. Select
@@ -49,6 +44,35 @@ span!("refresh catalog").in_scope(|| {
 
 Now you can see what the holder was doing while the planner waited.
 A different lock also called `metadata` has its own log.
+
+## Let the scope follow the work
+
+If the lock is held for only part of a function, put `with!` in that block.
+The association ends on the way out, including an early return with `?`.
+
+```rust
+use sprintr_prototype::prelude::*;
+
+let _refresh = span!("refresh catalog").enter();
+{
+    let _held = with!(held = &metadata_lock).enter();
+    info!("reading column types");
+    read_columns()?;
+}
+info!("publishing catalog");
+```
+
+For async code, attach the span to the **future** instead of keeping a
+thread-local guard across `.await`:
+
+```rust
+read_columns_async()
+    .instrument(span!("refresh catalog").with(held, &metadata_lock))
+    .await?;
+```
+
+The future's logs carry the lock while it runs. When it yields, the next
+task on that thread sees its own context.
 
 ## Where does `metadata_lock` come from?
 
