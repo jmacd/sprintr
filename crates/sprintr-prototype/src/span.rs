@@ -261,10 +261,51 @@ impl Start {
 #[must_use = "dropping the span closes it"]
 pub struct Span {
     context: Context,
+    original_roles: Option<crate::context::Bindings>,
     entities: Option<LocalEntities>,
 }
 
+/// A synchronous span. Restore the caller before closing the owned span.
+/// Do not carry this guard across `.await`; instrument the future instead.
+#[must_use = "bind the guard to a local variable to keep the span active"]
+pub struct EnteredSpan {
+    _scope: crate::Entered,
+    _span: Span,
+}
+
 impl Span {
+    /// Add a role to work inside this span. Both endpoints retain the roles
+    /// present at creation. Invalid associations are diagnosed and skipped.
+    pub fn with<'a>(
+        self,
+        role: crate::Attribute<EntityHandle>,
+        entity: impl Into<crate::ContextEntity<'a>>,
+    ) -> Self {
+        match role.context(entity) {
+            Ok(binding) => self.with_binding(binding),
+            Err(error) => {
+                crate::process::context_error(error);
+                self
+            }
+        }
+    }
+
+    /// Like [`Span::with`], but reuse an already validated and encoded role.
+    pub fn with_binding(mut self, binding: crate::EntityContext) -> Self {
+        self.original_roles
+            .get_or_insert_with(|| self.context.bindings.clone());
+        self.context.insert(binding);
+        self
+    }
+
+    /// Enter until the guard drops, then end this span exactly once.
+    pub fn enter(self) -> EnteredSpan {
+        EnteredSpan {
+            _scope: self.context.clone().enter(),
+            _span: self,
+        }
+    }
+
     /// Export the already accepted definition without transferring lifecycle
     /// ownership. `guid` identifies this process execution, not the peer.
     pub fn export(&self, guid: NonZeroU128) -> Option<crate::GlobalEntityRef> {
@@ -286,7 +327,11 @@ impl Span {
         if context.span().is_some() {
             context.trace_entity = entities.as_ref().map(|e| e.trace.clone());
         }
-        Self { context, entities }
+        Self {
+            context,
+            original_roles: None,
+            entities,
+        }
     }
 
     pub fn trace(&self) -> Option<&Trace> {
@@ -358,6 +403,9 @@ impl StructuredValue for Span {
 impl Drop for Span {
     fn drop(&mut self) {
         if self.context.span().is_some() {
+            if let Some(original) = self.original_roles.take() {
+                self.context.bindings = original;
+            }
             self.context.in_scope(end_event);
         }
     }

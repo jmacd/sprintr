@@ -34,7 +34,7 @@ use runtime::{Collision, runtime};
 use statement::Statement;
 use stream::StreamState;
 
-pub use context::{Context, ContextEntity, EntityContext};
+pub use context::{Context, ContextEntity, EnterContext, Entered, EntityContext};
 pub use declare::{Attribute, Entity, Named, SpanAttribute};
 pub use entity::BorrowedArgument as Value;
 pub use entity::{
@@ -45,7 +45,7 @@ pub use instrument::{Instrument, Instrumented};
 pub use process::{ProcessRecording, in_recorder, is_writing, start_legible};
 pub use replay::{ReplayMode, replay};
 pub use span::observation_ids;
-pub use span::{Span, SpanOwner, SpanRef, Trace};
+pub use span::{EnteredSpan, Span, SpanOwner, SpanRef, Trace};
 pub use sprintr_message::{
     Argument, ArgumentBinding, ContextRef, Definition, EncodeDefinition,
     GlobalEntityRef as GlobalEntityAddress, GlobalRecordRef, IdScope, IdentityValue, Message,
@@ -62,7 +62,7 @@ pub use stack::{DEFAULT_STACK_DEPTH, MAX_STACK_DEPTH, set_stack_limit};
 /// Context helpers. Import `with!` here and use `#[sprintr_prototype::with]`
 /// on functions; Rust places both kinds of macro in the same namespace.
 pub mod prelude {
-    pub use crate::Instrument;
+    pub use crate::{EnterContext, Instrument};
     pub use sprintr_prototype_macros::with;
 }
 

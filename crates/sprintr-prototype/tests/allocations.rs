@@ -174,3 +174,44 @@ fn warmed_span_event_does_not_allocate() {
     });
     assert_eq!(measured.count_total, 0, "{measured:?}");
 }
+
+/// Scenario: reuse a prepared binding in a hot loop and poll a suspended future.
+/// Guarantees: warmed entry, event recording, poll and exit reuse storage.
+#[test]
+fn warmed_guards_and_polls_do_not_allocate() {
+    use sprintr_prototype::prelude::*;
+    use std::task::{Context as TaskContext, Waker};
+
+    entities! {
+        /// Local item
+        #[anonymous]
+        item = "test.item";
+    }
+    attributes! {
+        /// Current item
+        active: entity(item) = "test.active";
+    }
+    let handle = item.new(serde_json::json!({})).unwrap();
+    let prepared = active.context(&handle).unwrap();
+    let mut logger = Logger::new(io::sink());
+    let mut cx = TaskContext::from_waker(Waker::noop());
+    logger.start().unwrap();
+    let measured = logger.with_default(|| {
+        let _parent = span!("parent").enter();
+        let mut task = std::pin::pin!(
+            std::future::pending::<()>().instrument(span!("child").with_binding(prepared.clone()))
+        );
+        let mut tick = || {
+            let _role = with!(prepared).enter();
+            info!("processing");
+            assert!(task.as_mut().poll(&mut cx).is_pending());
+        };
+        tick();
+        allocation_counter::measure(|| {
+            for _ in 0..128 {
+                tick();
+            }
+        })
+    });
+    assert_eq!(measured.count_total, 0, "{measured:?}");
+}

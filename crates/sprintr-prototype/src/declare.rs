@@ -135,11 +135,19 @@ impl RelationMeta {
 ///
 /// Positional arguments support `str`, `u64`, and `entity(relation)`; `[u64]` describes stack metadata.
 pub struct Attribute<T: ?Sized> {
-    meta: RelationMeta,
+    meta: &'static RelationMeta,
     label: &'static [u8],
     reference: &'static [u8],
     // The static declaration accepts T; it never owns a thread-local value.
     value_type: PhantomData<fn(&T)>,
+}
+
+// Copies must still resolve to the original declaration in the catalog.
+impl<T: ?Sized> Copy for Attribute<T> {}
+impl<T: ?Sized> Clone for Attribute<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
 }
 
 /// One typed binding owned by a span start, distinct from a positional argument.
@@ -150,13 +158,17 @@ pub struct SpanAttribute(
 
 impl Attribute<[String]> {
     pub fn bind(&'static self, value: &[String]) -> SpanAttribute {
-        SpanAttribute(&self.meta, serde_json::json!(value))
+        SpanAttribute(self.meta, serde_json::json!(value))
     }
 }
 
 impl<T: ?Sized> Attribute<T> {
     #[doc(hidden)]
-    pub const fn __new(meta: RelationMeta, label: &'static [u8], reference: &'static [u8]) -> Self {
+    pub const fn __new(
+        meta: &'static RelationMeta,
+        label: &'static [u8],
+        reference: &'static [u8],
+    ) -> Self {
         Self {
             meta,
             label,
@@ -175,8 +187,8 @@ impl<T: ?Sized> Attribute<T> {
     }
 
     #[doc(hidden)]
-    pub const fn __meta(&'static self) -> &'static RelationMeta {
-        &self.meta
+    pub const fn __meta(&self) -> &'static RelationMeta {
+        self.meta
     }
 
     #[doc(hidden)]
@@ -192,7 +204,7 @@ impl<T: ?Sized> Attribute<T> {
 
 impl Attribute<str> {
     pub fn bind(&'static self, value: impl Into<String>) -> SpanAttribute {
-        SpanAttribute(&self.meta, serde_json::Value::String(value.into()))
+        SpanAttribute(self.meta, serde_json::Value::String(value.into()))
     }
 
     #[doc(hidden)]
@@ -213,7 +225,7 @@ impl Attribute<str> {
 
 impl Attribute<u64> {
     pub fn bind(&'static self, value: u64) -> SpanAttribute {
-        SpanAttribute(&self.meta, value.into())
+        SpanAttribute(self.meta, value.into())
     }
 
     #[doc(hidden)]

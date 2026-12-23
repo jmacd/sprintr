@@ -10,7 +10,13 @@ on:
       - crates/sprintr-otap/src/recording.rs
       - crates/sprintr-otap/src/recording/**
       - crates/sprintr-prototype/src/lib.rs
+      - crates/sprintr-prototype/src/context.rs
+      - crates/sprintr-prototype/src/span.rs
+      - crates/sprintr-prototype/src/declare.rs
+      - crates/sprintr-prototype-macros/src/lib.rs
       - crates/sprintr-prototype/src/process.rs
+      - crates/sprintr-prototype/tests/context*.rs
+      - crates/sprintr-prototype/tests/allocations.rs
       - crates/sprintr-prototype/tests/legible.rs
       - crates/sprintr-prototype/src/otap.rs
       - crates/sprintr-prototype/src/otap/**
@@ -30,6 +36,8 @@ jobs:
       - run: git submodule update --init --depth 1 -- tools/otel-arrow
       - name: Replay legible output without OTAP
         run: cargo test --locked -p sprintr-prototype --no-default-features --test legible --test startup
+      - name: Check lexical guards, async context and warm allocations
+        run: cargo test --locked -p sprintr-prototype --features otap --test context --test context_failure --test allocations
       - name: Check published references and record budgets
         run: cargo test --locked -p sprintr-prototype --features otap --lib --test entities --test spans --test stack_limit --test process_otap --test threaded_otap
       - name: Record the producer baseline

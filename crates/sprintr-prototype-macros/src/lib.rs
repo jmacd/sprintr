@@ -260,11 +260,10 @@ fn attribute(root: &Path, item: AttributeItem) -> syn::Result<Tokens> {
     Ok(quote! {
         #(#docs)*
         #[allow(non_upper_case_globals)]
-        #vis static #ident: #root::Attribute<#ty> = #root::Attribute::__new(
-            #meta,
-            #label,
-            #reference,
-        );
+        #vis static #ident: #root::Attribute<#ty> = {
+            static META: #root::__private::RelationMeta = #meta;
+            #root::Attribute::__new(&META, #label, #reference)
+        };
         #registration
     })
 }

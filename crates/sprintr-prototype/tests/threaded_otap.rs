@@ -2,8 +2,9 @@
 #![cfg(feature = "otap")]
 
 use sprintr_prototype::{
-    attributes, context, entities,
+    attributes, context, entities, info,
     otap::{ConcurrentSink, LogRow, Logger, Scalar, Sink},
+    span,
 };
 use std::{
     io,
@@ -20,6 +21,49 @@ entities! {
 attributes! {
     /// The file handed to a worker
     input: entity(file) = "test.input";
+}
+
+/// Scenario: a span supplies a published file to an otherwise ordinary helper.
+/// Guarantees: only the helper carries the file, with the same span ID as both endpoints.
+#[test]
+fn fluent_role_is_a_direct_use_only_inside_the_span() {
+    #[derive(Default)]
+    struct Rows(Vec<(u64, Option<String>)>);
+    impl Sink for &mut Rows {
+        fn accept(&mut self, row: LogRow<'_>) -> io::Result<()> {
+            if let Some((ids, _)) = row.span {
+                let mut roles = row.context.iter();
+                let target = roles.next().map(|(key, bytes)| {
+                    assert_eq!(key, "context.test.input");
+                    let map: serde_json::Value = serde_cbor::from_slice(bytes).unwrap();
+                    map["$ref"].as_str().unwrap().to_owned()
+                });
+                assert!(roles.next().is_none());
+                self.0.push((ids.span_id.get(), target));
+            }
+            Ok(())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut rows = Rows::default();
+    let mut logger = Logger::new(&mut rows, 65536usize.try_into().unwrap());
+    logger.start().unwrap();
+    let published = logger.with_default(|| {
+        let target = file
+            .publish(NonZeroU128::MIN, serde_json::json!({"name":"data"}))
+            .unwrap();
+        let _read = span!("read").with(input, &target).enter();
+        info!("reading bytes");
+        target
+    });
+    drop(logger);
+    let id = rows.0[0].0;
+    assert_eq!(
+        rows.0,
+        [(id, None), (id, Some(published.to_string())), (id, None)]
+    );
 }
 
 struct Capture {
