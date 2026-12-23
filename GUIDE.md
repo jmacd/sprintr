@@ -35,7 +35,8 @@ cargo run --locked -q -p sprintr-prototype --example rpc_lock > calls.jsonl
 cargo run --locked -q -p sprintr-prototype --example json_lines -- replay < calls.jsonl
 ```
 
-Read `client` and `server` together. Each client starts a root span.
+Read `client` and `handle` together. Each client starts a root span.
+The [transport](crates/sprintr-prototype/examples/rpc_lock/wire.rs) handles TCP and the headers.
 `inject` writes the W3C `traceparent` value (version, trace ID, client
 span ID, flags) and optional `tracestate`. The example adds `sprintr-start`,
 the address of the client's start record. This shortcut works because
@@ -48,9 +49,10 @@ a child with its own span ID. In the JSON, follow `span.parent` on the
 server start back to the matching client start. Their `trace.start`
 references agree. The two clients have different trace IDs.
 
-[`InstrumentedMutex`](crates/sprintr-prototype/examples/rpc_lock/mutex.rs)
-creates one `server.lock` entity for its `Mutex<u64>`. The `name` field
-describes it; two locks named `counter` still have distinct identities.
+`main` gives the [instrumented mutex](crates/sprintr-prototype/examples/rpc_lock/mutex.rs)
+the name `counter` within server `west`. Both handlers refer to
+`server.lock:[["west"],["counter"]]`. A `counter` on `east` has a different
+identity. Repeating the name on `west` refers to the same logical lock.
 `lock()` first tries `try_lock()` and reports a wait only on `WouldBlock`.
 The demo adds a two-party barrier so the winner holds the lock until the
 other handler tries it. Either client can win.

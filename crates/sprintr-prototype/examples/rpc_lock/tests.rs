@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
-use sprintr_prototype::{Logger, Message, Renderer};
+use sprintr_prototype::{Logger, Message, Renderer, TracePropagation};
+use std::{collections::BTreeMap, thread};
+use wire::Headers;
 
 /// Scenario: only the request headers travel from a client to a fresh worker.
 /// Guarantees: replay resolves the exact parent and trace, including flags
@@ -16,16 +18,15 @@ fn headers_continue_the_client_root() -> io::Result<()> {
     };
     let mut client = logger.with_default(|| span!("client"));
     logger.with_default(|| client.set_propagation(state.clone()));
-    let local = InstrumentedMutex::new("client only", ());
-    let mut bytes = Vec::new();
+    let local = InstrumentedMutex::new(lock.within(&server.named("client")).named("local"), ());
+    let mut headers = Headers::new();
     logger.with_default(|| {
         client.in_scope(|| {
             let _held = local.lock().unwrap();
-            inject(&Context::current(), &mut bytes)
+            inject(&Context::current(), &mut headers);
         })
-    })?;
-    let headers = read_headers(&mut bytes.as_slice())?;
-    let server = thread::spawn(move || {
+    });
+    let worker = thread::spawn(move || {
         assert!(!Context::has_current_span());
         let mut logger = Logger::new(Vec::new());
         logger.start().unwrap();
@@ -33,7 +34,7 @@ fn headers_continue_the_client_root() -> io::Result<()> {
             let _parent = extract(&headers).enter();
             let child = span!("server");
             assert_eq!(child.context().propagation(), &state);
-            assert!(child.context().get(&mutex::held).unwrap().is_none());
+            assert!(child.context().get(&held).unwrap().is_none());
         });
         assert!(!Context::has_current_span());
         logger.into_inner()
@@ -44,7 +45,7 @@ fn headers_continue_the_client_root() -> io::Result<()> {
 
     let mut reader = Renderer::default();
     let mut starts = Vec::new();
-    for bytes in [logger.into_inner(), server] {
+    for bytes in [logger.into_inner(), worker] {
         for event in serde_json::Deserializer::from_slice(&bytes).into_iter::<Message>() {
             let event = event?;
             reader.render(&event).unwrap();
@@ -63,12 +64,12 @@ fn headers_continue_the_client_root() -> io::Result<()> {
     Ok(())
 }
 
-/// Scenario: nested critical sections reuse the same name on two different mutexes.
+/// Scenario: two servers each have a lock called "counter".
 /// Guarantees: each guard carries its own identity, restoring the caller on drop.
 #[test]
 fn guard_scopes_follow_the_actual_mutex() -> io::Result<()> {
-    let first = InstrumentedMutex::new("counter", 0);
-    let second = InstrumentedMutex::new("counter", 0);
+    let first = InstrumentedMutex::new(lock.within(&server.named("west")).named("counter"), 0);
+    let second = InstrumentedMutex::new(lock.within(&server.named("east")).named("counter"), 0);
     let mut logger = Logger::new(Vec::new());
     logger.start()?;
     logger.with_default(|| {
@@ -96,9 +97,14 @@ fn guard_scopes_follow_the_actual_mutex() -> io::Result<()> {
         let text = reader.render_body(&event).unwrap();
         roles.insert(text, event.context.get("server.held").cloned());
     }
-    assert!(roles["first"].is_some());
-    assert!(roles["second"].is_some());
-    assert_ne!(roles["first"], roles["second"]);
+    assert_eq!(
+        roles["first"].as_ref().unwrap().entity,
+        r#"server.lock:[["west"],["counter"]]"#
+    );
+    assert_eq!(
+        roles["second"].as_ref().unwrap().entity,
+        r#"server.lock:[["east"],["counter"]]"#
+    );
     assert_eq!(roles["first"], roles["first again"]);
     assert!(roles["outside"].is_none());
     Ok(())
@@ -108,7 +114,7 @@ fn guard_scopes_follow_the_actual_mutex() -> io::Result<()> {
 /// Guarantees: the poisoned guard still protects the data and carries the role.
 #[test]
 fn recover_a_poisoned_guard() {
-    let counter = InstrumentedMutex::new("counter", 0);
+    let counter = InstrumentedMutex::new(lock.within(&server.named("west")).named("counter"), 0);
     thread::scope(|scope| {
         let panic = scope.spawn(|| {
             let mut logger = Logger::new(io::sink());
@@ -130,9 +136,9 @@ fn recover_a_poisoned_guard() {
         };
         let value = error.into_inner();
         assert_eq!(*value, 42);
-        assert!(Context::current().get(&mutex::held).unwrap().is_some());
+        assert!(Context::current().get(&held).unwrap().is_some());
         drop(value);
-        assert!(Context::current().get(&mutex::held).unwrap().is_none());
+        assert!(Context::current().get(&held).unwrap().is_none());
     });
 }
 

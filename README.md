@@ -6,13 +6,22 @@ Sprintr (Structured PRINT in Rust) lets you refer to an **entity** in a log
 message. An entity is a particular object, like a file, a session or the
 lock protecting a database's metadata.
 
-In the [RPC example](crates/sprintr-prototype/examples/rpc_lock.rs), two
-clients call `increment`. Each call starts a separate trace. Both server
-handlers use the same counter:
+## Two requests, one lock
+
+In the [RPC example](crates/sprintr-prototype/examples/rpc_lock.rs), Ada
+and Grace each ask a server to increment a counter. The server names its
+lock once:
 
 ```rust
-let counter = InstrumentedMutex::new("counter", 0_u64);
+let service = server.named("west");
+let counter_lock = lock.within(&service).named("counter");
+let counter = InstrumentedMutex::new(counter_lock, 0_u64);
+```
 
+`counter` is unique within `west`. A server called `east` can have its
+own `counter`. Each handler uses the mutex as usual:
+
+```rust
 let mut value = counter.lock().unwrap();
 *value += 1;
 info!("counter is now {}", count = *value);
@@ -23,54 +32,38 @@ records who waits and who acquires the lock. Its guard adds `server.held`
 to the `info!` record above. Dropping the guard releases the mutex and
 ends the association. [Follow the lock across both traces](GUIDE.md#two-clients-one-lock).
 
-## Who holds the lock my query is waiting for?
+## What was the other request doing?
 
-Suppose two requests share a lock. `metadata_lock` is the recorder's
-reference to it. Here's how the query planner reports a wait:
-
-```rust
-let _plan = span!("plan query").enter();
-info!("waiting for {}", contested = &metadata_lock);
-```
-
-`span!` starts a timed operation. `.enter()` makes it current until
-`_plan` drops. The message tells us which lock; the span tells us
-which operation.
-
-The other request already holds the lock. It puts that fact in **context**
-so every log call in the operation inherits it, even inside `read_metadata`.
+Each client starts its own trace. The [RPC headers](crates/sprintr-prototype/examples/rpc_lock/wire.rs)
+carry that trace to the server, where the handler starts a child span:
 
 ```rust
-let _refresh = span!("refresh catalog").with(held, &metadata_lock).enter();
-read_metadata();
-
-fn read_metadata() {
-    info!("reading column types");
-    info!("rebuilding the index");
-}
+let _parent = extract(&request.headers).enter();
+let _handler = span!("server: {:s}", request.method).enter();
 ```
 
-`held` and `contested` are two **roles** for the same entity. Select
-`metadata` in the browser to see that lock's **virtual log**:
+`span!` starts a timed operation. `.enter()` makes it current until the
+guard drops. Follow one trace to see a single call. Follow the **lock**
+to see both calls. Here are three entries from its virtual log in a run
+where Ada got there first:
 
-| Span | Message | Link to the lock |
+| Client | Server event | Role of `west`'s `counter` |
 |---|---|---|
-| `refresh catalog` | reading column types | `held` in context |
-| `plan query` | waiting for metadata | `contested` in the sentence |
-| `refresh catalog` | rebuilding the index | `held` in context |
-
-Now you can see what the holder was doing while the planner waited.
-A different lock also called `metadata` has its own log.
+| Grace | waiting for the lock | `server.waiting_for` |
+| Ada | counter is now 1 | `server.held` |
+| Grace | counter is now 2 | `server.held` |
 
 ## Let the scope follow the work
 
-If the lock is held for only part of a function, put `with!` in that block.
-The association ends on the way out, including an early return with `?`.
+**Context** lets a helper inherit a fact without adding a parameter.
+For example, here's how to record a critical section by hand. `with!`
+applies just to the block, including calls made inside `read_columns`.
 
 ```rust
 use sprintr_prototype::prelude::*;
 
 let _refresh = span!("refresh catalog").enter();
+let metadata_lock = lock.within(&service).named("metadata");
 {
     let _held = with!(held = &metadata_lock).enter();
     info!("reading column types");
@@ -91,48 +84,23 @@ read_columns_async()
 The future's logs carry the lock while it runs. When it yields, the next
 task on that thread sees its own context.
 
-## Where does `metadata_lock` come from?
-
-When the application creates the lock, `lock.publish` writes its definition
-to the current recording and returns a reference. Share that reference
-with both requests. Publishing twice would describe two distinct locks.
-
-<details>
-<summary>Declare the lock and its roles, then publish one instance</summary>
-
-`#[anonymous]` means Sprintr assigns each lock its own ID.
+## Where is a name unique?
 
 ```rust
 entities! {
-    /// A process-local lock
-    #[anonymous]
-    lock = "recording.lock";
-}
-attributes! {
-    /// Lock acquired or released by the request
-    held: entity(lock) = "recording.held";
-    /// Lock the request is waiting for
-    contested: entity(lock) = "recording.contested";
+    /// An RPC server
+    #[named(global)]
+    server: &'static str = "server";
+    /// A lock named within one server
+    #[named(within = server)]
+    lock: &'static str = "server.lock";
 }
 ```
 
-`execution_id` identifies this run of the program. A Rust struct describes
-the lock. `display.name` supplies the browser label.
-
-```rust
-#[derive(serde::Serialize)]
-struct LockDescription<'a> {
-    #[serde(rename = "display.name")]
-    name: &'a str,
-}
-
-let metadata_lock = lock.publish(execution_id, LockDescription { name: "metadata" })?;
-```
-
-If your objects already have IDs, [declare where they're unique](crates/sprintr-prototype/README.md#globally-and-locally-named-entities).
-For example, two pipelines can each have a node named `batch`.
-
-</details>
+Rust checks the key and the type of the enclosing entity. The first
+recorded use supplies the definition. If a name is just a label and two
+objects can share it, use an [anonymous entity](crates/sprintr-prototype/README.md#defining-and-reusing-an-anonymous-object)
+to give each object its own identity.
 
 ## One argument, two jobs
 

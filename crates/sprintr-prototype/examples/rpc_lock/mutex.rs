@@ -1,63 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use serde::Serialize;
-use sprintr_prototype::{Entered, EntityContext, EntityHandle, attributes, entities, info};
+use super::{held, lock, waiting_for};
+use sprintr_prototype::{Entered, NamedHandle, info, prelude::*};
 use std::{
-    io::{self, Write},
     ops::{Deref, DerefMut},
     sync::{Barrier, LockResult, Mutex, MutexGuard, PoisonError, TryLockError, TryLockResult},
 };
 
-entities! {
-    /// One mutex in the server
-    #[anonymous]
-    lock = "server.lock";
-}
-attributes! {
-    /// Lock this handler is waiting for
-    waiting_for: entity(lock) = "server.waiting_for";
-    /// Lock this handler holds
-    pub(super) held: entity(lock) = "server.held";
-}
-
-#[derive(Serialize)]
-struct LockDescription<'a> {
-    name: &'a str,
-}
-
-struct Observation {
-    entity: EntityHandle,
-    holding: EntityContext,
-}
-
-impl Observation {
-    fn new(name: &str) -> io::Result<Self> {
-        let entity = lock.new(LockDescription { name })?;
-        Ok(Self {
-            holding: held.context(&entity)?,
-            entity,
-        })
-    }
-}
-
 pub(super) struct InstrumentedMutex<T> {
     inner: Mutex<T>,
-    observation: Option<Observation>,
+    identity: NamedHandle<lock>,
     rendezvous: Option<Barrier>,
 }
 
 impl<T> InstrumentedMutex<T> {
-    pub(super) fn new(name: &str, value: T) -> Self {
-        let observation = match Observation::new(name) {
-            Ok(observation) => Some(observation),
-            Err(error) => {
-                let _ = writeln!(io::stderr().lock(), "cannot record lock {name}: {error}");
-                None
-            }
-        };
+    pub(super) fn new(identity: NamedHandle<lock>, value: T) -> Self {
         Self {
             inner: Mutex::new(value),
-            observation,
+            identity,
             rendezvous: None,
         }
     }
@@ -69,13 +29,10 @@ impl<T> InstrumentedMutex<T> {
     }
 
     fn acquired<'a>(&self, inner: MutexGuard<'a, T>) -> Guard<'a, T> {
-        let scope = self.observation.as_ref().map(|observation| {
-            info!("acquired {}", held = &observation.entity);
-            observation.holding.enter()
-        });
+        info!("acquired {}", held = &self.identity);
         Guard {
             inner,
-            _held: scope,
+            _held: with!(held = &self.identity).enter(),
         }
     }
 
@@ -91,10 +48,8 @@ impl<T> InstrumentedMutex<T> {
 
     pub(super) fn lock(&self) -> LockResult<Guard<'_, T>> {
         let attempt = self.try_lock();
-        if matches!(attempt, Err(TryLockError::WouldBlock))
-            && let Some(observation) = &self.observation
-        {
-            info!("waiting for {}", waiting_for = &observation.entity);
+        if matches!(attempt, Err(TryLockError::WouldBlock)) {
+            info!("waiting for {}", waiting_for = &self.identity);
         }
         if let Some(barrier) = &self.rendezvous {
             barrier.wait();
@@ -120,7 +75,7 @@ impl<T> Deref for InstrumentedMutex<T> {
 
 pub(super) struct Guard<'a, T> {
     inner: MutexGuard<'a, T>,
-    _held: Option<Entered>,
+    _held: Entered,
 }
 
 impl<T> Deref for Guard<'_, T> {
