@@ -24,10 +24,21 @@ fn only_the_failed_handler_links_to_the_overflow() -> io::Result<()> {
 
     let mut reader = Renderer::default();
     let mut outcomes = Vec::new();
+    let mut handler = None;
+    let mut exceptions = Vec::new();
     for event in serde_json::Deserializer::from_slice(&logger.into_inner()).into_iter::<Message>() {
         let event = event?;
         let body = reader.render_body(&event).unwrap();
-        if body.starts_with("counter overflow at ") {
+        if body == "server: increment Grace" {
+            handler = event.address().unwrap();
+        }
+        if event.defs.keys().any(|key| key.starts_with("exception:")) {
+            exceptions.push(event.address().unwrap().unwrap());
+            assert_eq!(body, format!("counter overflow at {}", u64::MAX));
+            assert_eq!(
+                event.span_links().unwrap().unwrap().current.address,
+                handler.unwrap()
+            );
             assert_eq!(
                 event.context["server.held"].entity,
                 r#"server.lock:[["west"],["counter"]]"#
@@ -49,12 +60,7 @@ fn only_the_failed_handler_links_to_the_overflow() -> io::Result<()> {
             ("err".into(), Some(failure.to_string()))
         ]
     );
-    let chain = reader.exception_chain(failure.origin(), |_| None).unwrap();
-    assert!(chain.contains("cannot handle increment Grace"));
-    assert!(chain.contains(&format!(
-        "Caused by: Reason: counter overflow at {}",
-        u64::MAX
-    )));
+    assert_eq!(exceptions, [failure.origin()]);
     Ok(())
 }
 

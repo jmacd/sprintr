@@ -40,12 +40,14 @@ ends the association. [Follow the lock across both traces](GUIDE.md#two-clients-
 The handler reports the result and returns it to the transport:
 
 ```rust
-let result = increment(counter).map_err(because!("cannot handle {:s}", request.method));
+let result = increment(counter);
 info!("handler finished: {}", outcome = result);
 result
 ```
 
-`outcome: result = "server.outcome"` records `ok` or `err`.
+`outcome: result = "server.outcome"` records `ok` or `err`. On failure,
+`server.outcome.error` points directly to the error from `increment`.
+The server span identifies the request.
 [Try `--overflow`](GUIDE.md#follow-a-rejected-increment)
 to see the second handler report the failure after releasing the lock.
 

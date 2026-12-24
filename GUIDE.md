@@ -77,8 +77,8 @@ The counter starts at `u64::MAX - 1`. The first handler reaches the maximum
 and logs `handler finished: ok`. The second leaves the value unchanged and
 logs `handler finished: err`. Either client can be second.
 
-Follow `server.outcome.error` on the failed report to `cannot handle
-increment ...`, then `exception.cause` to `counter overflow at ...`.
+Follow `server.outcome.error` on the failed report directly to `counter
+overflow at ...`. Its enclosing server span names the request.
 The overflow carries `counter.value` and `server.held` from inside the
 critical section. The handler reports the borrowed `Result` after the
 guard drops, so the report itself has no `server.held`. The client

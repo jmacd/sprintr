@@ -5,7 +5,7 @@
 //! Add `-- --overflow` to let only the first increment succeed.
 
 use sprintr_prototype::{
-    Context, Reason, attributes, because, entities, info, prelude::*, reason, span, warn,
+    Context, Reason, attributes, entities, info, prelude::*, reason, span, warn,
 };
 use std::{io, net::SocketAddr};
 
@@ -64,7 +64,7 @@ fn handle(request: Request, counter: &InstrumentedMutex<u64>) -> Result<u64, Rea
     let _parent = extract(&request.headers).enter();
     let _handler = span!("server: {:s}", request.method).enter();
 
-    let result = increment(counter).map_err(because!("cannot handle {:s}", request.method));
+    let result = increment(counter);
     info!("handler finished: {}", outcome = result);
     result
 }
