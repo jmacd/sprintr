@@ -13,6 +13,9 @@ on:
       - crates/sprintr-prototype/src/context.rs
       - crates/sprintr-prototype/src/span.rs
       - crates/sprintr-prototype/src/declare.rs
+      - crates/sprintr-prototype/src/exception.rs
+      - crates/sprintr-prototype/src/exception/**
+      - crates/sprintr-prototype/tests/exceptions.rs
       - crates/sprintr-prototype-macros/src/lib.rs
       - crates/sprintr-prototype/src/process.rs
       - crates/sprintr-prototype/tests/context*.rs
@@ -39,7 +42,7 @@ jobs:
       - name: Check lexical guards, async context and warm allocations
         run: cargo test --locked -p sprintr-prototype --features otap --test context --test context_failure --test allocations
       - name: Check published references and record budgets
-        run: cargo test --locked -p sprintr-prototype --features otap --lib --test entities --test spans --test stack_limit --test process_otap --test threaded_otap
+        run: cargo test --locked -p sprintr-prototype --features otap --lib --test entities --test exceptions --test spans --test stack_limit --test process_otap --test threaded_otap
       - name: Record the producer baseline
         shell: bash
         run: |

@@ -222,8 +222,12 @@ Pass a `GlobalEntityRef` to a declared entity role in a sentence, e.g.
 `info!("waiting for {}", contested = &shared)`, or use
 `contested.context(&shared)?` to carry it in context. Both `args.<slot>` and
 `context.<role>` store a `$ref` map with the exact definition address.
-The native browser resolves both its record address and entity key. Unrecorded local handles,
-general structured arguments and exceptions still report errors on this output.
+The native browser resolves both its record address and entity key. An
+exception record defines `defs.exception:<uid>` and links to its source
+through `context.exception.cause`. A failed `result` field adds a qualified
+`context.<field>.error` link on the reporting event. Custom sinks supply
+`Sink::execution_guid()` to qualify these links. Unrecorded local handles
+and general structured arguments still report errors on this output.
 
 ```sh
 git submodule update --init -- tools/otel-arrow

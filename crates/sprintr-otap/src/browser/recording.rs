@@ -537,15 +537,15 @@ impl Recording {
              WHERE starts_with(a.key,'defs.log.relation:')",
         )
         .await?;
-        // A qualified definition argument needs a matching statement binding.
-        // A record argument may also be an unbound slot in an older recording.
+        // A bare exception, like a bare record, can occupy an unbound slot.
         if let Some(bad) = self.rows(
             "SELECT x.source,x.field FROM refs x JOIN records r ON r.address=x.source
              LEFT JOIN bindings b ON b.guid=r.guid AND b.field=concat('defs.log.statement:',cast(r.stmt AS VARCHAR))
                  AND b.slot=x.field AND b.arg_label IS NULL
              LEFT JOIN declarations d ON d.guid=r.guid AND d.name=b.name
              WHERE starts_with(x.field,'args.') AND (
-                 (x.definition IS NOT NULL AND (d.entity_type IS NULL OR d.entity_type='log.record'
+                 (x.definition IS NOT NULL AND NOT (b.name IS NULL AND starts_with(x.definition,'defs.exception:'))
+                     AND (d.entity_type IS NULL OR d.entity_type='log.record'
                      OR d.entity_type<>split_part(substr(x.definition,6),':',1)))
                  OR (x.definition IS NULL AND d.name IS NOT NULL AND
                      (d.entity_type IS NULL OR d.entity_type<>'log.record')))

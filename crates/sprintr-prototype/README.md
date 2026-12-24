@@ -605,6 +605,52 @@ pair and associate peer pairs with record links. This creates no new entities
 or context bindings. Ordinary writers and ordinary `span!` usage need none
 of these encoding options.
 
+### Reporting a result
+
+```rust
+use sprintr_prototype::{Reason, attributes, because, info, reason};
+
+attributes! {
+    /// Requested configuration file
+    path: str = "config.path";
+    /// Outcome of this load
+    outcome: result = "config.outcome";
+}
+
+fn load(name: &str) -> Result<String, Reason> {
+    if name.is_empty() {
+        return Err(reason!("missing configuration name"));
+    }
+    std::fs::read_to_string(name)
+        .map_err(because!("cannot read {}", path = name))
+}
+
+fn start(name: &str) -> Result<String, Reason> {
+    let result = load(name);
+    info!("load finished: {}", outcome = result);
+    result
+}
+```
+
+`reason!` owns the typed fields, source location, stack and current context.
+`because!` builds the same kind of diagnostic only on `Err`, retaining the
+original error as its source. `Reason` is `Send + Sync` and works with `?`
+in functions returning `anyhow::Result`. Handling or displaying it emits
+nothing. The first report publishes the cause chain, then the event.
+Later reports of that `Reason`, including its clones, reuse the occurrence.
+
+`result` borrows the result and records `ok` or `err` without inspecting the
+success value. On failure the event also carries `config.outcome.error`,
+a reference to the exception. `outcome.restrict_to_status()` disables that
+traversal for this declaration for the rest of the process.
+
+Ordinary Rust errors expose their sources but have no standard structured
+message or occurrence ID. Sprintr records I/O kind and available OS code
+for `std::io::Error`, and an opaque occurrence for other foreign layers,
+without calling the error's `Display` or `Debug`. Each observation of a
+plain foreign error is independent. Wrap it once with `because!` to share
+the diagnostic across reports.
+
 ### Capturing and referring to errors
 
 Give an ordinary Rust error variant a `StructuredError` payload. `exception!`

@@ -3,7 +3,8 @@
 mod common;
 
 use sprintr_prototype::{
-    Argument, ExceptionRef, Logger, Renderer, StructuredError, attributes, exception, info, span,
+    Argument, ExceptionRef, Logger, Reason, Renderer, StructuredError, attributes, because,
+    exception, info, reason, span,
 };
 use std::{cell::Cell, error::Error, fmt};
 
@@ -20,6 +21,111 @@ attributes! {
     revision: u64 = "config.revision";
     /// Failure reported to the operator
     problem: entity(sprintr_prototype::schema::exception) = "operator.problem";
+    /// Result of an attempt to load the configuration
+    outcome: result = "config.outcome";
+}
+
+#[test]
+fn deferred_reasons_are_reported_once_with_their_original_context_and_typed_cause() {
+    struct Success;
+    let mut logger = common::started_logger();
+    let (inner, outer) = logger.with_default(|| {
+        drop(reason!("ignored"));
+        let success: Result<Success, Reason> = Ok(Success);
+        info!("done: {}", outcome = success);
+        let Ok(Success) = success else { unreachable!() };
+        let inner = span!("lookup").in_scope(|| reason!("bad revision {}", revision = 42u8));
+        let outer = Err::<(), _>(inner.clone())
+            .map_err(because!("read failed"))
+            .unwrap_err();
+        assert_eq!(outer.source().unwrap().to_string(), "bad revision 42");
+        assert!(inner.reference().is_none() && outer.reference().is_none());
+        let result: Result<Success, Reason> = Err(outer.clone());
+        info!("done: {}", outcome = result);
+        info!("again: {}", outcome = result);
+        info!("report {outer}");
+        (inner.reference().unwrap(), outer.reference().unwrap())
+    });
+    let lines = common::lines(&logger.into_inner());
+    assert_eq!(lines.len(), 9);
+    assert_eq!(lines[1].args, [Argument::String("ok".into())]);
+    assert!(lines[1].context.is_empty());
+    assert_eq!(lines[4].args, [Argument::Unsigned(42)]);
+    assert_eq!(
+        lines[4].span_links().unwrap(),
+        lines[3].span_links().unwrap()
+    );
+    assert_eq!(lines[4].address().unwrap(), Some(inner.origin()));
+    for report in &lines[6..8] {
+        assert_eq!(report.args, [Argument::String("err".into())]);
+        assert_eq!(
+            report.context["config.outcome.error"].entity,
+            outer.to_string()
+        );
+    }
+    assert_eq!(
+        lines[8].args,
+        [Argument::Reference {
+            target: outer.to_string()
+        }]
+    );
+    let mut reader = Renderer::default();
+    for line in lines {
+        reader.render(&line).unwrap();
+    }
+    let chain = reader.exception_chain(outer.origin(), |_| None).unwrap();
+    assert!(chain.contains("Caused by: Reason: bad revision 42"));
+}
+
+#[test]
+fn reporting_an_opaque_source_never_formats_it() {
+    #[derive(Debug)]
+    struct Opaque;
+    impl fmt::Display for Opaque {
+        fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
+            panic!("formatted foreign error")
+        }
+    }
+    impl Error for Opaque {}
+    let mut logger = common::started_logger();
+    let outer = logger.with_default(|| {
+        let result = Err::<(), _>(Opaque).map_err(because!("read failed"));
+        info!("done: {}", outcome = result);
+        result.unwrap_err().reference().unwrap()
+    });
+    let mut reader = Renderer::default();
+    for line in common::lines(&logger.into_inner()) {
+        reader.render(&line).unwrap();
+    }
+    let chain = reader.exception_chain(outer.origin(), |_| None).unwrap();
+    assert!(chain.contains("opaque Rust error"));
+}
+
+#[test]
+fn status_only_never_visits_the_error_and_a_rejected_definition_has_no_link() {
+    attributes! {
+        /// Restricted recording
+        restricted: result = "config.restricted";
+    }
+    restricted.restrict_to_status();
+    let mut logger = Logger::new(common::FailNth::new(3));
+    logger.start().unwrap();
+    logger.with_default(|| {
+        let failure = reason!("private");
+        let result: Result<(), _> = Err(failure.clone());
+        info!("restricted: {}", restricted = result);
+        assert!(failure.reference().is_none());
+        info!("rejected: {}", outcome = result);
+        assert!(failure.reference().is_none());
+    });
+    let bytes = logger.into_inner().output;
+    assert!(!String::from_utf8_lossy(&bytes).contains("private"));
+    let lines = common::lines(&bytes);
+    assert_eq!(lines.len(), 3);
+    for line in &lines[1..] {
+        assert_eq!(line.args, [Argument::String("err".into())]);
+        assert!(line.context.is_empty());
+    }
 }
 
 struct CountDebug<'a>(&'a Cell<u32>);

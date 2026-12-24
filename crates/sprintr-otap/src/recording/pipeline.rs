@@ -222,6 +222,7 @@ impl QueueStats {
 
 // Private to the process logger: its one explicit flush is terminal.
 struct Queue {
+    guid: Option<NonZeroU128>,
     tx: Option<flume::Sender<Event>>,
     spare: flume::Receiver<Buffer>,
     queued: Arc<PayloadBudget>,
@@ -235,11 +236,14 @@ struct Queue {
 
 impl Queue {
     fn start(batch: Batch, store: LocalFileSystem) -> io::Result<Self> {
-        Self::spawn(batch.max_bytes, move |inbox| {
+        let guid = batch.guid;
+        let mut queue = Self::spawn(batch.max_bytes, move |inbox| {
             let mut exporter = Exporter::new(store)?;
             batch.consume(inbox, |logs| exporter.write(logs))?;
             exporter.finish()
-        })
+        })?;
+        queue.guid = Some(guid);
+        Ok(queue)
     }
 
     fn spawn(
@@ -266,6 +270,7 @@ impl Queue {
                 }
             })?;
         Ok(Self {
+            guid: None,
             tx: Some(tx),
             spare,
             queued,
@@ -387,6 +392,10 @@ impl ConcurrentSink for Queue {
 }
 
 impl Sink for Queue {
+    fn execution_guid(&self) -> Option<NonZeroU128> {
+        self.guid
+    }
+
     fn accept(&mut self, row: LogRow<'_>) -> io::Result<()> {
         self.accept_shared(row)
     }
@@ -416,7 +425,7 @@ impl Sink for Queue {
 }
 
 struct Batch {
-    guid: String,
+    guid: NonZeroU128,
     scope: String,
     max_rows: u16,
     max_bytes: usize,
@@ -438,7 +447,7 @@ impl Batch {
             ));
         }
         Ok(Self {
-            guid: format!("{guid:032x}"),
+            guid,
             scope,
             max_rows: rows.get(),
             max_bytes: bytes.get(),
@@ -448,7 +457,7 @@ impl Batch {
     }
 
     fn seal(&mut self) -> io::Result<Logs> {
-        let logs = self.columns.seal(&self.guid, &self.threads)?;
+        let logs = self.columns.seal(self.guid, &self.threads)?;
         self.threads.clear();
         Ok(logs)
     }

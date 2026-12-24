@@ -18,6 +18,9 @@ use std::{
     rc::Rc,
 };
 
+mod reason;
+pub use reason::{Reason, ResultAttribute};
+
 /// Application error payload, owned locally. Clones refer to the same failure.
 ///
 /// ```compile_fail
@@ -145,7 +148,7 @@ impl ErrorSite {
     }
 }
 
-type Role = &'static Attribute<EntityHandle>;
+pub(crate) type Role = &'static Attribute<EntityHandle>;
 
 #[doc(hidden)]
 pub enum OwnedField {
@@ -177,6 +180,7 @@ impl OwnedField {
             Value::GlobalRecord(role, t) => Self::GlobalRecord(role, *t),
             Value::GlobalEntity(role, t) => Self::GlobalEntity(role, t.clone()),
             Value::Exception(role, t) => Self::Exception(role, t.copied()),
+            Value::Failed(..) => Self::Invalid("result attributes require a reporting event"),
             Value::Structured(_) => {
                 Self::Invalid("borrowed structured formatter cannot be retained in an exception")
             }
@@ -256,10 +260,36 @@ impl RetainedArgument for crate::GlobalRecordRef {}
 
 #[derive(Clone, Copy)]
 pub(crate) struct Occurrence {
-    id: NonZeroU64,
+    pub id: NonZeroU64,
     pub cause: Option<ExceptionTarget>,
 }
 impl Occurrence {
+    fn publish(
+        fields: &[OwnedField],
+        cause: io::Result<Option<ExceptionTarget>>,
+        emit: impl FnOnce(Self) -> io::Result<Option<RecordAddress>>,
+    ) -> Option<ExceptionTarget> {
+        let uid = next_uid().map(|n| NonZeroU64::new(n).expect("positive entity UID"));
+        let id = uid.as_ref().ok().copied();
+        let origin = accepted_address(uid.and_then(|id| {
+            for field in fields {
+                if let OwnedField::Invalid(why) = field {
+                    return Err(io::Error::other(*why));
+                }
+            }
+            emit(Self { id, cause: cause? })
+        }));
+        Some(ExceptionTarget { id: id?, origin })
+    }
+
+    pub(crate) fn relation(self) -> &'static crate::declare::RelationMeta {
+        if self.cause.is_some() {
+            crate::schema::exception_cause.__meta()
+        } else {
+            crate::schema::exception.__meta()
+        }
+    }
+
     pub(crate) fn write_definition(self, out: &mut impl Write) -> io::Result<()> {
         write!(out, "\"{EXCEPTION}:{}\":{{", self.id)?;
         if let Some(t) = self.cause {
@@ -276,26 +306,9 @@ pub fn capture_exception<const N: usize>(
     fields: [OwnedField; N],
     cause: Option<Cause>,
 ) -> StructuredError {
-    let uid = next_uid().map(|n| NonZeroU64::new(n).expect("positive entity UID"));
-    let mut target = uid
-        .as_ref()
-        .ok()
-        .map(|&id| ExceptionTarget { id, origin: None });
     let stack_pcs: Box<[u64]> = stack.as_ref().map_or(&[][..], |s| *s).into();
-    let origin = accepted_address(uid.and_then(|id| {
-        if let Some(msg) = fields.iter().find_map(|f| {
-            if let OwnedField::Invalid(msg) = f {
-                Some(*msg)
-            } else {
-                None
-            }
-        }) {
-            return Err(io::Error::other(msg));
-        }
-        let occurrence = Occurrence {
-            id,
-            cause: cause.as_ref().map(Cause::target).transpose()?,
-        };
+    let source = cause.as_ref().map(Cause::target).transpose();
+    let target = Occurrence::publish(&fields, source, |occurrence| {
         dispatch(
             site.statement,
             Ok(stack?),
@@ -304,10 +317,7 @@ pub fn capture_exception<const N: usize>(
                 kind: EventKind::Exception(occurrence),
             },
         )
-    }));
-    if let Some(t) = &mut target {
-        t.origin = origin;
-    }
+    });
     StructuredError(Rc::new(Captured {
         site,
         fields: Box::new(fields),

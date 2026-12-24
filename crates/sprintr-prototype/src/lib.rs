@@ -41,7 +41,7 @@ pub use entity::BorrowedArgument as Value;
 pub use entity::{
     EntityHandle, EntityIdentity, GlobalEntityRef, IdentityScopeRef, IdentityValues, Within,
 };
-pub use exception::{ExceptionRef, StructuredError};
+pub use exception::{ExceptionRef, Reason, ResultAttribute, StructuredError};
 pub use instrument::{Instrument, Instrumented};
 pub use named::{EntityKey, NamedHandle};
 pub use process::{ProcessRecording, in_recorder, is_writing, start_legible};
@@ -78,7 +78,7 @@ pub mod log_bridge;
 #[doc(hidden)]
 pub use sprintr_prototype_macros::{
     attributes as __attributes, entities as __entities, exception as __exception,
-    record as __record, span as __span, structured as __structured,
+    reason as __reason, record as __record, span as __span, structured as __structured,
 };
 
 /// Describe how a [`StructuredValue`] formats itself. Call `.encode(out)` on
@@ -90,7 +90,8 @@ macro_rules! structured {
 
 /// Declare attributes. Each doc comment becomes the recorded description.
 ///
-/// Values are `str`, `u64`, or `entity(relation)` for an entity-valued argument.
+/// Values include `str`, `u64`, `result` (status and an optional exception
+/// reference), or `entity(relation)` for an entity-valued argument.
 /// Handles may be lowercase so that logging calls
 /// read like assignments: `info!("{}", account_name = name)`.
 ///
@@ -352,10 +353,36 @@ macro_rules! exception {
     ($variant:path, $($input:tt)*) => { $crate::__exception!($variant; $crate; [$crate::schema::log_kind::EXCEPTION]; $($input)*) };
 }
 
+/// Own a diagnostic without reporting it. An optional final `cause = error`
+/// takes ownership of the underlying error and preserves its source chain.
+#[macro_export]
+macro_rules! reason {
+    ($($input:tt)*) => { $crate::__reason!($crate; [$crate::schema::log_kind::EXCEPTION]; $($input)*) };
+}
+
+/// A lazy `map_err` adapter. The original error becomes the diagnostic's cause.
+#[macro_export]
+macro_rules! because {
+    ($($input:tt)*) => {
+        |__cause| $crate::__reason!([__cause] $crate; [$crate::schema::log_kind::EXCEPTION]; $($input)*)
+    };
+}
+
 #[derive(Clone, Copy)]
 struct EventArgs<'a> {
     values: &'a [BorrowedArgument<'a>],
     kind: EventKind<'a>,
+}
+
+impl EventArgs<'_> {
+    fn failures(
+        &self,
+    ) -> impl Iterator<Item = (exception::Role, sprintr_message::ExceptionTarget)> {
+        self.values.iter().filter_map(|arg| match *arg {
+            Value::Failed(role, target) => Some((role, target)),
+            _ => None,
+        })
+    }
 }
 
 #[derive(Clone, Copy)]

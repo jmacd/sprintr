@@ -126,6 +126,25 @@ comments travel with the recording.
 
 ## Keep the cause when you handle an error
 
+Declare a result attribute and pass the `Result` itself:
+
+```rust
+attributes! {
+    /// Result of loading the configuration
+    outcome: result = "config.outcome";
+}
+
+let result = load_config();
+info!("load finished: {}", outcome = result);
+result
+```
+
+The log borrows `result`. `config.outcome` is `ok` or `err`. On failure,
+`config.outcome.error` links to the exception. Use `reason!` to describe
+a failure or `map_err(because!(...))` to add a layer to its cause chain.
+Both keep the template and typed arguments until the first report.
+[See the complete example](crates/sprintr-prototype/README.md#reporting-a-result).
+
 In the [pipeline example](crates/sprintr-prototype/examples/dfe_hierarchy.rs),
 `flow` refers to the pipeline entity. When a node reports a closed output,
 the pipeline adds the batch ID and a link to the cause:

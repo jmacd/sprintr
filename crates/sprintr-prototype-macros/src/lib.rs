@@ -224,6 +224,41 @@ fn attribute(root: &Path, item: AttributeItem) -> syn::Result<Tokens> {
         ));
     }
     let value = relation_name(&name)?;
+    if matches!(&ty, AttributeType::Value(Type::Path(t)) if t.path.is_ident("result")) {
+        let error_name = LitStr::new(&format!("{value}.error"), name.span());
+        let declaration = |field: Ident, ty: AttributeType, name: LitStr| {
+            attribute(
+                root,
+                AttributeItem {
+                    attrs: docs.clone(),
+                    vis: Visibility::Inherited,
+                    ident: field,
+                    ty,
+                    name,
+                },
+            )
+        };
+        let status = declaration(
+            format_ident!("__status"),
+            AttributeType::Value(syn::parse_quote!(str)),
+            name,
+        )?;
+        let error = declaration(
+            format_ident!("__failure"),
+            AttributeType::Entity(syn::parse_quote!(#root::schema::exception)),
+            error_name,
+        )?;
+        return Ok(quote! {
+            #(#docs)*
+            #[allow(non_upper_case_globals)]
+            #vis static #ident: #root::ResultAttribute = {
+                #status
+                #error
+                static STATUS_ONLY: ::core::sync::atomic::AtomicBool = ::core::sync::atomic::AtomicBool::new(false);
+                #root::ResultAttribute::__new(&__status, &__failure, &STATUS_ONLY)
+            };
+        });
+    }
     let (ty, meta) = match ty {
         AttributeType::Entity(target) => (
             quote!(#root::EntityHandle),
@@ -238,7 +273,7 @@ fn attribute(root: &Path, item: AttributeItem) -> syn::Result<Tokens> {
                 _ => {
                     return Err(syn::Error::new_spanned(
                         ty,
-                        "attribute types are `str`, `[String]`, `u64`, `[u64]`, or `entity(relation)`",
+                        "attribute types are `str`, `[String]`, `u64`, `[u64]`, `result`, or `entity(relation)`",
                     ));
                 }
             };
@@ -878,7 +913,20 @@ impl Parse for ExceptionInput {
 
 #[proc_macro]
 pub fn exception(input: TokenStream) -> TokenStream {
-    let ExceptionInput(variant, mut input) = parse_macro_input!(input as ExceptionInput);
+    let ExceptionInput(variant, input) = parse_macro_input!(input as ExceptionInput);
+    diagnostic(Some(variant), input)
+}
+
+#[proc_macro]
+pub fn reason(input: TokenStream) -> TokenStream {
+    let EventInput(cause, mut input) = parse_macro_input!(input as EventInput);
+    if let Some(cause) = cause {
+        input.arguments.push(syn::parse_quote!(cause = #cause));
+    }
+    diagnostic(None, input)
+}
+
+fn diagnostic(variant: Option<Path>, mut input: Input) -> TokenStream {
     let root = &input.root;
     let cause = if let Some(Expr::Assign(a)) = input.arguments.last()
         && matches!(a.left.as_ref(), Expr::Path(p) if p.path.is_ident("cause"))
@@ -890,12 +938,15 @@ pub fn exception(input: TokenStream) -> TokenStream {
     } else {
         None
     };
-    let class = variant
-        .segments
-        .iter()
-        .map(|s| s.ident.to_string())
-        .collect::<Vec<_>>()
-        .join("::");
+    let class = match &variant {
+        Some(variant) => variant
+            .segments
+            .iter()
+            .map(|s| s.ident.to_string())
+            .collect::<Vec<_>>()
+            .join("::"),
+        None => "Reason".into(),
+    };
     let fragment = bytes(
         &format!("\"exception.class\":{}", json(&class)),
         input.format.span(),
@@ -908,14 +959,21 @@ pub fn exception(input: TokenStream) -> TokenStream {
     );
     let mode = Capture::Exception(cause.is_some());
     let cause = cause.unwrap_or_else(|| quote!(None));
-    let result = compile(&input, mode).map(|Compiled { declaration, stack, arguments, display }| quote! {{
-        static __CLASS: #root::Named = #root::Named::__new(&#root::schema::exception_class, #class, #class, #fragment);
-        #registration
-        #declaration
-        static __SITE: #root::__private::ErrorSite = #root::__private::ErrorSite::new(
-            &__STATEMENT, #class, ::core::panic::Location::caller(), #display);
-        #variant(#root::__private::capture_exception(&__SITE, #stack, [#(#root::__private::OwnedField::capture(#arguments)),*], #cause))
-    }});
+    let result = compile(&input, mode).map(|Compiled { declaration, stack, arguments, display }| {
+        let fields = quote!([#(#root::__private::OwnedField::capture(#arguments)),*]);
+        let construct = match variant {
+            Some(variant) => quote!(#variant(#root::__private::capture_exception(&__SITE, #stack, #fields, #cause))),
+            None => quote!(#root::Reason::__new(&__SITE, #stack, #fields, #cause)),
+        };
+        quote! {{
+            static __CLASS: #root::Named = #root::Named::__new(&#root::schema::exception_class, #class, #class, #fragment);
+            #registration
+            #declaration
+            static __SITE: #root::__private::ErrorSite = #root::__private::ErrorSite::new(
+                &__STATEMENT, #class, ::core::panic::Location::caller(), #display);
+            #construct
+        }}
+    });
     result.unwrap_or_else(syn::Error::into_compile_error).into()
 }
 

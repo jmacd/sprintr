@@ -160,8 +160,9 @@ impl<S: ConcurrentSink> ThreadOutput for Logger<S> {
         LOCAL
             .try_with(|slot| {
                 let mut local = slot.borrow_mut();
-                let encoder =
-                    local.get_or_insert_with(|| Encoder::new(self.encoder.max_record_bytes));
+                let encoder = local.get_or_insert_with(|| {
+                    Encoder::new(self.encoder.max_record_bytes, self.encoder.guid)
+                });
                 encoder.write(stmt, stack, args, |row| self.sink.accept_shared(row))
             })
             .map_err(|_| io::Error::other("thread OTAP encoder unavailable"))?
