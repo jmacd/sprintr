@@ -13,17 +13,22 @@ and Grace each ask a server to increment a counter. The server names its
 lock once:
 
 ```rust
+let initial = 0_u64;
 let service = server.named("west");
 let counter_lock = lock.within(&service).named("counter");
-let counter = InstrumentedMutex::new(counter_lock, 0_u64);
+let counter = InstrumentedMutex::new(counter_lock, initial);
 ```
 
 `counter` is unique within `west`. A server called `east` can have its
 own `counter`. Each handler uses the mutex as usual:
 
 ```rust
-let mut value = counter.lock().unwrap();
-*value += 1;
+let mut value = counter
+    .lock()
+    .map_err(|_| reason!("counter lock poisoned"))?;
+*value = value
+    .checked_add(1)
+    .ok_or_else(|| reason!("counter overflow at {}", count = *value))?;
 info!("counter is now {}", count = *value);
 ```
 
@@ -31,6 +36,18 @@ The [mutex wrapper](crates/sprintr-prototype/examples/rpc_lock/mutex.rs)
 records who waits and who acquires the lock. Its guard adds `server.held`
 to the `info!` record above. Dropping the guard releases the mutex and
 ends the association. [Follow the lock across both traces](GUIDE.md#two-clients-one-lock).
+
+The handler reports the result and returns it to the transport:
+
+```rust
+let result = increment(counter).map_err(because!("cannot handle {:s}", request.method));
+info!("handler finished: {}", outcome = result);
+result
+```
+
+`outcome: result = "server.outcome"` records `ok` or `err`.
+[Try `--overflow`](GUIDE.md#follow-a-rejected-increment)
+to see the second handler report the failure after releasing the lock.
 
 ## What was the other request doing?
 

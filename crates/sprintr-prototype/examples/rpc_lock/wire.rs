@@ -17,6 +17,11 @@ pub(super) struct Request {
     pub headers: Headers,
 }
 
+pub(super) enum Reply {
+    Value(u64),
+    Rejected,
+}
+
 impl Request {
     pub fn increment(name: &str) -> Self {
         Self {
@@ -25,14 +30,17 @@ impl Request {
         }
     }
 
-    pub fn send(self, address: SocketAddr) -> io::Result<String> {
+    pub fn send(self, address: SocketAddr) -> io::Result<Reply> {
         let mut stream = TcpStream::connect(address)?;
         writeln!(stream, "{}", self.method)?;
         for (key, value) in self.headers {
             writeln!(stream, "{key}: {value}")?;
         }
         writeln!(stream)?;
-        line(&mut BufReader::new(stream))
+        match line(&mut BufReader::new(stream))?.as_str() {
+            "rejected" => Ok(Reply::Rejected),
+            value => value.parse().map(Reply::Value).map_err(invalid_data),
+        }
     }
 }
 
@@ -42,8 +50,10 @@ fn serve(stream: TcpStream, counter: &InstrumentedMutex<u64>) -> io::Result<()> 
         method: line(&mut stream)?,
         headers: read_headers(&mut stream)?,
     };
-    let reply = handle(request, counter);
-    writeln!(stream.get_mut(), "{reply}")
+    match handle(request, counter) {
+        Ok(value) => writeln!(stream.get_mut(), "{value}"),
+        Err(_) => writeln!(stream.get_mut(), "rejected"),
+    }
 }
 
 pub(super) fn run_pair(names: [&str; 2], counter: InstrumentedMutex<u64>) -> io::Result<()> {
@@ -53,12 +63,13 @@ pub(super) fn run_pair(names: [&str; 2], counter: InstrumentedMutex<u64>) -> io:
     let address = listener.local_addr()?;
     thread::scope(|scope| {
         let clients = names.map(|name| scope.spawn(move || client(address, name)));
+        let mut handlers = Vec::new();
         for _ in 0..2 {
             let (stream, _) = listener.accept()?;
-            scope.spawn(move || serve(stream, counter).unwrap());
+            handlers.push(scope.spawn(move || serve(stream, counter)));
         }
-        for client in clients {
-            client.join().unwrap()?;
+        for worker in clients.into_iter().chain(handlers) {
+            worker.join().expect("RPC worker panicked")?;
         }
         Ok(())
     })

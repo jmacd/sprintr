@@ -57,14 +57,32 @@ identity. Repeating the name on `west` refers to the same logical lock.
 The demo adds a two-party barrier so the winner holds the lock until the
 other handler tries it. Either client can win.
 
-The guard implements `Deref` and `DerefMut`, so `*value += 1` updates the
-protected counter. The guard also carries the `server.held` role. Both
+The guard implements `Deref` and `DerefMut`, so `increment` can check
+and update `*value`. The guard also carries the `server.held` role. Both
 the lock and the role end before the server writes its reply.
 
 Find `waiting for` in replay, then follow `server.held` on the two
 `counter is now` records. The values change from 1 to 2, while the lock
 identity stays the same. Keep `calls.jsonl` for the references that a
 plain-text rendering leaves out.
+
+### Follow a rejected increment
+
+```sh
+cargo run --locked -q -p sprintr-prototype --example rpc_lock -- --overflow > overflow.jsonl
+cargo run --locked -q -p sprintr-prototype --example json_lines -- replay < overflow.jsonl
+```
+
+The counter starts at `u64::MAX - 1`. The first handler reaches the maximum
+and logs `handler finished: ok`. The second leaves the value unchanged and
+logs `handler finished: err`. Either client can be second.
+
+Follow `server.outcome.error` on the failed report to `cannot handle
+increment ...`, then `exception.cause` to `counter overflow at ...`.
+The overflow carries `counter.value` and `server.held` from inside the
+critical section. The handler reports the borrowed `Result` after the
+guard drops, so the report itself has no `server.held`. The client
+receives a rejection and logs a warning in the same trace.
 
 ## Read a recording
 

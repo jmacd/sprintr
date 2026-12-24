@@ -5,6 +5,59 @@ use sprintr_prototype::{Logger, Message, Renderer, TracePropagation};
 use std::{collections::BTreeMap, thread};
 use wire::Headers;
 
+/// The overflow happens under the lock but is reported after releasing it.
+#[test]
+fn only_the_failed_handler_links_to_the_overflow() -> io::Result<()> {
+    let identity = lock.within(&server.named("west")).named("counter");
+    let counter = InstrumentedMutex::new(identity, u64::MAX - 1);
+    let mut logger = Logger::new(Vec::new());
+    logger.start()?;
+    let failure = logger.with_default(|| {
+        assert_eq!(
+            handle(Request::increment("Ada"), &counter).unwrap(),
+            u64::MAX
+        );
+        let error = handle(Request::increment("Grace"), &counter).unwrap_err();
+        assert_eq!(*counter.try_lock().unwrap(), u64::MAX);
+        error.reference().unwrap()
+    });
+
+    let mut reader = Renderer::default();
+    let mut outcomes = Vec::new();
+    for event in serde_json::Deserializer::from_slice(&logger.into_inner()).into_iter::<Message>() {
+        let event = event?;
+        let body = reader.render_body(&event).unwrap();
+        if body.starts_with("counter overflow at ") {
+            assert_eq!(
+                event.context["server.held"].entity,
+                r#"server.lock:[["west"],["counter"]]"#
+            );
+        }
+        if let Some(status) = body.strip_prefix("handler finished: ") {
+            assert!(!event.context.contains_key("server.held"));
+            let link = event
+                .context
+                .get("server.outcome.error")
+                .map(|r| r.entity.clone());
+            outcomes.push((status.to_owned(), link));
+        }
+    }
+    assert_eq!(
+        outcomes,
+        [
+            ("ok".into(), None),
+            ("err".into(), Some(failure.to_string()))
+        ]
+    );
+    let chain = reader.exception_chain(failure.origin(), |_| None).unwrap();
+    assert!(chain.contains("cannot handle increment Grace"));
+    assert!(chain.contains(&format!(
+        "Caused by: Reason: counter overflow at {}",
+        u64::MAX
+    )));
+    Ok(())
+}
+
 /// Scenario: only the request headers travel from a client to a fresh worker.
 /// Guarantees: replay resolves the exact parent and trace, including flags
 /// and tracestate; a client-side lock role never enters the server.
