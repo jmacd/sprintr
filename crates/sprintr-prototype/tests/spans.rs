@@ -246,7 +246,12 @@ fn function_results_close_on_question_mark_return_and_fallthrough() {
         assert!(!Context::has_current_span());
         error.reference().unwrap()
     });
-    let events = common::records(&logger.into_inner());
+    let lines = common::lines(&logger.into_inner());
+    let mut reader = Renderer::default();
+    for event in &lines {
+        reader.render(event).unwrap();
+    }
+    let events = &lines[1..];
     // Three start/end pairs and one original failure, no reporting event.
     assert_eq!(events.len(), 7);
     assert_eq!(events[1].address().unwrap(), Some(failure.origin()));
@@ -254,10 +259,6 @@ fn function_results_close_on_question_mark_return_and_fallthrough() {
         events[2].context["span.outcome.error"].entity,
         failure.to_string()
     );
-    let mut reader = Renderer::default();
-    for event in &events {
-        reader.render(event).unwrap();
-    }
     for (start, end, outcome) in [(0, 2, "err"), (3, 4, "ok"), (5, 6, "ok")] {
         let first = &events[start];
         let last = &events[end];
@@ -314,13 +315,14 @@ fn result_futures_report_ready_after_cleanup_and_leave_cancellation_unspecified(
         }
     });
     let mut reader = Renderer::default();
-    let events = common::records(&logger.into_inner());
-    let bodies: Vec<_> = events
+    let lines = common::lines(&logger.into_inner());
+    let bodies: Vec<_> = lines
         .iter()
         .map(|event| reader.render_body(event).unwrap())
         .collect();
+    let events = &lines[1..];
     assert_eq!(
-        bodies,
+        bodies[1..],
         [
             "read input",
             "cleanup",
