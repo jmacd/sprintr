@@ -41,7 +41,7 @@ pub use entity::BorrowedArgument as Value;
 pub use entity::{
     EntityHandle, EntityIdentity, GlobalEntityRef, IdentityScopeRef, IdentityValues, Within,
 };
-pub use exception::{ExceptionRef, Reason, ResultAttribute, StructuredError};
+pub use exception::{ErrorSource, ExceptionRef, Reason, ResultAttribute, StructuredError};
 pub use instrument::{Instrument, Instrumented};
 pub use named::{EntityKey, NamedHandle};
 pub use process::{ProcessRecording, in_recorder, is_writing, start_legible};
@@ -56,7 +56,7 @@ pub use sprintr_message::{
     STATEMENT_PREFIX, STRUCT_ENCODE, StatementSource, StatementTemplate, THREAD, TracePropagation,
     TraceState, format, format::FormatError,
 };
-pub use sprintr_prototype_macros::with_context as with;
+pub use sprintr_prototype_macros::{span_result, with_context as with};
 pub use structured::{StructuredValue, ValueWriter};
 
 pub use stack::{DEFAULT_STACK_DEPTH, MAX_STACK_DEPTH, set_stack_limit};

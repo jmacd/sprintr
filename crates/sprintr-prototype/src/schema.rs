@@ -103,6 +103,8 @@ crate::attributes! {
     pub recorded_symbols: entity(symbol_bundle) = "log.recorded_symbols";
     /// Prior exception occurrence that caused this failure
     pub exception_cause: entity(exception) = "exception.cause";
+    /// Result returned by the operation when its span ended
+    pub span_outcome: result = "span.outcome";
     /// OTel trace ID in canonical lowercase hexadecimal
     pub trace_id: str = "trace.id";
     /// OTel span ID in canonical lowercase hexadecimal, local to its trace
@@ -122,7 +124,7 @@ crate::attributes! {
 }
 
 /// Resolution order for sprintr's own declarations; not a reservation.
-pub(crate) static DECLARATIONS: [Declaration; 36] = [
+pub(crate) static DECLARATIONS: [Declaration; 38] = [
     Declaration::Relation(trace.__meta()),
     Declaration::Relation(span.__meta()),
     Declaration::Relation(symbol_bundle.__meta()),
@@ -130,6 +132,8 @@ pub(crate) static DECLARATIONS: [Declaration; 36] = [
     Declaration::Relation(exception.__meta()),
     Declaration::Relation(exception_class.__meta()),
     Declaration::Relation(exception_cause.__meta()),
+    Declaration::Relation(span_outcome.__meta()),
+    Declaration::Relation(span_outcome.error_meta()),
     Declaration::Named(&log_kind::EXCEPTION),
     Declaration::Relation(trace_id.__meta()),
     Declaration::Relation(span_id.__meta()),

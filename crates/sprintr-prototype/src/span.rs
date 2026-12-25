@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::exception::ErrorSource;
 use crate::{
     Context, EntityHandle, RecordAddress, StructuredValue, TracePropagation, Value, ValueWriter,
     schema,
@@ -292,8 +293,17 @@ pub struct Span {
 /// Do not carry this guard across `.await`; instrument the future instead.
 #[must_use = "bind the guard to a local variable to keep the span active"]
 pub struct EnteredSpan {
-    _scope: crate::Entered,
-    _span: Span,
+    scope: crate::Entered,
+    span: Span,
+}
+
+impl EnteredSpan {
+    /// Leave the scope, record the result on `SPAN_END` and return it unchanged.
+    /// Pass the whole result: `guard.finish(work())`, not `guard.finish(work()?)`.
+    pub fn finish<T, E: ErrorSource<K>, K>(self, result: Result<T, E>) -> Result<T, E> {
+        drop(self.scope);
+        self.span.finish(result)
+    }
 }
 
 impl Span {
@@ -324,8 +334,8 @@ impl Span {
     /// Enter until the guard drops, then end this span exactly once.
     pub fn enter(self) -> EnteredSpan {
         EnteredSpan {
-            _scope: self.context.clone().enter(),
-            _span: self,
+            scope: self.context.clone().enter(),
+            span: self,
         }
     }
 
@@ -404,6 +414,22 @@ impl Span {
         drop(self);
     }
 
+    /// Close with the returned result, without inspecting or formatting the success value.
+    pub fn finish<T, E: ErrorSource<K>, K>(mut self, result: Result<T, E>) -> Result<T, E> {
+        self.close(|| result_event(&result));
+        result
+    }
+
+    fn close(&mut self, emit: impl FnOnce()) {
+        if self.context.span().is_some() {
+            let mut context = std::mem::take(&mut self.context);
+            if let Some(original) = self.original_roles.take() {
+                context.bindings = original;
+            }
+            context.in_scope(emit);
+        }
+    }
+
     /// Transfer the single close right and span anchors, without exporting
     /// thread-local application entities. Dropping `self` no longer closes it.
     pub fn into_owner(mut self) -> SpanOwner {
@@ -425,12 +451,7 @@ impl StructuredValue for Span {
 
 impl Drop for Span {
     fn drop(&mut self) {
-        if self.context.span().is_some() {
-            if let Some(original) = self.original_roles.take() {
-                self.context.bindings = original;
-            }
-            self.context.in_scope(end_event);
-        }
+        self.close(end_event);
     }
 }
 
@@ -449,13 +470,22 @@ impl SpanOwner {
     pub fn end(self) {
         drop(self);
     }
+    /// Finish on the destination thread with its current baggage.
+    pub fn finish<T, E: ErrorSource<K>, K>(mut self, result: Result<T, E>) -> Result<T, E> {
+        self.close(|| result_event(&result));
+        result
+    }
+
+    fn close(&mut self, emit: impl FnOnce()) {
+        if let Some(span) = self.0.take() {
+            Context::current().for_span(Some(span)).in_scope(emit);
+        }
+    }
 }
 
 impl Drop for SpanOwner {
     fn drop(&mut self) {
-        if let Some(span) = self.0.take() {
-            Context::current().for_span(Some(span)).in_scope(end_event);
-        }
+        self.close(end_event);
     }
 }
 
@@ -464,4 +494,10 @@ fn end_event() {
     crate::__private::report(
         crate::__record!(crate; [crate::schema::log_kind::SPAN_END]; "span ended"),
     );
+}
+
+#[allow(unsafe_code)] // linkme callsite registration
+fn result_event<T, E: ErrorSource<K>, K>(result: &Result<T, E>) {
+    crate::__private::report(crate::__record!(crate; [crate::schema::log_kind::SPAN_END];
+        "span ended: {}", crate::schema::span_outcome = result));
 }

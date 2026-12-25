@@ -19,7 +19,7 @@ use std::{
 };
 
 mod reason;
-pub use reason::{Reason, ResultAttribute};
+pub use reason::{ErrorSource, Reason, ResultAttribute};
 
 /// Application error payload, owned locally. Clones refer to the same failure.
 ///

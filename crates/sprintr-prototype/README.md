@@ -552,6 +552,52 @@ pass `span.into_owner()`. `future.instrument(role_binding)` overlays one role
 for polls and cancellation without creating a span. These wrappers are `Send`
 when the future is `Send`, independently of the executor.
 
+### Returning a result from a span
+
+When the span covers a whole function, `#[span_result]` takes the same
+format and arguments as `span!`. It observes the returned `Result`,
+including early `return` and `?`, on synchronous and async functions.
+
+```rust
+use sprintr_prototype::{Reason, reason, span_result};
+
+#[span_result("read item {index:x}")]
+fn read(items: &[u64], index: u32) -> Result<u64, Reason> {
+    let item = items.get(index as usize)
+        .ok_or_else(|| reason!("index out of range"))?;
+    Ok(*item)
+}
+```
+
+For a smaller scope, give the guard the whole result. `finish` consumes
+the guard and returns the result unchanged. A `?` **before** `finish`
+would skip it. A `Span` or transferred `SpanOwner` can also finish directly.
+
+```rust
+use sprintr_prototype::{Reason, span};
+# fn read() -> Result<u64, Reason> { Ok(42) }
+# fn example() -> Result<u64, Reason> {
+let operation = span!("read item").enter();
+operation.finish(read())
+# }
+```
+
+For a future, `instrument_result` takes the span by value and finishes
+after the inner future's cleanup, while keeping each poll in scope.
+
+```rust
+use sprintr_prototype::{Instrument, Reason, span};
+# async fn read() -> Result<u64, Reason> { Ok(42) }
+# async fn example() -> Result<u64, Reason> {
+read().instrument_result(span!("read item")).await
+# }
+```
+
+All three forms put `span.outcome` (`ok` or `err`) on **one** `SPAN_END`
+record. `Err` can also supply `span.outcome.error`, a reference to the
+[exception](#reporting-a-result). The success value stays in the application.
+Plain `end()`, drop, unwinding and cancellation close without an outcome.
+
 ### Storing an operation on an object
 
 `operation!` is another spelling of `span!`, and `Operation` is a type alias

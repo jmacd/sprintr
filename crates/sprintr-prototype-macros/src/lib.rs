@@ -857,6 +857,35 @@ pub fn with_context(args: TokenStream, item: TokenStream) -> TokenStream {
     quote!(#function).into()
 }
 
+/// Use the ordinary `span!` grammar for a function returning `Result`.
+/// The generated scope observes early returns, including `?`, before closing.
+#[proc_macro_attribute]
+pub fn span_result(args: TokenStream, item: TokenStream) -> TokenStream {
+    let args = Tokens::from(args);
+    let mut function = parse_macro_input!(item as syn::ItemFn);
+    if let Some(token) = function.sig.constness {
+        return syn::Error::new_spanned(token, "a span requires a non-const function")
+            .into_compile_error()
+            .into();
+    }
+    let body = &function.block;
+    let owner = Ident::new("__sprintr_span", Span::mixed_site());
+    let scoped = if function.sig.asyncness.is_some() {
+        quote! {
+            let #owner = ::sprintr_prototype::span!(#args);
+            ::sprintr_prototype::Instrument::instrument_result(async move #body, #owner).await
+        }
+    } else {
+        quote! {
+            let #owner = ::sprintr_prototype::span!(#args).enter();
+            #[allow(clippy::redundant_closure_call)]
+            #owner.finish((move || #body)())
+        }
+    };
+    *function.block = syn::parse_quote!({ #scoped });
+    quote!(#function).into()
+}
+
 struct EventInput(Option<Expr>, Input);
 impl Parse for EventInput {
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {

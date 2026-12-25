@@ -161,6 +161,10 @@ impl ResultAttribute {
         self.status.__meta()
     }
 
+    pub(crate) const fn error_meta(&self) -> &'static RelationMeta {
+        self.error.__meta()
+    }
+
     #[doc(hidden)]
     pub const fn __label(&self) -> &'static [u8] {
         self.status.__label()
