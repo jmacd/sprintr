@@ -35,7 +35,8 @@ cargo run --locked -q -p sprintr-prototype --example rpc_lock > calls.jsonl
 cargo run --locked -q -p sprintr-prototype --example json_lines -- replay < calls.jsonl
 ```
 
-Read `client` and `handle` together. Each client starts a root span.
+Read `client` and `handle` together. `#[span_result]` starts a root span
+for each client and records its return value's status even when `?` exits early.
 The [transport](crates/sprintr-prototype/examples/rpc_lock/wire.rs) handles TCP and the headers.
 `inject` writes the W3C `traceparent` value (version, trace ID, client
 span ID, flags) and optional `tracestate`. The example adds `sprintr-start`,
@@ -74,15 +75,19 @@ cargo run --locked -q -p sprintr-prototype --example json_lines -- replay < over
 ```
 
 The counter starts at `u64::MAX - 1`. The first handler reaches the maximum
-and logs `handler finished: ok`. The second leaves the value unchanged and
-logs `handler finished: err`. Either client can be second.
+and its `SPAN_END` says `span ended: ok`. The second leaves the value
+unchanged and ends with `span.outcome = err`. Either client can be second.
 
-Follow `server.outcome.error` on the failed report directly to `counter
-overflow at ...`. Its enclosing server span names the request.
-The overflow carries `counter.value` and `server.held` from inside the
-critical section. The handler reports the borrowed `Result` after the
-guard drops, so the report itself has no `server.held`. The client
-receives a rejection and logs a warning in the same trace.
+Follow `span.outcome.error` on that end record directly to `counter
+overflow at ...`. Its server span names the request. The overflow carries
+`counter.value` and `server.held` from inside the critical section.
+`handler.finish(increment(counter))` closes the span after the lock guard
+drops, so the end record has no `server.held`.
+
+The client receives the rejection and logs a warning in the same trace.
+It handled the reply successfully, so its own `SPAN_END` carries `ok`.
+An I/O error propagated by `request.send(address)?` would end the client
+span with `err` instead.
 
 ## Read a recording
 
@@ -504,7 +509,11 @@ threads. `duration_ns` is end minus start for exactly one of each; it is NULL
 for an absent endpoint, duplicate endpoint or end earlier than start. Zero is
 a valid duration. The [derived view](crates/sprintr-otap/src/browser/otel_spans.sql)
 adds the formatted operation name, parent span ID, flags and tracestate at
-creation, both record addresses, and endpoint counts. This is queryable
+creation, both record addresses, and endpoint counts. `outcome` comes
+from `span.outcome` on the unique end record (`ok`, `err`, or NULL).
+The OpenTelemetry `status_code` is 2 (ERROR) for `err` and 0 (UNSET)
+otherwise. A recovered error inside the span leaves its status alone.
+This is queryable
 Parquet, not an OTLP Trace Service request. To browse the original logs
 instead, omit `--export-spans`: use **record count → Frequency → span** or
 click a span ID in **Record context** to open its log. Each endpoint links to the other.

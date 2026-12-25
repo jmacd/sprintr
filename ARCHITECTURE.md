@@ -557,7 +557,10 @@ participate in [duration reconstruction](crates/sprintr-otap/src/browser/span_in
 it pairs by `(trace_id, span_id)` across threads and partitions. Incomplete,
 ambiguous and reversed-clock observations retain their endpoint counts with
 a NULL duration. A complete row uses its start record for the operation
-name, parent and creation properties.
+name, parent and creation properties. Its end record can carry the typed
+`span.outcome` and a `span.outcome.error` exception reference. Only a
+returned `err` sets the derived OpenTelemetry status to ERROR. A handled
+exception elsewhere in the operation has no effect on that status.
 
 The writer consumes the same captured arguments as the JSON Lines output.
 It appends typed rows without serializing and reparsing JSON or building
@@ -919,7 +922,7 @@ by its reader.
    the trace root and gets its own span ID and start record. Enter/exit
    selects the context; closing the span emits its own end statement exactly
    once, referring to the start. There is a single close owner: consume it
-   with `end(self)` or let it drop. A `SpanRef` can outlive that owner;
+   with `end(self)`, `finish(result)` or let it drop. A `SpanRef` can outlive that owner;
    `into_owner()` explicitly transfers the close right and the span/trace
    anchors. The receiving worker supplies its own baggage and output.
    The same start publishes ordinary named `trace` and `span` entity
@@ -927,6 +930,8 @@ by its reader.
    the transferable `SpanRef` refers to its origin record. Neither entity
    retention nor a child owning work extends its parent's lifetime.
    `future.instrument(owner)` activates only during poll and inner drop.
+   `instrument_result(span)` also passes a ready result to `finish`.
+   `#[span_result]` introduces the return boundary for a whole function.
    General context/baggage export is separate. **Done when:**
    a span can be entered twice and closed once, child parentage survives
    replay, and consumers can compute duration from the two timestamps.
