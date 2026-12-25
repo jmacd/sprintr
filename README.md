@@ -37,32 +37,41 @@ records who waits and who acquires the lock. Its guard adds `server.held`
 to the `info!` record above. Dropping the guard releases the mutex and
 ends the association. [Follow the lock across both traces](GUIDE.md#two-clients-one-lock).
 
-The handler reports the result and returns it to the transport:
+The handler enters the server span after reading the request headers.
+`finish` records the result on the span's end and returns it unchanged:
 
 ```rust
-let result = increment(counter);
-info!("handler finished: {}", outcome = result);
-result
+let _parent = extract(&request.headers).enter();
+let handler = span!("server: {:s}", request.method).enter();
+handler.finish(increment(counter))
 ```
 
-`outcome: result = "server.outcome"` records `ok` or `err`. On failure,
-`server.outcome.error` points directly to the error from `increment`.
+`span.outcome` records `ok` or `err`. On failure,
+`span.outcome.error` points directly to the error from `increment`.
 The server span identifies the request.
 [Try `--overflow`](GUIDE.md#follow-a-rejected-increment)
 to see the second handler report the failure after releasing the lock.
 
 ## What was the other request doing?
 
-Each client starts its own trace. The [RPC headers](crates/sprintr-prototype/examples/rpc_lock/wire.rs)
-carry that trace to the server, where the handler starts a child span:
+Each client starts its own trace. `#[span_result]` covers the whole
+function, including an early return through `?`:
 
 ```rust
-let _parent = extract(&request.headers).enter();
-let _handler = span!("server: {:s}", request.method).enter();
+#[span_result("client {name:s}: increment")]
+fn client(address: SocketAddr, name: &str) -> io::Result<()> {
+    let mut request = Request::increment(name);
+    inject(&Context::current(), &mut request.headers);
+    match request.send(address)? {
+        Reply::Value(value) => info!("received {}", count = value),
+        Reply::Rejected => warn!("server rejected the increment"),
+    }
+    Ok(())
+}
 ```
 
-`span!` starts a timed operation. `.enter()` makes it current until the
-guard drops. Follow one trace to see a single call. Follow the **lock**
+The [RPC headers](crates/sprintr-prototype/examples/rpc_lock/wire.rs)
+carry that trace to the server. Follow one trace to see a single call. Follow the **lock**
 to see both calls. Here are three entries from its virtual log in a run
 where Ada got there first:
 

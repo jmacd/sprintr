@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
-use sprintr_prototype::{Logger, Message, Renderer, TracePropagation};
+use sprintr_prototype::{Argument, Logger, Message, Renderer, TracePropagation};
 use std::{collections::BTreeMap, thread};
 use wire::Headers;
 
@@ -44,11 +44,15 @@ fn only_the_failed_handler_links_to_the_overflow() -> io::Result<()> {
                 r#"server.lock:[["west"],["counter"]]"#
             );
         }
-        if let Some(status) = body.strip_prefix("handler finished: ") {
+        let statement = reader.statement(event.attrs["log.statement"]).unwrap();
+        if statement.attrs.get("log.kind").map(String::as_str) == Some("SPAN_END") {
+            let [Argument::String(status)] = event.args.as_slice() else {
+                panic!("expected a result on the end record");
+            };
             assert!(!event.context.contains_key("server.held"));
             let link = event
                 .context
-                .get("server.outcome.error")
+                .get("span.outcome.error")
                 .map(|r| r.entity.clone());
             outcomes.push((status.to_owned(), link));
         }

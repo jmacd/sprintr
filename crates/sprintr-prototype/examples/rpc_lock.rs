@@ -5,7 +5,7 @@
 //! Add `-- --overflow` to let only the first increment succeed.
 
 use sprintr_prototype::{
-    Context, Reason, attributes, entities, info, prelude::*, reason, span, warn,
+    Context, Reason, attributes, entities, info, prelude::*, reason, span, span_result, warn,
 };
 use std::{io, net::SocketAddr};
 
@@ -32,8 +32,6 @@ attributes! {
     held: entity(lock) = "server.held";
     /// Value of the server counter
     count: u64 = "counter.value";
-    /// Result of the server's increment
-    outcome: result = "server.outcome";
 }
 
 fn main() -> io::Result<()> {
@@ -49,8 +47,8 @@ fn main() -> io::Result<()> {
     wire::run_pair(["Ada", "Grace"], counter)
 }
 
+#[span_result("client {name:s}: increment")]
 fn client(address: SocketAddr, name: &str) -> io::Result<()> {
-    let _call = span!("client {name:s}: increment").enter();
     let mut request = Request::increment(name);
     inject(&Context::current(), &mut request.headers);
     match request.send(address)? {
@@ -62,11 +60,8 @@ fn client(address: SocketAddr, name: &str) -> io::Result<()> {
 
 fn handle(request: Request, counter: &InstrumentedMutex<u64>) -> Result<u64, Reason> {
     let _parent = extract(&request.headers).enter();
-    let _handler = span!("server: {:s}", request.method).enter();
-
-    let result = increment(counter);
-    info!("handler finished: {}", outcome = result);
-    result
+    let handler = span!("server: {:s}", request.method).enter();
+    handler.finish(increment(counter))
 }
 
 fn increment(counter: &InstrumentedMutex<u64>) -> Result<u64, Reason> {
