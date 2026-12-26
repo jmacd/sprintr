@@ -1,7 +1,7 @@
 # Sprintr guide
 
 For a tour of instrumentation styles and recording options, start with
-the [Sprintr user guide](USER_GUIDE.md). This page collects the detailed
+the [Sprintr user guide](README.md). This page collects the detailed
 recording and browser recipes. Run the commands below from the repository root.
 
 - **JSON Lines:** [Follow two RPCs through one lock](#two-clients-one-lock), [install the CLI and replay](#read-a-recording), or [publish a static browser](#browse-a-recording).
