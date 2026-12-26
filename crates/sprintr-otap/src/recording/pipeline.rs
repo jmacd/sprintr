@@ -49,10 +49,44 @@ pub fn start_pipeline(
     max_payload_bytes: NonZeroUsize,
     max_record_bytes: NonZeroUsize,
 ) -> io::Result<ProcessRecording> {
+    let sink = parquet_sink(root, guid, scope, max_rows, max_payload_bytes)?;
+    Logger::new(sink, max_record_bytes).start_threaded()
+}
+
+/// Use the same DFE pipeline with a scoped `Logger`. The first `flush`
+/// drains the worker and closes the recording; subsequent writes fail.
+pub fn parquet_sink(
+    root: &Path,
+    guid: NonZeroU128,
+    scope: String,
+    max_rows: NonZeroU16,
+    max_payload_bytes: NonZeroUsize,
+) -> io::Result<impl ConcurrentSink + 'static> {
+    parquet_sink_with(root, guid, scope, max_rows, max_payload_bytes, |_| Ok(()))
+}
+
+/// Observe each sealed OTAP batch on the worker before export transforms.
+/// An observer error stops the pipeline and is returned at flush.
+pub fn parquet_sink_with(
+    root: &Path,
+    guid: NonZeroU128,
+    scope: String,
+    max_rows: NonZeroU16,
+    max_payload_bytes: NonZeroUsize,
+    mut observe: impl FnMut(&Logs) -> io::Result<()> + Send + 'static,
+) -> io::Result<impl ConcurrentSink + 'static> {
     let store = LocalFileSystem::new_with_prefix(root).map_err(io::Error::other)?;
     let batch = Batch::new(guid, scope, max_rows, max_payload_bytes)?;
-    let sink = Queue::start(batch, store)?;
-    Logger::new(sink, max_record_bytes).start_threaded()
+    let mut queue = Queue::spawn(batch.max_bytes, move |inbox| {
+        let mut exporter = Exporter::new(store)?;
+        batch.consume(inbox, |logs| {
+            observe(&logs)?;
+            exporter.write(logs)
+        })?;
+        exporter.finish()
+    })?;
+    queue.guid = Some(guid);
+    Ok(queue)
 }
 
 // Offsets into reusable storage keep borrowed arguments out of the channel.
@@ -220,7 +254,7 @@ impl QueueStats {
     }
 }
 
-// Private to the process logger: its one explicit flush is terminal.
+// A recording's first explicit flush is terminal.
 struct Queue {
     guid: Option<NonZeroU128>,
     tx: Option<flume::Sender<Event>>,
@@ -235,17 +269,6 @@ struct Queue {
 }
 
 impl Queue {
-    fn start(batch: Batch, store: LocalFileSystem) -> io::Result<Self> {
-        let guid = batch.guid;
-        let mut queue = Self::spawn(batch.max_bytes, move |inbox| {
-            let mut exporter = Exporter::new(store)?;
-            batch.consume(inbox, |logs| exporter.write(logs))?;
-            exporter.finish()
-        })?;
-        queue.guid = Some(guid);
-        Ok(queue)
-    }
-
     fn spawn(
         limit: usize,
         consume: impl FnOnce(Inbox) -> io::Result<()> + Send + 'static,

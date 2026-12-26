@@ -2,8 +2,8 @@
 
 use super::*;
 use sprintr_otap::{
-    BatchSink, Logger,
-    recording::{create_tables, write_partition},
+    Logger,
+    recording::{create_tables, parquet_sink},
 };
 use sprintr_prototype::{
     Context, GlobalEntityRef, attributes, context, entities, info,
@@ -39,6 +39,10 @@ struct Clock<S> {
 }
 
 impl<S: Sink> Sink for Clock<S> {
+    fn execution_guid(&self) -> Option<NonZeroU128> {
+        self.sink.execution_guid()
+    }
+
     fn accept(&mut self, mut row: LogRow<'_>) -> io::Result<()> {
         row.timestamp_ns = self.now;
         self.sink.accept(row)?;
@@ -55,12 +59,12 @@ async fn recording<T>(step: i64, write: impl FnOnce() -> T) -> (tempfile::TempDi
     let dir = tempfile::tempdir().unwrap();
     create_tables(dir.path()).unwrap();
     let budget = (1usize << 20).try_into().unwrap();
-    let sink = BatchSink::new(
+    let sink = parquet_sink(
+        dir.path(),
         GUID,
         "canvas".into(),
         128u16.try_into().unwrap(),
         budget,
-        |batch| write_partition(dir.path(), batch),
     )
     .unwrap();
     let mut logger = Logger::new(
@@ -775,12 +779,12 @@ fn comparison_input(
     let dir = tempfile::tempdir().unwrap();
     create_tables(dir.path()).unwrap();
     let budget = (1usize << 20).try_into().unwrap();
-    let sink = BatchSink::new(
+    let sink = parquet_sink(
+        dir.path(),
         guid,
         name.into(),
         64u16.try_into().unwrap(),
         budget,
-        |batch| write_partition(dir.path(), batch),
     )
     .unwrap();
     let mut logger = Logger::new(

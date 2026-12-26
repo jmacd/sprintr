@@ -290,9 +290,14 @@ of installing a scoped logger on each worker. The threads share one OTAP
 output and its first-use definitions. Instrument spawned futures with
 `future.instrument(span)` to carry their span identity and entity bindings; selecting
 an output does not select a parent span. After joining the workers, call the
-returned handle's `finish()` to flush and report rejected records. For local
-Parquet output, the `recording` feature exposes `recording::create_tables` and
-`recording::write_partition`; publish the staging directory after `finish()`.
+returned handle's `finish()` to flush and report rejected records.
+
+For local Parquet output, enable `recording` and call `recording::create_tables`
+on an empty staging directory. For a scoped logger, pass `recording::parquet_sink`
+to `Logger::new`. Its first `flush()` drains the worker and closes the files.
+Publish the directory only if that call succeeds. `recording::parquet_sink_with`
+also calls an observer on each sealed OTAP batch before export. An observer
+error stops the worker and is returned by `flush()`.
 
 For a single process recording across threads, call `recording::start_pipeline`
 with the staging directory, execution GUID, scope name, batch row and byte
@@ -306,11 +311,14 @@ If the consumer exits, blocked producers wake and the recording reports
 the failure at `finish()`.
 
 One consumer builds native OTAP batches with a scope per emitting thread.
-It seals on row or byte limits, after 200 ms, or at shutdown. The DFE
-Parquet exporter's writer manager appends these batches to four files per
-partition until rotation or close. No batch processor is involved. Stop
-producers and wait for `finish()` before publishing. A write failure or
-30-second drain timeout leaves the recording unpublished by the caller.
+It seals on row or byte limits, after 200 ms, or at shutdown. Both recording
+paths use the DFE Parquet exporter's `WriterManager` in process. It appends
+batches to the four tables in one partition until file rotation or close.
+Sprintr expands batch-local Arrow dictionaries to their value types for
+storage, so the first batch's index width places no limit on later batches.
+Parquet still chooses its own dictionary encoding. Stop producers and wait
+for `finish()` before publishing. A write failure or 30-second drain timeout
+leaves the recording unpublished by the caller.
 
 ### Browse a recording larger than the query memory budget
 
@@ -468,9 +476,10 @@ shutdown. Messages and field previews are bounded; the Parquet files
 retain complete values. This native view handles the direct writer's
 scalar arguments and qualified record and entity references.
 
-**DFE wire path.** The generator uses the pinned DFE exporter's ID and
-schema transforms, starting a fresh `_part_id` per batch. To exercise a
-real native OTAP receiver, generate a small single-batch stream with
+**DFE wire path.** The generator writes Parquet through the same embedded
+exporter as a process recording. `--otap` also saves each original OTAP
+batch, with its own dictionaries, in `wire/`. To exercise a native OTAP
+receiver, generate a small single-batch stream with
 `"$bin/examples/recording" --otap target/wire-demo-0001 2 64 16`.
 Build `df_engine` with `--no-default-features --features otap,parquet,crypto-ring`.
 Run it in a new directory containing `parquet/`, using

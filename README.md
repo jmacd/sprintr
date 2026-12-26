@@ -586,7 +586,7 @@ The default SDK needs neither an executor nor the Arrow workspace.
 |---|---|---|
 | `sprintr-prototype` | `log-bridge` | `log_bridge::LogBridge::record` for an existing Rust `log` logger |
 | `sprintr-prototype` | `otap` | OTAP encoder, `Sink`, `ConcurrentSink`, and `LogRow` |
-| `sprintr-otap` | `recording` | Parquet tables, partition writer, threaded pipeline, and `recording` example |
+| `sprintr-otap` | `recording` | Embedded DFE Parquet export, threaded pipeline, and `recording` example |
 | `sprintr-otap` | `browser` | `sprintr-serve` and span export |
 | `sprintr-otap` | `send` | The `send` example for a loopback Arrow Logs receiver |
 | Both | `recording-bench` | Producer profiling and [measurement tools](GUIDE.md#direct-otap-producer-baseline) |
@@ -605,13 +605,15 @@ supplies `execution_guid()` to qualify exception links. `start_process()`
 serializes encoding across workers. `start_threaded()` lets workers encode
 independently and submit rows to a shared sink.
 
-For Parquet, create an empty staging directory, call `create_tables`,
-then either send sealed batches to `write_partition` or call `start_pipeline`
-with the directory, GUID, scope, batch row limit, batch byte limit, and
-record byte limit. The pipeline queues up to 4,096 events and one batch's
-payload budget. A full queue stalls producers, including executor threads.
-An oversized event fails immediately. Stop all producers and check `finish()`
-before publishing. See [the recording recipes](GUIDE.md#direct-otap-logs-scalar-prototype).
+For Parquet, create an empty staging directory and call `create_tables`.
+Use `start_pipeline` with the directory, GUID, scope, batch row limit,
+batch byte limit, and record byte limit. For a scoped `Logger`, pass the
+first five arguments to `parquet_sink` and the record byte limit to
+`Logger::new`. Both use the embedded DFE Parquet writer. The queue holds
+up to 4,096 events and one batch's payload budget. A full queue stalls
+producers, including executor threads. An oversized event fails immediately.
+Stop all producers and check `finish()` (scoped logger: `flush()`) before
+publishing. See [the recording recipes](GUIDE.md#direct-otap-logs-scalar-prototype).
 
 ## Reading tools
 

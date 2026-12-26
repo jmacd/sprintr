@@ -664,25 +664,26 @@ impl Recording {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[cfg(feature = "recording")]
+    use sprintr_otap::{
+        Logger,
+        recording::{create_tables, parquet_sink},
+    };
 
     #[cfg(feature = "recording")]
     #[tokio::test]
     async fn span_status_comes_only_from_the_returned_result() {
-        use sprintr_otap::{
-            BatchSink, Logger,
-            recording::{create_tables, write_partition},
-        };
         use sprintr_prototype::{Reason, info, reason, span};
 
         let dir = tempfile::tempdir().unwrap();
         create_tables(dir.path()).unwrap();
         let budget = 65536usize.try_into().unwrap();
-        let sink = BatchSink::new(
+        let sink = parquet_sink(
+            dir.path(),
             17u128.try_into().unwrap(),
             "returns".into(),
             2u16.try_into().unwrap(),
             budget,
-            |batch| write_partition(dir.path(), batch),
         )
         .unwrap();
         let mut logger = Logger::new(sink, budget);
@@ -722,10 +723,6 @@ mod tests {
     #[cfg(feature = "recording")]
     #[tokio::test]
     async fn published_provider_has_one_definition_and_exact_cross_thread_links() {
-        use sprintr_otap::{
-            BatchSink, Logger,
-            recording::{create_tables, write_partition},
-        };
         use sprintr_prototype::{attributes, entities, info, span};
         entities! {
             /// Table in the native publication fixture
@@ -740,15 +737,14 @@ mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
         create_tables(dir.path()).unwrap();
-        let dest = dir.path().to_owned();
         let guid = 17u128.try_into().unwrap();
         let budget = 65536usize.try_into().unwrap();
-        let sink = BatchSink::new(
+        let sink = parquet_sink(
+            dir.path(),
             guid,
             "table".into(),
             1u16.try_into().unwrap(),
             budget,
-            move |b| write_partition(&dest, b),
         )
         .unwrap();
         let mut logger = Logger::new(sink, budget);
@@ -807,10 +803,6 @@ mod tests {
     #[cfg(feature = "recording")]
     #[tokio::test]
     async fn interleaved_tasks_link_only_to_their_own_published_definition() {
-        use sprintr_otap::{
-            BatchSink, Logger,
-            recording::{create_tables, write_partition},
-        };
         use sprintr_prototype::{GlobalEntityRef, Instrument, attributes, info, span};
         use std::{
             future::poll_fn,
@@ -826,13 +818,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         create_tables(dir.path()).unwrap();
         let guid = 17u128.try_into().unwrap();
-        let out = dir.path().to_owned();
-        let sink = BatchSink::new(
+        let sink = parquet_sink(
+            dir.path(),
             guid,
             "worker".into(),
             2u16.try_into().unwrap(),
             (1usize << 20).try_into().unwrap(),
-            move |batch| write_partition(&out, batch),
         )
         .unwrap();
         let mut logger = Logger::new(sink, (64usize << 10).try_into().unwrap());
