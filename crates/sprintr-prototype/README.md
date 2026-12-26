@@ -678,11 +678,13 @@ fn start(name: &str) -> Result<String, Reason> {
 }
 ```
 
-`reason!` owns the typed fields, source location, stack and current context.
+`reason!` captures the time, typed fields, source location, stack and current context.
 `because!` builds the same kind of diagnostic only on `Err`, retaining the
 original error as its source. `Reason` is `Send + Sync` and works with `?`
 in functions returning `anyhow::Result`. Handling or displaying it emits
 nothing. The first report publishes the cause chain, then the event.
+Each `Reason` keeps its capture time in JSON Lines `ts` and OTAP
+`time_unix_nano`, even if the reporting thread has already closed the span.
 Later reports of that `Reason`, including its clones, reuse the occurrence.
 
 `result` borrows the result and records `ok` or `err` without inspecting the

@@ -500,7 +500,7 @@ impl Encoder {
             .as_ref()
             .map_err(|e| io::Error::other(e.clone()))?;
         let statement = signed(stmt.id)?;
-        let timestamp_ns = signed(crate::timestamp_now()?)?;
+        let timestamp_ns = signed(args.timestamp()?)?;
         with_record(|record| {
             let address = RecordAddress::new(record.thread.id, record.seq)
                 .ok_or_else(|| io::Error::other("zero native thread ID"))?;

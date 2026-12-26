@@ -128,7 +128,7 @@ impl Builders {
             let logs = &mut self.logs;
             logs.append_id(Some(id));
             logs.append_time_unix_nano(row.timestamp);
-            logs.append_observed_time_unix_nano(row.timestamp);
+            logs.append_observed_time_unix_nano(0);
             logs.append_trace_id(
                 row.span
                     .map(|(s, _)| s.trace_id.get().to_be_bytes())

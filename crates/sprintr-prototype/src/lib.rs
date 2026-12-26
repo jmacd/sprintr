@@ -375,6 +375,18 @@ struct EventArgs<'a> {
 }
 
 impl EventArgs<'_> {
+    fn timestamp(&self) -> io::Result<u64> {
+        let occurred_at = match self.kind {
+            EventKind::Exception(e) => e.occurred_at,
+            _ => SystemTime::now(),
+        };
+        let elapsed = occurred_at
+            .duration_since(UNIX_EPOCH)
+            .map_err(io::Error::other)?;
+        u64::try_from(elapsed.as_nanos())
+            .map_err(|_| io::Error::other("Unix timestamp exceeds u64 nanoseconds"))
+    }
+
     fn failures(
         &self,
     ) -> impl Iterator<Item = (exception::Role, sprintr_message::ExceptionTarget)> {
@@ -391,7 +403,7 @@ enum EventKind<'a> {
     Definition(&'a EntityHandle),
     Encoded(&'a OtelEncoding),
     SpanStart(&'a span::Start),
-    Exception(exception::Occurrence),
+    Exception(&'a exception::Occurrence),
 }
 /// A synchronous, caller-owned JSON Lines writer.
 pub struct Logger<W, B = HeapBuffer> {
@@ -582,14 +594,6 @@ fn json_error(error: serde_json::Error) -> io::Error {
         error.io_error_kind().unwrap_or(io::ErrorKind::InvalidData),
         error,
     )
-}
-
-fn timestamp_now() -> io::Result<u64> {
-    let elapsed = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(io::Error::other)?;
-    u64::try_from(elapsed.as_nanos())
-        .map_err(|_| io::Error::other("Unix timestamp exceeds u64 nanoseconds"))
 }
 
 #[doc(hidden)]

@@ -437,14 +437,15 @@ fn load(name: &str) -> Result<String, Reason> {
 }
 ```
 
-`reason!` owns a template, fields, source location, stack, and snapshot
-of the context. Creating, displaying, or discarding the diagnostic writes
+`reason!` captures the time, template, fields, source location, stack, and
+current context. Creating, displaying, or discarding the diagnostic writes
 no event. `because!` builds one only on `Err` and keeps the original error
 as its cause. Use it to add a fact, such as the path above. If the span
 already says everything you would add, propagate the error directly.
 
-The first report of a `Reason` publishes its cause chain. Further reports
-of the same diagnostic or its clones refer to that occurrence. The
+The first report of a `Reason` publishes its cause chain. Each exception
+keeps its capture time and receives its record address at publication.
+Further reports of the same diagnostic or its clones refer to that occurrence. The
 exception describes **what went wrong**. `SPAN_END` describes **which
 operation failed**. The successful payload stays in the program.
 

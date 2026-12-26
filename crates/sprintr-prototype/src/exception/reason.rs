@@ -14,6 +14,7 @@ pub struct Reason(Arc<Diagnostic>);
 
 struct Diagnostic {
     site: &'static ErrorSite,
+    occurred_at: SystemTime,
     fields: Box<[OwnedField]>,
     stack: io::Result<Box<[u64]>>,
     context: Context,
@@ -31,6 +32,7 @@ impl Reason {
     ) -> Self {
         Self(Arc::new(Diagnostic {
             site,
+            occurred_at: SystemTime::now(),
             fields: Box::new(fields),
             stack: stack.map(Into::into),
             context: Context::current(),
@@ -57,23 +59,28 @@ impl Reason {
 
     fn publish(&self, cause: Option<ExceptionTarget>) -> Option<ExceptionTarget> {
         let diagnostic = &self.0;
-        Occurrence::publish(&diagnostic.fields, Ok(cause), |occurrence| {
-            let stack = diagnostic
-                .stack
-                .as_deref()
-                .map_err(|e| io::Error::new(e.kind(), e.to_string()))?;
-            let values: Vec<_> = diagnostic.fields.iter().map(OwnedField::borrow).collect();
-            diagnostic.context.in_scope(|| {
-                dispatch(
-                    diagnostic.site.statement,
-                    Ok(stack),
-                    EventArgs {
-                        values: &values,
-                        kind: EventKind::Exception(occurrence),
-                    },
-                )
-            })
-        })
+        Occurrence::publish(
+            diagnostic.occurred_at,
+            &diagnostic.fields,
+            Ok(cause),
+            |occurrence| {
+                let stack = diagnostic
+                    .stack
+                    .as_deref()
+                    .map_err(|e| io::Error::new(e.kind(), e.to_string()))?;
+                let values: Vec<_> = diagnostic.fields.iter().map(OwnedField::borrow).collect();
+                diagnostic.context.in_scope(|| {
+                    dispatch(
+                        diagnostic.site.statement,
+                        Ok(stack),
+                        EventArgs {
+                            values: &values,
+                            kind: EventKind::Exception(occurrence),
+                        },
+                    )
+                })
+            },
+        )
     }
 }
 
