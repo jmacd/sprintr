@@ -6,6 +6,9 @@ Sprintr (Structured PRINT in Rust) lets you refer to an **entity** in a log
 message. An entity is a particular object, like a file, a session or the
 lock protecting a database's metadata.
 
+**[Read the Sprintr user guide](USER_GUIDE.md)** for a first program,
+instrumentation styles, writer choices, and ways to investigate a recording.
+
 ## Two requests, one lock
 
 In the [RPC example](crates/sprintr-prototype/examples/rpc_lock.rs), Ada

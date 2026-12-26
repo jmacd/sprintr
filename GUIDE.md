@@ -1,8 +1,8 @@
 # Sprintr guide
 
-Start with [the Rust API](crates/sprintr-prototype/README.md#try-the-api) or
-the [examples in the README](README.md). Run the commands below from the
-repository root.
+For a tour of instrumentation styles and recording options, start with
+the [Sprintr user guide](USER_GUIDE.md). This page collects the detailed
+recording and browser recipes. Run the commands below from the repository root.
 
 - **JSON Lines:** [Follow two RPCs through one lock](#two-clients-one-lock), [install the CLI and replay](#read-a-recording), or [publish a static browser](#browse-a-recording).
 - **Parquet:** [Write OTAP logs](#direct-otap-logs-scalar-prototype), [build the native browser](#browse-a-recording-larger-than-the-query-memory-budget), [compare requests waiting on a lock](#compare-requests-using-the-same-lock), or [measure spans](#measure-span-duration-from-logs).
