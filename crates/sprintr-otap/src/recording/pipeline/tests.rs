@@ -176,6 +176,7 @@ fn full_queue_blocks_until_a_row_is_received() {
     let (signal, full) = flume::bounded(1);
     let pending = Arc::new(PayloadBudget::default());
     let queue = Queue {
+        guid: None,
         tx: Some(tx),
         spare,
         queued: Arc::clone(&pending),

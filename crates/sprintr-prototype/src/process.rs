@@ -19,6 +19,7 @@ pub(crate) trait ProcessOutput: Send + Sync {
 }
 
 static OUTPUT: OnceLock<Box<dyn ProcessOutput>> = OnceLock::new();
+static CONTEXT_ERROR: OnceLock<io::Error> = OnceLock::new();
 scoped_tls_hkt::scoped_thread_local!(static WRITING: ());
 
 /// External log adapters must not feed the recorder's own diagnostics back into it.
@@ -35,6 +36,16 @@ pub(crate) fn process_output() -> Option<&'static dyn ProcessOutput> {
     OUTPUT.get().map(Box::as_ref)
 }
 
+pub(crate) fn context_error(error: io::Error) {
+    let _ = writeln!(
+        io::stderr().lock(),
+        "sprintr: could not attach context: {error}"
+    );
+    if !crate::CURRENT.is_set() && process_output().is_some() {
+        CONTEXT_ERROR.get_or_init(|| error);
+    }
+}
+
 /// One process-wide stream. Finish after all instrumented work has stopped.
 #[must_use = "finish the recording to observe delivery errors"]
 pub struct ProcessRecording(&'static dyn ProcessOutput);
@@ -42,7 +53,11 @@ pub struct ProcessRecording(&'static dyn ProcessOutput);
 impl ProcessRecording {
     /// Close the stream, returning a sink failure or the first rejected record.
     pub fn finish(self) -> io::Result<()> {
-        self.0.finish()
+        self.0.finish()?;
+        if let Some(error) = CONTEXT_ERROR.get() {
+            return Err(io::Error::new(error.kind(), error.to_string()));
+        }
+        Ok(())
     }
 }
 

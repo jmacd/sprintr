@@ -40,6 +40,64 @@ fn node_in(uid: &str) -> EntityHandle {
         .unwrap()
 }
 
+/// Scenario: only a leaf is logged and another worker reconstructs its name.
+/// Guarantees: typed keys, parentage and identity survive first use and replay.
+#[test]
+fn typed_names_use_the_existing_identity_chain() {
+    entities! {
+        /// One deployment
+        #[named(global)]
+        deployment: String = "deployment";
+        /// One service in the deployment
+        #[named(within = deployment)]
+        service: &'static str = "service";
+        /// Worker number within that service
+        #[named(within = service)]
+        worker: u64 = "worker";
+    }
+    attributes! {
+        /// Worker processing this request
+        running: entity(worker) = "running";
+    }
+    let identify = || {
+        let west = deployment.named(String::from("west"));
+        let ingest = service.within(&west).named("ingest");
+        worker.within(&ingest).named(7)
+    };
+    let first = identify();
+    let again = std::thread::spawn(identify).join().unwrap();
+    let catalog = sprintr_prototype::schema::catalog().unwrap();
+    assert_eq!(
+        catalog.relations["worker"].definition.id_keys,
+        ["worker.id"]
+    );
+    assert_eq!(
+        catalog.relations["worker.id"].definition.value_type,
+        sprintr_prototype::RelationType::U64
+    );
+    let mut logger = common::started_logger();
+    logger.with_default(|| {
+        info!("queued for {first}");
+        let _scope = running.context(&again).unwrap().enter();
+        info!("executing on {}", running = &again);
+    });
+    let bytes = logger.into_inner();
+    let events = common::records(&bytes);
+    let key = r#"worker:[["west"],["ingest"],[7]]"#;
+    assert!(events[0].defs.contains_key(key));
+    assert!(!events[1].defs.contains_key(key));
+    assert_eq!(events[0].args, events[1].args);
+    assert_eq!(events[1].context["running"].entity, key);
+    let mut reader = Renderer::default();
+    for event in common::lines(&bytes) {
+        reader.render(&event).unwrap();
+    }
+    let parts = reader.identity_components(key).unwrap();
+    assert_eq!(parts[0].values, ["west".into()]);
+    assert_eq!(parts[1].values, ["ingest".into()]);
+    assert_eq!(parts[2].values, [7u64.into()]);
+}
+
 /// Scenario: a child of a span is first recorded after the span ended, on a
 /// different output. Guarantees: both IDs travel with the handle, independently
 /// of the start record's location or the worker's active context.

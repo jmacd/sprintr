@@ -143,11 +143,13 @@ impl Columns {
         self.rows += 1;
     }
 
-    fn seal(&mut self, guid: &str, threads: &[i64]) -> io::Result<Logs> {
+    fn seal(&mut self, guid: NonZeroU128, threads: &[i64]) -> io::Result<Logs> {
         let mut resource = StrKeysAttributesRecordBatchBuilder::<u16>::new();
         resource.append_parent_id(&0);
         resource.append_key(schema::RESOURCE.0);
-        resource.any_values_builder.append_str(guid.as_bytes());
+        resource
+            .any_values_builder
+            .append_str(format!("{guid:032x}").as_bytes());
         let mut scope = StrKeysAttributesRecordBatchBuilder::<u16>::new();
         for (id, &thread) in threads.iter().enumerate() {
             scope.append_parent_id(&u16::try_from(id).map_err(io::Error::other)?);
@@ -179,7 +181,7 @@ impl Columns {
 /// native thread or before either budget would be exceeded. The byte budget
 /// counts variable payload (including definition keys), not allocator capacity or process RSS.
 pub struct BatchSink<F> {
-    guid: String,
+    guid: NonZeroU128,
     scope: String,
     max_rows: NonZeroU16,
     max_payload_bytes: NonZeroUsize,
@@ -207,7 +209,7 @@ impl<F: FnMut(&Logs) -> io::Result<()>> BatchSink<F> {
             ));
         }
         Ok(Self {
-            guid: format!("{guid:032x}"),
+            guid,
             scope,
             max_rows,
             max_payload_bytes,
@@ -221,6 +223,10 @@ impl<F: FnMut(&Logs) -> io::Result<()>> BatchSink<F> {
 }
 
 impl<F: FnMut(&Logs) -> io::Result<()>> Sink for BatchSink<F> {
+    fn execution_guid(&self) -> Option<NonZeroU128> {
+        Some(self.guid)
+    }
+
     fn accept(&mut self, row: LogRow<'_>) -> io::Result<()> {
         let bytes = row.payload_bytes();
         if bytes > self.max_payload_bytes.get() {
@@ -253,7 +259,7 @@ impl<F: FnMut(&Logs) -> io::Result<()>> Sink for BatchSink<F> {
         if self.sealed.is_none() && self.columns.rows != 0 {
             self.sealed = Some(
                 self.columns
-                    .seal(&self.guid, &[self.thread])
+                    .seal(self.guid, &[self.thread])
                     .inspect_err(|e| self.seal_failure = Some(e.to_string()))?,
             );
         }

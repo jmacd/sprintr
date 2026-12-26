@@ -192,11 +192,12 @@ the indicated type.
 
 ## Entities
 
-`entities!` declares a type and its identity rule. Today the prototype
-constructs instances with `.new(...)`, `.named(...)`, or
-`.within(&parent).named(...)`. The proposed entity form of `structured!`
-would replace those constructors. In both designs, ordinary log statements
-use a handle to record facts about the instance.
+`entities!` declares a type and its identity rule. A [typed name](crates/sprintr-prototype/README.md#globally-and-locally-named-entities)
+uses `.named(key)` or `.within(&parent).named(key)`. The handle retains
+the key path and prepares the wire definition on first use. The explicit
+`id = ...` form still accepts a descriptive payload and checks it at
+construction. The proposed entity form of `structured!` would also
+support custom presentation.
 
 ### Identity rule
 
@@ -219,8 +220,8 @@ and [the DFE entity-reporting RFC](https://github.com/open-telemetry/otel-arrow/
 ### Entity statements (proposed API)
 
 The following illustrates the intended declaration and call syntax. The
-prototype currently uses `#[named(...)]` or `#[anonymous]` declarations and
-`.named(...)` or `.new(...)` constructors with a serializable object.
+prototype uses `#[named(...)]` or `#[anonymous]` declarations. Only the
+typed name form currently omits a separate serializable payload.
 
 ```rust
 attributes! {
@@ -556,7 +557,10 @@ participate in [duration reconstruction](crates/sprintr-otap/src/browser/span_in
 it pairs by `(trace_id, span_id)` across threads and partitions. Incomplete,
 ambiguous and reversed-clock observations retain their endpoint counts with
 a NULL duration. A complete row uses its start record for the operation
-name, parent and creation properties.
+name, parent and creation properties. Its end record can carry the typed
+`span.outcome` and a `span.outcome.error` exception reference. Only a
+returned `err` sets the derived OpenTelemetry status to ERROR. A handled
+exception elsewhere in the operation has no effect on that status.
 
 The writer consumes the same captured arguments as the JSON Lines output.
 It appends typed rows without serializing and reparsing JSON or building
@@ -776,6 +780,20 @@ Each independently scoped future owns its snapshot, including when siblings
 are interleaved on one executor task. Only the currently executing poll or
 cleanup borrows the thread-local slot.
 
+For synchronous work, `span!("read").with(input, &file).enter()` installs
+a snapshot until its guard drops. `with!(input = &file).enter()` adds the
+role without creating a span. The span's own endpoints keep their original
+roles; adding a role to its work does not create two extra mentions of the
+entity. Invalid bindings produce a diagnostic and a process recording
+reports the gap at shutdown. Checked snapshot construction remains available.
+
+Guards stay on one thread. Each `in_scope` callback or instrumented poll
+starts from its borrowed snapshot, even inside a guard. The first guard
+inside that callback identifies its own stack of overrides. A thread reuses
+storage across entries; readers release the stack borrow before calling
+formatters and sinks. Futures use `.instrument(span)` or `with!(...).scope(work)`
+so yielding returns the thread to its previous context.
+
 Each local logging scope defines a sequence of log records, emitted in
 ascending sequence order. The OTel instrumentation scope carries the
 defining attributes, and its associated records are grouped under that
@@ -904,7 +922,7 @@ by its reader.
    the trace root and gets its own span ID and start record. Enter/exit
    selects the context; closing the span emits its own end statement exactly
    once, referring to the start. There is a single close owner: consume it
-   with `end(self)` or let it drop. A `SpanRef` can outlive that owner;
+   with `end(self)`, `finish(result)` or let it drop. A `SpanRef` can outlive that owner;
    `into_owner()` explicitly transfers the close right and the span/trace
    anchors. The receiving worker supplies its own baggage and output.
    The same start publishes ordinary named `trace` and `span` entity
@@ -912,6 +930,8 @@ by its reader.
    the transferable `SpanRef` refers to its origin record. Neither entity
    retention nor a child owning work extends its parent's lifetime.
    `future.instrument(owner)` activates only during poll and inner drop.
+   `instrument_result(span)` also passes a ready result to `finish`.
+   `#[span_result]` introduces the return boundary for a whole function.
    General context/baggage export is separate. **Done when:**
    a span can be entered twice and closed once, child parentage survives
    replay, and consumers can compute duration from the two timestamps.

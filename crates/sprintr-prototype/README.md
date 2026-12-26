@@ -275,6 +275,96 @@ Playback includes the level first on the association line, for example
 
 ## Scoped entity context
 
+### Enter a scope or instrument a future
+
+Use `use sprintr_prototype::prelude::*;` for `with!`, `EnterContext` and
+`Instrument`. In synchronous code a named guard keeps the context active
+until the end of the block. `let _ = ...` drops the guard immediately.
+
+```rust
+use sprintr_prototype::{attributes, entities, info, prelude::*, span};
+
+entities! {
+    /// A catalog lock
+    #[named(global)]
+    lock: &'static str = "lock";
+}
+attributes! {
+    /// Lock held during the operation
+    held: entity(lock) = "catalog.held";
+}
+
+fn read_columns() -> std::io::Result<()> {
+    info!("reading column types");
+    Ok(())
+}
+
+sprintr_prototype::start()?;
+let metadata_lock = lock.named("metadata");
+{
+    let _refresh = span!("refresh catalog").enter();
+    let _held = with!(held = &metadata_lock).enter();
+    read_columns()?;
+}
+info!("published catalog");
+# Ok::<(), std::io::Error>(())
+```
+
+`read_columns` sees the span and lock. The last message sees neither.
+Returning early, unwinding, or calling `drop` restores the previous scope.
+When the role lasts for the whole operation, combine the two guards:
+
+```rust
+# use sprintr_prototype::{attributes, entities, span, EntityHandle};
+# entities! { /// Lock
+#     #[anonymous] lock = "lock"; }
+# attributes! { /// Held lock
+#     held: entity(lock) = "catalog.held"; }
+# fn refresh(metadata_lock: EntityHandle) {
+let _refresh = span!("refresh catalog").with(held, &metadata_lock).enter();
+# }
+```
+
+`span!` emits the start immediately. `.with()` applies to the work inside
+the span, including child operations. The span's own start and end keep
+the roles present at creation. To include those endpoints too, enter the
+role **before** creating the span.
+
+For async work, keep guards out of `.await`, even on a single-threaded
+executor. Pass the same span to `.instrument()` or use `.scope()` for
+just the role. Both install the snapshot for each poll and for cleanup
+on cancellation, restoring the caller between polls.
+
+```rust
+# use sprintr_prototype::{attributes, entities, prelude::*, span, EntityHandle};
+# entities! { /// Lock
+#     #[anonymous] lock = "lock"; }
+# attributes! { /// Held lock
+#     held: entity(lock) = "catalog.held"; }
+# async fn read_columns() -> std::io::Result<()> { Ok(()) }
+# async fn refresh(metadata_lock: EntityHandle) -> std::io::Result<()> {
+read_columns()
+    .instrument(span!("refresh catalog").with(held, &metadata_lock))
+    .await?;
+
+with!(held = &metadata_lock).scope(read_columns()).await?;
+# Ok(())
+# }
+```
+
+If a role receives an entity of the wrong kind, the fluent calls report
+the error and keep the inherited context. A process
+recording also reports the gap at `finish()`. The application's result is
+independent of the association. Use the checked snapshot API below when
+the caller needs to handle setup errors itself.
+
+For repeated work, prepare a role once with `held.context(&metadata_lock)?`.
+Use `binding.enter()` in a loop or `span!("read").with_binding(binding.clone())`
+to reuse it across spans. Attaching it before polling avoids rebuilding
+the association every time a future wakes.
+
+### Prepare a snapshot
+
 Declare an entity-valued attribute for each association. `with!` captures
 the current context plus these associations, without entering it or emitting
 a record. Import `with!` from the prelude; the function attribute uses the
@@ -462,6 +552,52 @@ pass `span.into_owner()`. `future.instrument(role_binding)` overlays one role
 for polls and cancellation without creating a span. These wrappers are `Send`
 when the future is `Send`, independently of the executor.
 
+### Returning a result from a span
+
+When the span covers a whole function, `#[span_result]` takes the same
+format and arguments as `span!`. It observes the returned `Result`,
+including early `return` and `?`, on synchronous and async functions.
+
+```rust
+use sprintr_prototype::{Reason, reason, span_result};
+
+#[span_result("read item {index:x}")]
+fn read(items: &[u64], index: u32) -> Result<u64, Reason> {
+    let item = items.get(index as usize)
+        .ok_or_else(|| reason!("index out of range"))?;
+    Ok(*item)
+}
+```
+
+For a smaller scope, give the guard the whole result. `finish` consumes
+the guard and returns the result unchanged. A `?` **before** `finish`
+would skip it. A `Span` or transferred `SpanOwner` can also finish directly.
+
+```rust
+use sprintr_prototype::{Reason, span};
+# fn read() -> Result<u64, Reason> { Ok(42) }
+# fn example() -> Result<u64, Reason> {
+let operation = span!("read item").enter();
+operation.finish(read())
+# }
+```
+
+For a future, `instrument_result` takes the span by value and finishes
+after the inner future's cleanup, while keeping each poll in scope.
+
+```rust
+use sprintr_prototype::{Instrument, Reason, span};
+# async fn read() -> Result<u64, Reason> { Ok(42) }
+# async fn example() -> Result<u64, Reason> {
+read().instrument_result(span!("read item")).await
+# }
+```
+
+All three forms put `span.outcome` (`ok` or `err`) on **one** `SPAN_END`
+record. `Err` can also supply `span.outcome.error`, a reference to the
+[exception](#reporting-a-result). The success value stays in the application.
+Plain `end()`, drop, unwinding and cancellation close without an outcome.
+
 ### Storing an operation on an object
 
 `operation!` is another spelling of `span!`, and `Operation` is a type alias
@@ -514,6 +650,52 @@ have their own span IDs in the effective trace. RPC instrumentation can pass
 pair and associate peer pairs with record links. This creates no new entities
 or context bindings. Ordinary writers and ordinary `span!` usage need none
 of these encoding options.
+
+### Reporting a result
+
+```rust
+use sprintr_prototype::{Reason, attributes, because, info, reason};
+
+attributes! {
+    /// Requested configuration file
+    path: str = "config.path";
+    /// Outcome of this load
+    outcome: result = "config.outcome";
+}
+
+fn load(name: &str) -> Result<String, Reason> {
+    if name.is_empty() {
+        return Err(reason!("missing configuration name"));
+    }
+    std::fs::read_to_string(name)
+        .map_err(because!("cannot read {}", path = name))
+}
+
+fn start(name: &str) -> Result<String, Reason> {
+    let result = load(name);
+    info!("load finished: {}", outcome = result);
+    result
+}
+```
+
+`reason!` owns the typed fields, source location, stack and current context.
+`because!` builds the same kind of diagnostic only on `Err`, retaining the
+original error as its source. `Reason` is `Send + Sync` and works with `?`
+in functions returning `anyhow::Result`. Handling or displaying it emits
+nothing. The first report publishes the cause chain, then the event.
+Later reports of that `Reason`, including its clones, reuse the occurrence.
+
+`result` borrows the result and records `ok` or `err` without inspecting the
+success value. On failure the event also carries `config.outcome.error`,
+a reference to the exception. `outcome.restrict_to_status()` disables that
+traversal for this declaration for the rest of the process.
+
+Ordinary Rust errors expose their sources but have no standard structured
+message or occurrence ID. Sprintr records I/O kind and available OS code
+for `std::io::Error`, and an opaque occurrence for other foreign layers,
+without calling the error's `Display` or `Debug`. Each observation of a
+plain foreign error is independent. Wrap it once with `because!` to share
+the diagnostic across reports.
 
 ### Capturing and referring to errors
 
@@ -643,6 +825,39 @@ sprintr's own relations (`log.statement`, `log.level`, `process.pid`,
 only `log.relation`, the relation of relations, is built into the wire format.
 
 ### Globally and locally named entities
+
+For an identity-only handle, give the declaration a Rust key type. The
+constructor returns a `NamedHandle` directly. First use in a statement or
+context prepares its wire representation. The first accepted record on
+each thread and output supplies the definition.
+
+```rust
+use sprintr_prototype::{entities, info};
+
+entities! {
+    /// Server incarnation
+    #[named(global)]
+    server: u64 = "server";
+    /// A lock unique within one server
+    #[named(within = server)]
+    lock: &'static str = "server.lock";
+}
+
+let service = server.named(42);
+let counter = lock.within(&service).named("counter");
+sprintr_prototype::start()?;
+info!("acquired {counter}");
+# Ok::<(), std::io::Error>(())
+```
+
+The key is `server.lock:[[42],["counter"]]`. A typed declaration supplies
+one `<relation>.id` attribute. The built-in key types are `u64`, `String`
+and `&'static str`; a newtype can implement `EntityKey` and convert to
+`IdentityValue`. A scoped handle owns a copy of its enclosing keys and
+may outlive its parent. Static strings and integers need no allocation at
+construction. Cloning an owned `String` can allocate.
+
+### Named entities with a descriptive payload
 
 Declare the identifying attributes separately from the descriptive object.
 `within` names a relation in the declaration and takes a concrete container

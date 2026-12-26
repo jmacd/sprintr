@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::exception::ErrorSource;
 use crate::{
     Context, EntityHandle, RecordAddress, StructuredValue, TracePropagation, Value, ValueWriter,
     schema,
@@ -53,6 +54,18 @@ struct Anchors {
 }
 
 impl Anchors {
+    fn reference(self, parent: Option<NonZeroU64>, propagation: TracePropagation) -> SpanRef {
+        let mut membership = Vec::new();
+        self.write_membership(&mut membership)
+            .expect("write to Vec");
+        SpanRef(Arc::new(RecordedSpan {
+            anchors: self,
+            parent,
+            propagation,
+            membership: membership.into_boxed_slice(),
+        }))
+    }
+
     fn write_membership(self, out: &mut Vec<u8>) -> io::Result<()> {
         write!(
             out,
@@ -243,17 +256,28 @@ impl Start {
     }
 
     pub(crate) fn accepted(&self, address: RecordAddress) -> SpanRef {
-        let anchors = self.anchors(address);
-        let mut membership = Vec::new();
-        anchors
-            .write_membership(&mut membership)
-            .expect("write to Vec");
-        SpanRef(Arc::new(RecordedSpan {
-            anchors,
-            parent: self.entities.parent,
-            propagation: self.propagation.clone(),
-            membership: membership.into_boxed_slice(),
-        }))
+        self.anchors(address)
+            .reference(self.entities.parent, self.propagation.clone())
+    }
+}
+
+impl Context {
+    /// Continue a root span from the **same recording** on this base context.
+    /// `start` must be the accepted local record for `ids`. A W3C trace ID
+    /// alone cannot identify that record. This does not transfer a close right.
+    pub fn with_recorded_root(
+        self,
+        ids: crate::OtelSpanIds,
+        start: RecordAddress,
+        propagation: TracePropagation,
+    ) -> Self {
+        let anchors = Anchors {
+            trace: ids.trace_id,
+            span: ids.span_id,
+            start,
+            root: start,
+        };
+        self.for_span(Some(anchors.reference(None, propagation)))
     }
 }
 
@@ -261,10 +285,60 @@ impl Start {
 #[must_use = "dropping the span closes it"]
 pub struct Span {
     context: Context,
+    original_roles: Option<crate::context::Bindings>,
     entities: Option<LocalEntities>,
 }
 
+/// A synchronous span. Restore the caller before closing the owned span.
+/// Do not carry this guard across `.await`; instrument the future instead.
+#[must_use = "bind the guard to a local variable to keep the span active"]
+pub struct EnteredSpan {
+    scope: crate::Entered,
+    span: Span,
+}
+
+impl EnteredSpan {
+    /// Leave the scope, record the result on `SPAN_END` and return it unchanged.
+    /// Pass the whole result: `guard.finish(work())`, not `guard.finish(work()?)`.
+    pub fn finish<T, E: ErrorSource<K>, K>(self, result: Result<T, E>) -> Result<T, E> {
+        drop(self.scope);
+        self.span.finish(result)
+    }
+}
+
 impl Span {
+    /// Add a role to work inside this span. Both endpoints retain the roles
+    /// present at creation. Invalid associations are diagnosed and skipped.
+    pub fn with<'a>(
+        self,
+        role: crate::Attribute<EntityHandle>,
+        entity: impl Into<crate::ContextEntity<'a>>,
+    ) -> Self {
+        match role.context(entity) {
+            Ok(binding) => self.with_binding(binding),
+            Err(error) => {
+                crate::process::context_error(error);
+                self
+            }
+        }
+    }
+
+    /// Like [`Span::with`], but reuse an already validated and encoded role.
+    pub fn with_binding(mut self, binding: crate::EntityContext) -> Self {
+        self.original_roles
+            .get_or_insert_with(|| self.context.bindings.clone());
+        self.context.insert(binding);
+        self
+    }
+
+    /// Enter until the guard drops, then end this span exactly once.
+    pub fn enter(self) -> EnteredSpan {
+        EnteredSpan {
+            scope: self.context.clone().enter(),
+            span: self,
+        }
+    }
+
     /// Export the already accepted definition without transferring lifecycle
     /// ownership. `guid` identifies this process execution, not the peer.
     pub fn export(&self, guid: NonZeroU128) -> Option<crate::GlobalEntityRef> {
@@ -286,7 +360,11 @@ impl Span {
         if context.span().is_some() {
             context.trace_entity = entities.as_ref().map(|e| e.trace.clone());
         }
-        Self { context, entities }
+        Self {
+            context,
+            original_roles: None,
+            entities,
+        }
     }
 
     pub fn trace(&self) -> Option<&Trace> {
@@ -336,6 +414,22 @@ impl Span {
         drop(self);
     }
 
+    /// Close with the returned result, without inspecting or formatting the success value.
+    pub fn finish<T, E: ErrorSource<K>, K>(mut self, result: Result<T, E>) -> Result<T, E> {
+        self.close(|| result_event(&result));
+        result
+    }
+
+    fn close(&mut self, emit: impl FnOnce()) {
+        if self.context.span().is_some() {
+            let mut context = std::mem::take(&mut self.context);
+            if let Some(original) = self.original_roles.take() {
+                context.bindings = original;
+            }
+            context.in_scope(emit);
+        }
+    }
+
     /// Transfer the single close right and span anchors, without exporting
     /// thread-local application entities. Dropping `self` no longer closes it.
     pub fn into_owner(mut self) -> SpanOwner {
@@ -357,9 +451,7 @@ impl StructuredValue for Span {
 
 impl Drop for Span {
     fn drop(&mut self) {
-        if self.context.span().is_some() {
-            self.context.in_scope(end_event);
-        }
+        self.close(end_event);
     }
 }
 
@@ -378,13 +470,22 @@ impl SpanOwner {
     pub fn end(self) {
         drop(self);
     }
+    /// Finish on the destination thread with its current baggage.
+    pub fn finish<T, E: ErrorSource<K>, K>(mut self, result: Result<T, E>) -> Result<T, E> {
+        self.close(|| result_event(&result));
+        result
+    }
+
+    fn close(&mut self, emit: impl FnOnce()) {
+        if let Some(span) = self.0.take() {
+            Context::current().for_span(Some(span)).in_scope(emit);
+        }
+    }
 }
 
 impl Drop for SpanOwner {
     fn drop(&mut self) {
-        if let Some(span) = self.0.take() {
-            Context::current().for_span(Some(span)).in_scope(end_event);
-        }
+        self.close(end_event);
     }
 }
 
@@ -393,4 +494,10 @@ fn end_event() {
     crate::__private::report(
         crate::__record!(crate; [crate::schema::log_kind::SPAN_END]; "span ended"),
     );
+}
+
+#[allow(unsafe_code)] // linkme callsite registration
+fn result_event<T, E: ErrorSource<K>, K>(result: &Result<T, E>) {
+    crate::__private::report(crate::__record!(crate; [crate::schema::log_kind::SPAN_END];
+        "span ended: {}", crate::schema::span_outcome = result));
 }

@@ -15,6 +15,7 @@ mod declare;
 mod entity;
 mod exception;
 mod instrument;
+mod named;
 #[cfg(feature = "otap")]
 pub mod otap;
 mod process;
@@ -34,18 +35,19 @@ use runtime::{Collision, runtime};
 use statement::Statement;
 use stream::StreamState;
 
-pub use context::{Context, ContextEntity, EntityContext};
+pub use context::{Context, ContextEntity, EnterContext, Entered, EntityContext};
 pub use declare::{Attribute, Entity, Named, SpanAttribute};
 pub use entity::BorrowedArgument as Value;
 pub use entity::{
     EntityHandle, EntityIdentity, GlobalEntityRef, IdentityScopeRef, IdentityValues, Within,
 };
-pub use exception::{ExceptionRef, StructuredError};
+pub use exception::{ErrorSource, ExceptionRef, Reason, ResultAttribute, StructuredError};
 pub use instrument::{Instrument, Instrumented};
+pub use named::{EntityKey, NamedHandle};
 pub use process::{ProcessRecording, in_recorder, is_writing, start_legible};
 pub use replay::{ReplayMode, replay};
 pub use span::observation_ids;
-pub use span::{Span, SpanOwner, SpanRef, Trace};
+pub use span::{EnteredSpan, Span, SpanOwner, SpanRef, Trace};
 pub use sprintr_message::{
     Argument, ArgumentBinding, ContextRef, Definition, EncodeDefinition,
     GlobalEntityRef as GlobalEntityAddress, GlobalRecordRef, IdScope, IdentityValue, Message,
@@ -54,7 +56,7 @@ pub use sprintr_message::{
     STATEMENT_PREFIX, STRUCT_ENCODE, StatementSource, StatementTemplate, THREAD, TracePropagation,
     TraceState, format, format::FormatError,
 };
-pub use sprintr_prototype_macros::with_context as with;
+pub use sprintr_prototype_macros::{span_result, with_context as with};
 pub use structured::{StructuredValue, ValueWriter};
 
 pub use stack::{DEFAULT_STACK_DEPTH, MAX_STACK_DEPTH, set_stack_limit};
@@ -62,7 +64,7 @@ pub use stack::{DEFAULT_STACK_DEPTH, MAX_STACK_DEPTH, set_stack_limit};
 /// Context helpers. Import `with!` here and use `#[sprintr_prototype::with]`
 /// on functions; Rust places both kinds of macro in the same namespace.
 pub mod prelude {
-    pub use crate::Instrument;
+    pub use crate::{EnterContext, Instrument};
     pub use sprintr_prototype_macros::with;
 }
 
@@ -76,7 +78,7 @@ pub mod log_bridge;
 #[doc(hidden)]
 pub use sprintr_prototype_macros::{
     attributes as __attributes, entities as __entities, exception as __exception,
-    record as __record, span as __span, structured as __structured,
+    reason as __reason, record as __record, span as __span, structured as __structured,
 };
 
 /// Describe how a [`StructuredValue`] formats itself. Call `.encode(out)` on
@@ -88,7 +90,8 @@ macro_rules! structured {
 
 /// Declare attributes. Each doc comment becomes the recorded description.
 ///
-/// Values are `str`, `u64`, or `entity(relation)` for an entity-valued argument.
+/// Values include `str`, `u64`, `result` (status and an optional exception
+/// reference), or `entity(relation)` for an entity-valued argument.
 /// Handles may be lowercase so that logging calls
 /// read like assignments: `info!("{}", account_name = name)`.
 ///
@@ -350,10 +353,36 @@ macro_rules! exception {
     ($variant:path, $($input:tt)*) => { $crate::__exception!($variant; $crate; [$crate::schema::log_kind::EXCEPTION]; $($input)*) };
 }
 
+/// Own a diagnostic without reporting it. An optional final `cause = error`
+/// takes ownership of the underlying error and preserves its source chain.
+#[macro_export]
+macro_rules! reason {
+    ($($input:tt)*) => { $crate::__reason!($crate; [$crate::schema::log_kind::EXCEPTION]; $($input)*) };
+}
+
+/// A lazy `map_err` adapter. The original error becomes the diagnostic's cause.
+#[macro_export]
+macro_rules! because {
+    ($($input:tt)*) => {
+        |__cause| $crate::__reason!([__cause] $crate; [$crate::schema::log_kind::EXCEPTION]; $($input)*)
+    };
+}
+
 #[derive(Clone, Copy)]
 struct EventArgs<'a> {
     values: &'a [BorrowedArgument<'a>],
     kind: EventKind<'a>,
+}
+
+impl EventArgs<'_> {
+    fn failures(
+        &self,
+    ) -> impl Iterator<Item = (exception::Role, sprintr_message::ExceptionTarget)> {
+        self.values.iter().filter_map(|arg| match *arg {
+            Value::Failed(role, target) => Some((role, target)),
+            _ => None,
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -571,6 +600,7 @@ pub mod __private {
     pub use crate::declare::{Declaration, RelationMeta};
     pub use crate::entity::BorrowedArgument;
     pub use crate::exception::{ErrorSite, OwnedField, RetainedArgument, capture_exception};
+    pub use crate::named::{NamedDeclaration, NamedSpec};
     pub use crate::schema::{CatalogSite, CatalogTemplate, LocatedDeclaration};
     pub use crate::stack::capture_stack;
     pub use crate::statement::{

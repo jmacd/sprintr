@@ -2,61 +2,136 @@
 
 **What if every object in your program had its own log?**
 
-Sprintr (Structured PRINT in Rust) lets you refer to an **entity** directly
-in a `println!`-style message. An entity is a particular object you want
-to follow through the program, like a lock, a file or a user session.
+Sprintr (Structured PRINT in Rust) lets you refer to an **entity** in a log
+message. An entity is a particular object, like a file, a session or the
+lock protecting a database's metadata.
+
+**[Read the Sprintr user guide](USER_GUIDE.md)** for a first program,
+instrumentation styles, writer choices, and ways to investigate a recording.
+
+## Two requests, one lock
+
+In the [RPC example](crates/sprintr-prototype/examples/rpc_lock.rs), Ada
+and Grace each ask a server to increment a counter. The server names its
+lock once:
 
 ```rust
-info!("waiting for {}", contested = &shared);
+let initial = 0_u64;
+let service = server.named("west");
+let counter_lock = lock.within(&service).named("counter");
+let counter = InstrumentedMutex::new(counter_lock, initial);
 ```
 
-You read `waiting for metadata`. Select `metadata` to see **that lock's
-virtual log**. The reader gathers its definition and every record that
-refers to it, across requests and threads. A second lock called `metadata`
-has a different identity and its own log.
+`counter` is unique within `west`. A server called `east` can have its
+own `counter`. Each handler uses the mutex as usual:
 
-## One entity, different roles
+```rust
+let mut value = counter
+    .lock()
+    .map_err(|_| reason!("counter lock poisoned"))?;
+*value = value
+    .checked_add(1)
+    .ok_or_else(|| reason!("counter overflow at {}", count = *value))?;
+info!("counter is now {}", count = *value);
+```
 
-In the [lock example](crates/sprintr-otap/examples/recording.rs#L159-L198),
-`lock` says **what** the object is. The roles `held` and `contested` say
-**how** a request is using it.
+The [mutex wrapper](crates/sprintr-prototype/examples/rpc_lock/mutex.rs)
+records who waits and who acquires the lock. Its guard adds `server.held`
+to the `info!` record above. Dropping the guard releases the mutex and
+ends the association. [Follow the lock across both traces](GUIDE.md#two-clients-one-lock).
+
+The handler enters the server span after reading the request headers.
+`finish` records the result on the span's end and returns it unchanged:
+
+```rust
+let _parent = extract(&request.headers).enter();
+let handler = span!("server: {:s}", request.method).enter();
+handler.finish(increment(counter))
+```
+
+`span.outcome` records `ok` or `err`. On failure,
+`span.outcome.error` points directly to the error from `increment`.
+The server span identifies the request.
+[Try `--overflow`](GUIDE.md#follow-a-rejected-increment)
+to see the second handler report the failure after releasing the lock.
+
+## What was the other request doing?
+
+Each client starts its own trace. `#[span_result]` covers the whole
+function, including an early return through `?`:
+
+```rust
+#[span_result("client {name:s}: increment")]
+fn client(address: SocketAddr, name: &str) -> io::Result<()> {
+    let mut request = Request::increment(name);
+    inject(&Context::current(), &mut request.headers);
+    match request.send(address)? {
+        Reply::Value(value) => info!("received {}", count = value),
+        Reply::Rejected => warn!("server rejected the increment"),
+    }
+    Ok(())
+}
+```
+
+The [RPC headers](crates/sprintr-prototype/examples/rpc_lock/wire.rs)
+carry that trace to the server. Follow one trace to see a single call. Follow the **lock**
+to see both calls. Here are three entries from its virtual log in a run
+where Ada got there first:
+
+| Client | Server event | Role of `west`'s `counter` |
+|---|---|---|
+| Grace | waiting for the lock | `server.waiting_for` |
+| Ada | counter is now 1 | `server.held` |
+| Grace | counter is now 2 | `server.held` |
+
+## Let the scope follow the work
+
+**Context** lets a helper inherit a fact without adding a parameter.
+For example, here's how to record a critical section by hand. `with!`
+applies just to the block, including calls made inside `read_columns`.
+
+```rust
+use sprintr_prototype::prelude::*;
+
+let _refresh = span!("refresh catalog").enter();
+let metadata_lock = lock.within(&service).named("metadata");
+{
+    let _held = with!(held = &metadata_lock).enter();
+    info!("reading column types");
+    read_columns()?;
+}
+info!("publishing catalog");
+```
+
+For async code, attach the span to the **future** instead of keeping a
+thread-local guard across `.await`:
+
+```rust
+read_columns_async()
+    .instrument(span!("refresh catalog").with(held, &metadata_lock))
+    .await?;
+```
+
+The future's logs carry the lock while it runs. When it yields, the next
+task on that thread sees its own context.
+
+## Where is a name unique?
 
 ```rust
 entities! {
-    /// A process-local lock
-    #[anonymous]
-    lock = "recording.lock";
-}
-attributes! {
-    /// Lock acquired or released by the request
-    held: entity(lock) = "recording.held";
-    /// Lock the request is waiting for
-    contested: entity(lock) = "recording.contested";
+    /// An RPC server
+    #[named(global)]
+    server: &'static str = "server";
+    /// A lock named within one server
+    #[named(within = server)]
+    lock: &'static str = "server.lock";
 }
 ```
 
-`#[anonymous]` asks Sprintr to assign the lock an ID. Publish it once in
-the recording identified by `guid`. Request A carries the reference in
-context. Request B uses it in the sentence:
-
-```rust
-let shared = lock.publish(guid, serde_json::json!({"display.name": "metadata"}))?;
-
-let a = operation!("request A");
-let holder = held.context(&shared)?;
-a.in_scope(|| holder.in_scope(|| info!("A acquired the lock")));
-
-let b = operation!("request B");
-b.in_scope(|| info!("waiting for {}", contested = &shared));
-```
-
-Filter by `contested` to find the waiter. [Compare traces using this entity](GUIDE.md#compare-requests-using-the-same-lock)
-to see **what A did while B waited**: A ran a query. That query never
-mentions the lock. The entity connects the requests; their traces show
-the work around it. B's acquisition links back to A's exact release record.
-
-If your objects already have IDs, [declare where they're unique](crates/sprintr-prototype/README.md#globally-and-locally-named-entities).
-For example, two pipelines can each have a node named `batch`.
+Rust checks the key and the type of the enclosing entity. The first
+recorded use supplies the definition. If a name is just a label and two
+objects can share it, use an [anonymous entity](crates/sprintr-prototype/README.md#defining-and-reusing-an-anonymous-object)
+to give each object its own identity.
 
 ## One argument, two jobs
 
@@ -81,6 +156,25 @@ number whether a statement prints it in hex or decimal. Even the doc
 comments travel with the recording.
 
 ## Keep the cause when you handle an error
+
+Declare a result attribute and pass the `Result` itself:
+
+```rust
+attributes! {
+    /// Result of loading the configuration
+    outcome: result = "config.outcome";
+}
+
+let result = load_config();
+info!("load finished: {}", outcome = result);
+result
+```
+
+The log borrows `result`. `config.outcome` is `ok` or `err`. On failure,
+`config.outcome.error` links to the exception. Use `reason!` to describe
+a failure or `map_err(because!(...))` to add a layer to its cause chain.
+Both keep the template and typed arguments until the first report.
+[See the complete example](crates/sprintr-prototype/README.md#reporting-a-result).
 
 In the [pipeline example](crates/sprintr-prototype/examples/dfe_hierarchy.rs),
 `flow` refers to the pipeline entity. When a node reports a closed output,
