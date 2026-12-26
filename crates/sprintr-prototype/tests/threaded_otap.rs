@@ -2,8 +2,9 @@
 #![cfg(feature = "otap")]
 
 use sprintr_prototype::{
-    attributes, context, entities,
+    attributes, context, entities, info,
     otap::{ConcurrentSink, LogRow, Logger, Scalar, Sink},
+    span,
 };
 use std::{
     io,
@@ -20,6 +21,120 @@ entities! {
 attributes! {
     /// The file handed to a worker
     input: entity(file) = "test.input";
+    /// Result of the operation
+    outcome: result = "test.outcome";
+}
+
+#[test]
+fn outcome_and_cause_link_to_their_exact_exception_definitions() {
+    use sprintr_prototype::{GlobalEntityAddress, reason};
+    #[derive(Default)]
+    struct Rows {
+        definitions: Vec<GlobalEntityAddress>,
+        links: Vec<(String, GlobalEntityAddress)>,
+    }
+    impl Sink for &mut Rows {
+        fn execution_guid(&self) -> Option<NonZeroU128> {
+            Some(NonZeroU128::MIN)
+        }
+        fn accept(&mut self, row: LogRow<'_>) -> io::Result<()> {
+            for (key, _) in row.defs.iter() {
+                if key.starts_with("defs.exception:") {
+                    self.definitions.push(GlobalEntityAddress {
+                        origin: sprintr_prototype::GlobalRecordRef {
+                            guid: NonZeroU128::MIN,
+                            record: row.address,
+                        },
+                        key: key.trim_start_matches("defs.").into(),
+                    });
+                }
+            }
+            for (key, bytes) in row
+                .context
+                .iter()
+                .chain(row.args.iter().filter_map(|(k, v)| {
+                    if let Scalar::Kvlist(bytes) = v {
+                        Some((k, bytes))
+                    } else {
+                        None
+                    }
+                }))
+            {
+                let link: sprintr_prototype::ContextRef = serde_cbor::from_slice(bytes).unwrap();
+                self.links
+                    .push((key.into(), link.external().unwrap().unwrap()));
+            }
+            Ok(())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut rows = Rows::default();
+    let mut logger = Logger::new(&mut rows, 65536usize.try_into().unwrap());
+    logger.start().unwrap();
+    logger.with_default(|| {
+        let failure = reason!("load failed", cause = io::Error::from_raw_os_error(2));
+        let result: Result<(), _> = Err(failure.clone());
+        info!("done: {}", outcome = result);
+        info!("again {failure}");
+        info!("unrelated");
+    });
+    drop(logger);
+    let [leaf, outer] = rows.definitions.as_slice() else {
+        panic!("expected two exceptions")
+    };
+    assert_eq!(
+        rows.links,
+        [
+            ("context.exception.cause".into(), leaf.clone()),
+            ("context.test.outcome.error".into(), outer.clone()),
+            ("args.0".into(), outer.clone()),
+        ]
+    );
+}
+
+/// Scenario: a span supplies a published file to an otherwise ordinary helper.
+/// Guarantees: only the helper carries the file, with the same span ID as both endpoints.
+#[test]
+fn fluent_role_is_a_direct_use_only_inside_the_span() {
+    #[derive(Default)]
+    struct Rows(Vec<(u64, Option<String>)>);
+    impl Sink for &mut Rows {
+        fn accept(&mut self, row: LogRow<'_>) -> io::Result<()> {
+            if let Some((ids, _)) = row.span {
+                let mut roles = row.context.iter();
+                let target = roles.next().map(|(key, bytes)| {
+                    assert_eq!(key, "context.test.input");
+                    let map: serde_json::Value = serde_cbor::from_slice(bytes).unwrap();
+                    map["$ref"].as_str().unwrap().to_owned()
+                });
+                assert!(roles.next().is_none());
+                self.0.push((ids.span_id.get(), target));
+            }
+            Ok(())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut rows = Rows::default();
+    let mut logger = Logger::new(&mut rows, 65536usize.try_into().unwrap());
+    logger.start().unwrap();
+    let published = logger.with_default(|| {
+        let target = file
+            .publish(NonZeroU128::MIN, serde_json::json!({"name":"data"}))
+            .unwrap();
+        let _read = span!("read").with(input, &target).enter();
+        info!("reading bytes");
+        target
+    });
+    drop(logger);
+    let id = rows.0[0].0;
+    assert_eq!(
+        rows.0,
+        [(id, None), (id, Some(published.to_string())), (id, None)]
+    );
 }
 
 struct Capture {

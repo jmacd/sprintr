@@ -304,6 +304,9 @@ impl Renderer {
             u.relation(role);
             if let Some(external) = r.external()? {
                 u.target(Target::GlobalEntity(external), role, true);
+            } else if r.entity.starts_with("log.thread:") && r.entity.contains("#/defs/exception:")
+            {
+                u.target(reference::parse(&r.entity)?, role, true);
             } else {
                 u.add(r.entity.clone(), Some(role)).direct = true;
             }

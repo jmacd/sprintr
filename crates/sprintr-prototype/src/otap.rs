@@ -16,7 +16,7 @@ use serde::Serialize;
 use std::{
     cell::RefCell,
     io::{self, Write},
-    num::NonZeroUsize,
+    num::{NonZeroU128, NonZeroUsize},
 };
 
 /// Dynamic attribute names consist of this namespace, a dot, then the
@@ -34,6 +34,23 @@ pub use process::profile;
 struct Reference<'a, T: ?Sized> {
     #[serde(rename = "$ref")]
     target: &'a T,
+}
+
+fn exception_address(
+    guid: Option<NonZeroU128>,
+    target: sprintr_message::ExceptionTarget,
+) -> io::Result<crate::GlobalEntityAddress> {
+    Ok(crate::GlobalEntityAddress {
+        origin: crate::GlobalRecordRef {
+            guid: guid.ok_or_else(|| {
+                io::Error::other("exception reference requires an execution GUID")
+            })?,
+            record: target
+                .origin
+                .ok_or_else(|| io::Error::other("exception definition was not accepted"))?,
+        },
+        key: format!("exception:{}", target.id),
+    })
 }
 
 /// One OTAP map-valued attribute per definition. Keys and CBOR values share
@@ -86,6 +103,7 @@ impl<'a> TryFrom<Value<'a>> for Scalar<'a> {
     fn try_from(value: Value<'a>) -> io::Result<Self> {
         match value {
             Value::String(s) => Ok(Self::String(s)),
+            Value::Failed(..) => Ok(Self::String("err")),
             Value::Unsigned(v) => signed(v).map(Self::Int),
             _ => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -113,6 +131,7 @@ impl<'a> ScalarArgs<'a> {
         keys: &'static [&'static str],
         values: &'a [Value<'a>],
         record_relation: usize,
+        guid: Option<NonZeroU128>,
         scratch: &'a mut HeapBuffer,
         map_lengths: &'a mut Vec<usize>,
     ) -> io::Result<(Self, &'a [u8])> {
@@ -141,6 +160,28 @@ impl<'a> ScalarArgs<'a> {
                 Value::GlobalEntity(role, target) => {
                     role.check_published(target)?;
                     Scalar::Kvlist(target.otap())
+                }
+                Value::Exception(role, target) => {
+                    let target =
+                        target.ok_or_else(|| io::Error::other("exception UID unavailable"))?;
+                    if let Some(role) = role {
+                        role.check_relation(
+                            runtime()
+                                .relation(crate::schema::exception.__meta())
+                                .map_err(io::Error::other)?,
+                        )?;
+                    }
+                    let address = exception_address(guid, *target)?;
+                    let offset = scratch.as_slice().len();
+                    encode(
+                        scratch,
+                        &Reference {
+                            target: &address.to_string(),
+                        },
+                    )?;
+                    let map = &scratch.as_slice()[offset..];
+                    map_lengths.push(map.len());
+                    Scalar::Kvlist(map)
                 }
                 other => Scalar::try_from(other)?,
             };
@@ -177,7 +218,7 @@ impl<'a> ScalarArgs<'a> {
             .copied()
             .zip(self.values.iter().map(move |&v| match v {
                 Value::GlobalEntity(_, target) => Scalar::Kvlist(target.otap()),
-                Value::GlobalRecord(..) => {
+                Value::GlobalRecord(..) | Value::Exception(..) => {
                     let (map, tail) = maps.split_at(*lengths.next().expect("staged reference"));
                     maps = tail;
                     Scalar::Kvlist(map)
@@ -259,6 +300,10 @@ pub enum Severity {
 
 /// Returning `Ok` accepts every field; returning `Err` accepts none.
 pub trait Sink {
+    /// Qualifies references to exception definitions in this recording.
+    fn execution_guid(&self) -> Option<NonZeroU128> {
+        None
+    }
     fn accept(&mut self, row: LogRow<'_>) -> io::Result<()>;
     fn flush(&mut self) -> io::Result<()>;
 }
@@ -308,6 +353,7 @@ pub struct Logger<S: Sink> {
 }
 
 struct Encoder {
+    guid: Option<NonZeroU128>,
     scratch: HeapBuffer,
     max_record_bytes: NonZeroUsize,
     def_lengths: Vec<(usize, usize)>,
@@ -326,8 +372,8 @@ impl<S: Sink> Drop for Logger<S> {
 impl<S: Sink> Logger<S> {
     pub fn new(sink: S, max_record_bytes: NonZeroUsize) -> Self {
         Self {
+            encoder: Encoder::new(max_record_bytes, sink.execution_guid()),
             sink,
-            encoder: Encoder::new(max_record_bytes),
             startup: None,
         }
     }
@@ -376,8 +422,9 @@ impl<S: Sink> Logger<S> {
 }
 
 impl Encoder {
-    fn new(max_record_bytes: NonZeroUsize) -> Self {
+    fn new(max_record_bytes: NonZeroUsize, guid: Option<NonZeroU128>) -> Self {
         Self {
+            guid,
             scratch: HeapBuffer::with_capacity_and_limit(
                 2048.min(max_record_bytes.get()),
                 max_record_bytes.get(),
@@ -396,7 +443,24 @@ impl Encoder {
         args: EventArgs<'_>,
         accept: impl FnOnce(LogRow<'_>) -> io::Result<()>,
     ) -> io::Result<RecordAddress> {
-        context::with_current(|cx| self.write_scoped(cx, stmt, stack, args, accept))
+        context::with_current(|cx| {
+            let cause = match args.kind {
+                EventKind::Exception(e) => e
+                    .cause
+                    .map(|target| (&crate::schema::exception_cause, target)),
+                _ => None,
+            };
+            let mut reporting = None;
+            for (role, target) in args.failures().chain(cause) {
+                let reference = crate::GlobalEntityRef::from(exception_address(self.guid, target)?);
+                let current = reporting.get_or_insert_with(|| cx.clone());
+                if current.get(role)?.is_some() {
+                    return Err(io::Error::other("duplicate exception role"));
+                }
+                current.insert(role.context(&reference)?);
+            }
+            self.write_scoped(reporting.as_ref().unwrap_or(cx), stmt, stack, args, accept)
+        })
     }
 
     fn write_scoped(
@@ -410,19 +474,21 @@ impl Encoder {
         let roles = ContextAttrs::new(cx.entries())?;
         let span = match args.kind {
             EventKind::SpanStart(s) => Some((s.ids(), s.flags())),
-            EventKind::Ordinary | EventKind::Definition(_) => cx.span().map(|s| {
-                (
-                    crate::OtelSpanIds {
-                        trace_id: s.trace_id(),
-                        span_id: s.span_id(),
-                    },
-                    s.propagation().flags,
-                )
-            }),
+            EventKind::Ordinary | EventKind::Definition(_) | EventKind::Exception(_) => {
+                cx.span().map(|s| {
+                    (
+                        crate::OtelSpanIds {
+                            trace_id: s.trace_id(),
+                            span_id: s.span_id(),
+                        },
+                        s.propagation().flags,
+                    )
+                })
+            }
             _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
-                    "OTAP output does not yet support exception or explicit carrier records",
+                    "OTAP output does not yet support explicit carrier records",
                 ));
             }
         };
@@ -455,6 +521,19 @@ impl Encoder {
             pending.entity(&self.accepted, record, record.thread)?;
             if let EventKind::Definition(e) = args.kind {
                 pending.schema(&self.accepted, e.relation);
+            }
+            if matches!(args.kind, EventKind::Exception(_))
+                || args
+                    .values
+                    .iter()
+                    .any(|v| matches!(v, Value::Exception(..)))
+            {
+                pending.schema(
+                    &self.accepted,
+                    runtime()
+                        .relation(crate::schema::exception.__meta())
+                        .map_err(io::Error::other)?,
+                );
             }
             if let EventKind::SpanStart(s) = args.kind {
                 for &index in &s.attribute_schema {
@@ -503,6 +582,15 @@ impl Encoder {
                 )?;
             }
             let catalog_len = self.def_lengths.len();
+            if let EventKind::Exception(e) = args.kind {
+                // The cause is a qualified context link on this definition record.
+                stage_def(
+                    &mut self.scratch,
+                    &mut self.def_lengths,
+                    &format!("exception:{}", e.id),
+                    &serde_json::Map::<String, serde_json::Value>::new(),
+                )?;
+            }
             if let EventKind::Definition(e) = args.kind {
                 let body: serde_json::Value =
                     serde_json::from_str(e.encoded_body()).map_err(crate::json_error)?;
@@ -535,6 +623,7 @@ impl Encoder {
                 keys,
                 args.values,
                 record.record_relation,
+                self.guid,
                 &mut self.scratch,
                 &mut self.map_lengths,
             )?;
@@ -614,12 +703,13 @@ mod tests {
             serde_cbor::to_vec(&std::collections::BTreeMap::from([("$ref", target)])).unwrap();
         let mut lengths = Vec::new();
         let mut scratch = HeapBuffer::with_capacity_and_limit(0, map.len());
-        let (args, _) = ScalarArgs::stage(keys, &values, 0, &mut scratch, &mut lengths).unwrap();
+        let (args, _) =
+            ScalarArgs::stage(keys, &values, 0, None, &mut scratch, &mut lengths).unwrap();
         assert_eq!(args.bytes, keys[0].len() + keys[1].len() + map.len() + 1);
         // The string value and the keys are borrowed, but the entire map
         // (not just the address text) must fit the remaining staging buffer.
         let mut short = HeapBuffer::with_capacity_and_limit(0, map.len() - 1);
-        assert!(ScalarArgs::stage(keys, &values, 0, &mut short, &mut lengths).is_err());
+        assert!(ScalarArgs::stage(keys, &values, 0, None, &mut short, &mut lengths).is_err());
     }
 
     /// Scenario: a published symbol bundle is mentioned both directly and in context.
@@ -644,10 +734,12 @@ mod tests {
         let mut lengths = Vec::new();
         let mut scratch = HeapBuffer::with_capacity_and_limit(0, map.len() + 1);
         scratch.write_all(b"ab").unwrap();
-        assert!(ScalarArgs::stage(&["args.0"], &values, 0, &mut scratch, &mut lengths).is_err());
+        assert!(
+            ScalarArgs::stage(&["args.0"], &values, 0, None, &mut scratch, &mut lengths).is_err()
+        );
         scratch.truncate(1);
         let (args, prefix) =
-            ScalarArgs::stage(&["args.0"], &values, 0, &mut scratch, &mut lengths).unwrap();
+            ScalarArgs::stage(&["args.0"], &values, 0, None, &mut scratch, &mut lengths).unwrap();
         assert_eq!(prefix, b"a");
         assert_eq!(args.bytes, "args.0".len() + map.len());
         let Some(("args.0", Scalar::Kvlist(bytes))) = args.iter().next() else {
@@ -676,9 +768,10 @@ mod tests {
         let keys = &["args.0", "args.1", "args.2"];
         let mut lengths = Vec::new();
         let mut short = HeapBuffer::with_capacity_and_limit(0, total - 1);
-        assert!(ScalarArgs::stage(keys, &values, 0, &mut short, &mut lengths).is_err());
+        assert!(ScalarArgs::stage(keys, &values, 0, None, &mut short, &mut lengths).is_err());
         let mut scratch = HeapBuffer::with_capacity_and_limit(0, total);
-        let (args, _) = ScalarArgs::stage(keys, &values, 0, &mut scratch, &mut lengths).unwrap();
+        let (args, _) =
+            ScalarArgs::stage(keys, &values, 0, None, &mut scratch, &mut lengths).unwrap();
         assert_eq!(
             args.bytes,
             total + keys.iter().map(|k| k.len()).sum::<usize>()

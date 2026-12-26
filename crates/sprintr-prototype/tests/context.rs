@@ -4,9 +4,10 @@ mod common;
 
 use serde_json::json;
 use sprintr_prototype as sprintr;
-use sprintr_prototype::prelude::with;
+use sprintr_prototype::prelude::*;
 use sprintr_prototype::{
     Context, ContextEntity, EntityContext, Logger, Renderer, attributes, context, entities, info,
+    span,
 };
 
 entities! {
@@ -33,6 +34,150 @@ attributes! {
 
 fn emit() {
     info!("ready");
+}
+
+/// Scenario: a synchronous request returns early from inside an entered span.
+/// Guarantees: nested scopes restore the parent, helpers inherit the role, and
+/// the application error and each span's single end survive the early exit.
+#[test]
+fn lexical_guards_follow_rust_control_flow() {
+    let mut logger = common::started_logger();
+    let published = logger.with_default(|| {
+        let login = session
+            .publish(std::num::NonZeroU128::MIN, json!({"user":"Ada"}))
+            .unwrap();
+        let serve = || -> Result<(), &'static str> {
+            let _request = span!("request").with(active, &login).enter();
+            assert!(Context::has_current_span());
+            emit();
+            {
+                let _role = with!(env = &environment::PROD).enter();
+                let _child = span!("child").enter();
+                emit();
+            }
+            emit();
+            Err("application error")?;
+            unreachable!()
+        };
+        assert_eq!(serve(), Err("application error"));
+        assert!(!Context::has_current_span());
+        emit();
+        login
+    });
+    let events = common::records(&logger.into_inner());
+    let [
+        _,
+        request,
+        before,
+        child,
+        inside,
+        child_end,
+        after,
+        end,
+        outside,
+    ] = events.as_slice()
+    else {
+        panic!("unexpected events: {events:?}");
+    };
+    assert!(request.context.is_empty() && end.context.is_empty());
+    let request = request.span_links().unwrap().unwrap().current;
+    let child = child.span_links().unwrap().unwrap();
+    assert_eq!(child.parent, Some(request));
+    for event in [before, inside, after] {
+        assert_eq!(
+            event.context["request.session"].entity,
+            published.to_string()
+        );
+    }
+    assert_eq!(before.context, after.context);
+    assert!(!after.context.contains_key("deployment.env"));
+    assert_eq!(inside.context["deployment.env"].entity, "environment:PROD");
+    for event in [inside, child_end] {
+        assert_eq!(event.span_links().unwrap().unwrap().current, child.current);
+    }
+    for event in [before, after, end] {
+        assert_eq!(event.span_links().unwrap().unwrap().current, request);
+    }
+    assert!(outside.context.is_empty() && outside.span_links().unwrap().is_none());
+}
+
+/// Scenario: a callback overrides a guard and nested guards leave out of order.
+/// Guarantees: callbacks isolate guards; unwinding restores the live caller only.
+#[test]
+fn guards_restore_only_live_scopes() {
+    let login = session.new(json!({})).unwrap();
+    let outer = with!(active = &login).enter();
+    let override_scope = Context::root().enter();
+    drop(outer);
+    drop(override_scope);
+    assert!(Context::current().get(&active).unwrap().is_none());
+    let _request = with!(active = &login).enter();
+    let unwind = std::panic::catch_unwind(|| {
+        Context::root().in_scope(|| {
+            assert!(Context::current().get(&active).unwrap().is_none());
+            let _local = with!(env = &environment::PROD).enter();
+            assert!(Context::current().get(&env).unwrap().is_some());
+            panic!("leave nested scopes");
+        });
+    });
+    assert!(unwind.is_err());
+    assert!(Context::current().get(&active).unwrap().is_some());
+    assert!(Context::current().get(&env).unwrap().is_none());
+}
+
+/// Scenario: an instrumented request yields, a sibling runs, then the first is cancelled.
+/// Guarantees: bindings follow polls and cleanup, never the idle worker.
+#[test]
+fn fluent_async_roles_are_poll_local() {
+    use std::task::{Context as TaskContext, Waker};
+    struct Cleanup;
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            info!("cancelled");
+        }
+    }
+    let mut logger = common::started_logger();
+    logger.with_default(|| {
+        let caller = session.new(json!({"user":"caller"})).unwrap();
+        let worker = session.new(json!({"user":"worker"})).unwrap();
+        let _caller = with!(active = &caller).enter();
+        let work = async {
+            let _cleanup = Cleanup;
+            emit();
+            std::future::pending::<()>().await;
+        };
+        let mut task = Box::pin(work.instrument(span!("worker").with(active, &worker)));
+        fn needs_send(_: &impl Send) {}
+        needs_send(&task);
+        let mut cx = TaskContext::from_waker(Waker::noop());
+        assert!(task.as_mut().poll(&mut cx).is_pending());
+        emit();
+        let mut sibling = std::pin::pin!(with!(env = &environment::PROD).scope(async { emit() }));
+        assert!(sibling.as_mut().poll(&mut cx).is_ready());
+        drop(task);
+        emit();
+    });
+    let events = common::records(&logger.into_inner());
+    let [start, worker, caller, sibling, cleanup, end, after] = events.as_slice() else {
+        panic!("unexpected events: {events:?}");
+    };
+    assert_ne!(
+        worker.context["request.session"],
+        caller.context["request.session"]
+    );
+    assert_eq!(worker.context, cleanup.context);
+    assert_eq!(start.context, end.context);
+    assert_eq!(start.context, caller.context);
+    assert_eq!(caller.context, after.context);
+    assert_eq!(
+        sibling.context["request.session"],
+        caller.context["request.session"]
+    );
+    assert_eq!(sibling.context["deployment.env"].entity, "environment:PROD");
+    assert!(caller.span_links().unwrap().is_none() && sibling.span_links().unwrap().is_none());
+    for event in [worker, cleanup, end] {
+        assert_eq!(start.span_links().unwrap(), event.span_links().unwrap());
+    }
 }
 
 /// Scenario: a request captures inherited associations and rebinds its session.

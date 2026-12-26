@@ -517,7 +517,6 @@ impl Recording {
         }
         self.materialize("span_intervals", include_str!("span_intervals.sql"))
             .await?;
-        self.ddl(include_str!("otel_spans.sql")).await?;
         self.materialize(
             "bindings",
             r#"SELECT DISTINCT guid,field,get_field(b,'name') AS name,
@@ -537,15 +536,15 @@ impl Recording {
              WHERE starts_with(a.key,'defs.log.relation:')",
         )
         .await?;
-        // A qualified definition argument needs a matching statement binding.
-        // A record argument may also be an unbound slot in an older recording.
+        // A bare exception, like a bare record, can occupy an unbound slot.
         if let Some(bad) = self.rows(
             "SELECT x.source,x.field FROM refs x JOIN records r ON r.address=x.source
              LEFT JOIN bindings b ON b.guid=r.guid AND b.field=concat('defs.log.statement:',cast(r.stmt AS VARCHAR))
                  AND b.slot=x.field AND b.arg_label IS NULL
              LEFT JOIN declarations d ON d.guid=r.guid AND d.name=b.name
              WHERE starts_with(x.field,'args.') AND (
-                 (x.definition IS NOT NULL AND (d.entity_type IS NULL OR d.entity_type='log.record'
+                 (x.definition IS NOT NULL AND NOT (b.name IS NULL AND starts_with(x.definition,'defs.exception:'))
+                     AND (d.entity_type IS NULL OR d.entity_type='log.record'
                      OR d.entity_type<>split_part(substr(x.definition,6),':',1)))
                  OR (x.definition IS NULL AND d.name IS NOT NULL AND
                      (d.entity_type IS NULL OR d.entity_type<>'log.record')))
@@ -566,6 +565,7 @@ impl Recording {
             substr(val,1,128) AS label,true AS shortened FROM attr_occurrences WHERE length(val)>256").await?;
         self.ctx.deregister_table("attr_occurrences").map_err(err)?;
         std::fs::remove_file(self._scratch.path().join("attr_occurrences.parquet"))?;
+        self.ddl(include_str!("otel_spans.sql")).await?;
         // Keep only small display columns. Field values and CBOR payloads stay
         // in the source files; waterfall queries never transfer a whole recording.
         self.materialize("chart_endpoints", "SELECT encode(arrow_cast(s.trace_id,'Binary'),'hex') AS trace_id,
@@ -664,6 +664,60 @@ impl Recording {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[cfg(feature = "recording")]
+    #[tokio::test]
+    async fn span_status_comes_only_from_the_returned_result() {
+        use sprintr_otap::{
+            BatchSink, Logger,
+            recording::{create_tables, write_partition},
+        };
+        use sprintr_prototype::{Reason, info, reason, span};
+
+        let dir = tempfile::tempdir().unwrap();
+        create_tables(dir.path()).unwrap();
+        let budget = 65536usize.try_into().unwrap();
+        let sink = BatchSink::new(
+            17u128.try_into().unwrap(),
+            "returns".into(),
+            2u16.try_into().unwrap(),
+            budget,
+            |batch| write_partition(dir.path(), batch),
+        )
+        .unwrap();
+        let mut logger = Logger::new(sink, budget);
+        logger.start().unwrap();
+        logger.with_default(|| {
+            let success = span!("success").enter();
+            let handled = reason!("retried");
+            info!("retrying {handled}");
+            success.finish(Ok::<_, Reason>(())).unwrap();
+            let failure = span!("failure").enter();
+            failure.finish(Err::<(), _>(reason!("failed"))).unwrap_err();
+            drop(span!("unspecified"));
+        });
+        logger.flush().unwrap();
+        drop(logger);
+        let db = Recording::open(dir.path(), None, 128 << 20).await.unwrap();
+        let rows = db
+            .rows(
+                "SELECT s.name, s.outcome, s.status_code, x.target_record AS cause
+            FROM otel_spans s LEFT JOIN refs x ON x.source=s.end_record
+            AND x.field='context.span.outcome.error' ORDER BY s.name",
+                vec![],
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0]["outcome"], "err");
+        assert_eq!(rows[0]["status_code"], 2);
+        assert!(rows[0]["cause"].is_string());
+        assert_eq!(rows[1]["outcome"], "ok");
+        assert_eq!(rows[1]["status_code"], 0);
+        assert!(rows[1]["cause"].is_null());
+        assert!(rows[2]["outcome"].is_null());
+        assert_eq!(rows[2]["status_code"], 0);
+    }
 
     #[cfg(feature = "recording")]
     #[tokio::test]

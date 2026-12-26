@@ -3,8 +3,8 @@
 mod common;
 
 use sprintr_prototype::{
-    Argument, Context, Instrument, Logger, Operation, Renderer, attributes, entities, info,
-    operation, span,
+    Argument, Context, Instrument, Logger, Operation, Reason, Renderer, attributes, entities, info,
+    operation, reason, span, span_result,
 };
 
 attributes! {
@@ -152,7 +152,7 @@ fn transfer_owner_uses_destination_baggage() {
         out.with_default(|| {
             worker.context(&site::B).unwrap().in_scope(|| {
                 owner.in_scope(|| info!("processing"));
-                owner.end();
+                assert_eq!(owner.finish(Ok::<_, Reason>(42)).unwrap(), 42);
                 info!("finished {observer}");
             })
         });
@@ -176,6 +176,7 @@ fn transfer_owner_uses_destination_baggage() {
     assert_eq!(dest[0].span_links().unwrap(), Some(start));
     assert_eq!(dest[1].span_links().unwrap(), Some(start));
     assert_eq!(common::template(&dest[1]).attrs["log.kind"], "SPAN_END");
+    assert_eq!(dest[1].args, [Argument::String("ok".into())]);
     assert!(dest[2].span_links().unwrap().is_none());
 
     // Independent outputs can arrive in the opposite order.
@@ -202,6 +203,10 @@ fn rejected_start_has_no_close_right() {
             let rejected = span!("rejected");
             assert!(rejected.reference().is_none());
             rejected.in_scope(|| info!("still running"));
+            let failure = rejected
+                .finish(Err::<(), _>(reason!("unreported")))
+                .unwrap_err();
+            assert!(failure.reference().is_none());
         });
     });
     let entries = logger.into_inner();
@@ -214,6 +219,131 @@ fn rejected_start_has_no_close_right() {
         events[0].span_links().unwrap()
     );
     assert!(common::replayed(&entries.output).contains("span ended\nlog.kind = SPAN_END"));
+}
+
+#[test]
+fn function_results_close_on_question_mark_return_and_fallthrough() {
+    struct Value(u64);
+
+    #[span_result("load {}", partition = number)]
+    fn load(number: u64) -> Result<Value, Reason> {
+        let index = number
+            .checked_sub(1)
+            .ok_or_else(|| reason!("zero partition"))?;
+        if index == 0 {
+            return Ok(Value(42));
+        }
+        Ok(Value(index))
+    }
+
+    let mut logger = common::started_logger();
+    let failure = logger.with_default(|| {
+        let Err(error) = load(0) else {
+            panic!("expected failure")
+        };
+        assert_eq!(load(1).unwrap().0, 42);
+        assert_eq!(load(2).unwrap().0, 1);
+        assert!(!Context::has_current_span());
+        error.reference().unwrap()
+    });
+    let lines = common::lines(&logger.into_inner());
+    let mut reader = Renderer::default();
+    for event in &lines {
+        reader.render(event).unwrap();
+    }
+    let events = &lines[1..];
+    // Three start/end pairs and one original failure, no reporting event.
+    assert_eq!(events.len(), 7);
+    assert_eq!(events[1].address().unwrap(), Some(failure.origin()));
+    assert_eq!(
+        events[2].context["span.outcome.error"].entity,
+        failure.to_string()
+    );
+    for (start, end, outcome) in [(0, 2, "err"), (3, 4, "ok"), (5, 6, "ok")] {
+        let first = &events[start];
+        let last = &events[end];
+        assert_eq!(first.span_links().unwrap(), last.span_links().unwrap());
+        assert_eq!(
+            reader.statement(last.attrs["log.statement"]).unwrap().attrs["log.kind"],
+            "SPAN_END"
+        );
+        assert_eq!(last.args, [Argument::String(outcome.into())]);
+    }
+}
+
+#[test]
+fn result_futures_report_ready_after_cleanup_and_leave_cancellation_unspecified() {
+    use std::task::{Context as TaskContext, Poll, Waker};
+
+    struct Cleanup;
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            info!("cleanup");
+        }
+    }
+
+    #[span_result("read {name:s}")]
+    async fn read(name: &str) -> Result<(), Reason> {
+        let _cleanup = Cleanup;
+        std::future::ready(Err(reason!("unavailable"))).await?;
+        Ok(())
+    }
+
+    let mut logger = common::started_logger();
+    logger.with_default(|| {
+        let mut cx = TaskContext::from_waker(Waker::noop());
+        let mut failed = std::pin::pin!(read("input"));
+        let Poll::Ready(Err(error)) = failed.as_mut().poll(&mut cx) else {
+            panic!("expected failure");
+        };
+        assert!(error.reference().is_some());
+        assert!(!Context::has_current_span());
+
+        for poll in [false, true] {
+            let cleanup = Cleanup;
+            let mut work = std::pin::pin!(
+                async move {
+                    let _cleanup = cleanup;
+                    std::future::pending::<Result<(), Reason>>().await
+                }
+                .instrument_result(span!("cancel"))
+            );
+            if poll {
+                assert!(work.as_mut().poll(&mut cx).is_pending());
+                assert!(!Context::has_current_span());
+            }
+        }
+    });
+    let mut reader = Renderer::default();
+    let lines = common::lines(&logger.into_inner());
+    let bodies: Vec<_> = lines
+        .iter()
+        .map(|event| reader.render_body(event).unwrap())
+        .collect();
+    let events = &lines[1..];
+    assert_eq!(
+        bodies[1..],
+        [
+            "read input",
+            "cleanup",
+            "unavailable",
+            "span ended: err",
+            "cancel",
+            "cleanup",
+            "span ended",
+            "cancel",
+            "cleanup",
+            "span ended",
+        ]
+    );
+    for group in [&events[..4], &events[4..7], &events[7..]] {
+        let start = group[0].span_links().unwrap().unwrap().current;
+        assert!(
+            group
+                .iter()
+                .all(|e| e.span_links().unwrap().unwrap().current == start)
+        );
+    }
 }
 
 /// Scenario: one future finishes and another is cancelled between polls.

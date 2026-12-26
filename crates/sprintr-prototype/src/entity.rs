@@ -280,7 +280,7 @@ impl Within<'_> {
     }
 }
 
-fn named_handle(
+pub(crate) fn named_handle(
     meta: &'static crate::declare::RelationMeta,
     container: Option<IdentityScopeRef<'_>>,
     id: impl Into<IdentityValues>,
@@ -458,6 +458,8 @@ pub enum BorrowedArgument<'a> {
         Option<&'static crate::Attribute<EntityHandle>>,
         Option<&'a sprintr_message::ExceptionTarget>,
     ),
+    #[doc(hidden)]
+    Failed(crate::exception::Role, sprintr_message::ExceptionTarget),
     Structured(&'a dyn crate::StructuredValue),
     Debug(&'a dyn std::fmt::Debug),
     #[doc(hidden)]

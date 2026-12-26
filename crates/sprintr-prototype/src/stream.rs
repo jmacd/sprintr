@@ -191,14 +191,9 @@ impl StreamState {
                 _ => None,
             };
             let occurrence = if let EventKind::Exception(e) = args.kind {
-                let relation = if e.cause.is_some() {
-                    schema::exception_cause.__meta()
-                } else {
-                    schema::exception.__meta()
-                };
                 pending.schema(
                     state,
-                    runtime().relation(relation).map_err(io::Error::other)?,
+                    runtime().relation(e.relation()).map_err(io::Error::other)?,
                 );
                 Some(e)
             } else {
@@ -246,6 +241,18 @@ impl StreamState {
                     }
                     buf.write_all(b",")?;
                     buf.write_all(&binding.member)?;
+                }
+                for (position, (role, target)) in args.failures().enumerate() {
+                    let index = runtime().relation(role.__meta()).map_err(io::Error::other)?;
+                    if cx.get(role)?.is_some() || args.failures().take(position).any(|(prior, _)| {
+                        runtime().relation(prior.__meta()) == Ok(index)
+                    }) {
+                        return Err(io::Error::other("duplicate exception role"));
+                    }
+                    pending.schema(state, index);
+                    buf.write_all(b",")?;
+                    serde_json::to_writer(&mut *buf, &runtime().definitions[index].name).map_err(json_error)?;
+                    write!(buf, ":{{\"$ref\":\"{target}\"}}")?;
                 }
                 buf.write_all(b"}")?;
                 if let Some(encoding) = encoding {

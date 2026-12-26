@@ -115,6 +115,38 @@ fn repeated_structured_recording_does_not_allocate() {
     assert_eq!(measured.count_total, 0, "{measured:?}");
 }
 
+/// Scenario: a server creates named locks but only observes one.
+/// Guarantees: static keys cost no allocations before use or on repeated logging.
+#[test]
+fn named_locks_allocate_only_on_first_use() {
+    entities! {
+        /// Service instance
+        #[named(global)]
+        server: u64 = "server";
+        /// One local lock
+        #[named(within = server)]
+        lock: &'static str = "server.lock";
+    }
+    let unused = allocation_counter::measure(|| {
+        let service = server.named(42);
+        std::hint::black_box(lock.within(&service).named("unused"));
+    });
+    assert_eq!(unused.count_total, 0, "{unused:?}");
+    let counter = lock.within(&server.named(42)).named("counter");
+    let mut logger = Logger::new(io::sink());
+    logger.start().unwrap();
+    let warm = logger.with_default(|| {
+        let emit = || info!("acquired {counter}");
+        emit();
+        allocation_counter::measure(|| {
+            for _ in 0..128 {
+                emit();
+            }
+        })
+    });
+    assert_eq!(warm.count_total, 0, "{warm:?}");
+}
+
 /// Scenario: a worker repeatedly detaches and re-enters a prepared multi-role bag.
 /// Guarantees: neither capturing the snapshot nor warm event encoding copies the bag.
 #[test]
@@ -170,6 +202,47 @@ fn warmed_span_event_does_not_allocate() {
                     emit();
                 }
             })
+        })
+    });
+    assert_eq!(measured.count_total, 0, "{measured:?}");
+}
+
+/// Scenario: reuse a prepared binding in a hot loop and poll a suspended future.
+/// Guarantees: warmed entry, event recording, poll and exit reuse storage.
+#[test]
+fn warmed_guards_and_polls_do_not_allocate() {
+    use sprintr_prototype::prelude::*;
+    use std::task::{Context as TaskContext, Waker};
+
+    entities! {
+        /// Local item
+        #[anonymous]
+        item = "test.item";
+    }
+    attributes! {
+        /// Current item
+        active: entity(item) = "test.active";
+    }
+    let handle = item.new(serde_json::json!({})).unwrap();
+    let prepared = active.context(&handle).unwrap();
+    let mut logger = Logger::new(io::sink());
+    let mut cx = TaskContext::from_waker(Waker::noop());
+    logger.start().unwrap();
+    let measured = logger.with_default(|| {
+        let _parent = span!("parent").enter();
+        let mut task = std::pin::pin!(
+            std::future::pending::<()>().instrument(span!("child").with_binding(prepared.clone()))
+        );
+        let mut tick = || {
+            let _role = with!(prepared).enter();
+            info!("processing");
+            assert!(task.as_mut().poll(&mut cx).is_pending());
+        };
+        tick();
+        allocation_counter::measure(|| {
+            for _ in 0..128 {
+                tick();
+            }
         })
     });
     assert_eq!(measured.count_total, 0, "{measured:?}");

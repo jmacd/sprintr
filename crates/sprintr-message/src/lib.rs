@@ -992,6 +992,7 @@ impl Renderer {
             ) || self.entities.contains_key(key)
                 || self.encoders.contains_key(key)
         };
+        let mut context_exceptions = Vec::new();
         for (role, value) in &message.context {
             let Some(RelationDefinition {
                 kind: RelationKind::Attribute,
@@ -1004,6 +1005,10 @@ impl Renderer {
                 )));
             };
             let external = value.external()?;
+            if expected == EXCEPTION && value.entity.starts_with("log.thread:") {
+                context_exceptions.push(ExceptionTarget::parse(&value.entity)?);
+                continue;
+            }
             let key = external
                 .as_ref()
                 .map_or(value.entity.as_str(), |v| v.key.as_str());
@@ -1084,7 +1089,8 @@ impl Renderer {
             &output[body.clone()],
             relation,
         )?;
-        let exception_refs = arguments.inline_exceptions;
+        let mut exception_refs = arguments.inline_exceptions;
+        exception_refs.extend(context_exceptions);
         if !exception_refs.is_empty() && relation(EXCEPTION).is_none() {
             return Err(FormatError(format!("unknown relation {EXCEPTION:?}")));
         }

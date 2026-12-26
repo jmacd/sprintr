@@ -182,13 +182,18 @@ impl<'a> Encoder<'a> {
                 self.scratch.path.clear();
                 write!(self.scratch.path, "#/args/{i}").expect("write to string");
             }
-            self.value(arg)?;
+            if matches!(arg, Value::Failed(..)) {
+                self.value(Value::String("err"))?;
+            } else {
+                self.value(arg)?;
+            }
         }
         Ok(())
     }
 
     fn value(&mut self, arg: Value<'_>) -> io::Result<()> {
         match arg {
+            Value::Failed(..) => Err(invalid("result attributes require a reporting event")),
             Value::String(s) => serde_json::to_writer(&mut self.buf, s).map_err(json_error),
             Value::Unsigned(n) => serde_json::to_writer(&mut self.buf, &n).map_err(json_error),
             Value::GlobalRecord(role, target) => {

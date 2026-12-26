@@ -224,10 +224,45 @@ fn attribute(root: &Path, item: AttributeItem) -> syn::Result<Tokens> {
         ));
     }
     let value = relation_name(&name)?;
+    if matches!(&ty, AttributeType::Value(Type::Path(t)) if t.path.is_ident("result")) {
+        let error_name = LitStr::new(&format!("{value}.error"), name.span());
+        let declaration = |field: Ident, ty: AttributeType, name: LitStr| {
+            attribute(
+                root,
+                AttributeItem {
+                    attrs: docs.clone(),
+                    vis: Visibility::Inherited,
+                    ident: field,
+                    ty,
+                    name,
+                },
+            )
+        };
+        let status = declaration(
+            format_ident!("__status"),
+            AttributeType::Value(syn::parse_quote!(str)),
+            name,
+        )?;
+        let error = declaration(
+            format_ident!("__failure"),
+            AttributeType::Entity(syn::parse_quote!(#root::schema::exception)),
+            error_name,
+        )?;
+        return Ok(quote! {
+            #(#docs)*
+            #[allow(non_upper_case_globals)]
+            #vis static #ident: #root::ResultAttribute = {
+                #status
+                #error
+                static STATUS_ONLY: ::core::sync::atomic::AtomicBool = ::core::sync::atomic::AtomicBool::new(false);
+                #root::ResultAttribute::__new(&__status, &__failure, &STATUS_ONLY)
+            };
+        });
+    }
     let (ty, meta) = match ty {
         AttributeType::Entity(target) => (
             quote!(#root::EntityHandle),
-            quote!(#root::__private::RelationMeta::__entity_attribute(#name, #description, &#target)),
+            quote!(#root::__private::RelationMeta::__entity_attribute(#name, #description, (#target).__scope_type())),
         ),
         AttributeType::Value(ty) => {
             let value_type = match ty.to_token_stream().to_string().as_str() {
@@ -238,7 +273,7 @@ fn attribute(root: &Path, item: AttributeItem) -> syn::Result<Tokens> {
                 _ => {
                     return Err(syn::Error::new_spanned(
                         ty,
-                        "attribute types are `str`, `[String]`, `u64`, `[u64]`, or `entity(relation)`",
+                        "attribute types are `str`, `[String]`, `u64`, `[u64]`, `result`, or `entity(relation)`",
                     ));
                 }
             };
@@ -260,11 +295,10 @@ fn attribute(root: &Path, item: AttributeItem) -> syn::Result<Tokens> {
     Ok(quote! {
         #(#docs)*
         #[allow(non_upper_case_globals)]
-        #vis static #ident: #root::Attribute<#ty> = #root::Attribute::__new(
-            #meta,
-            #label,
-            #reference,
-        );
+        #vis static #ident: #root::Attribute<#ty> = {
+            static META: #root::__private::RelationMeta = #meta;
+            #root::Attribute::__new(&META, #label, #reference)
+        };
         #registration
     })
 }
@@ -273,6 +307,7 @@ struct EntityItem {
     attrs: Vec<syn::Attribute>,
     vis: Visibility,
     ident: Ident,
+    key_type: Option<Type>,
     name: LitStr,
     values: Option<Vec<(Vec<syn::Attribute>, Ident)>>,
 }
@@ -282,6 +317,12 @@ impl Parse for EntityItem {
         let attrs = input.call(syn::Attribute::parse_outer)?;
         let vis = input.parse()?;
         let ident = input.parse()?;
+        let key_type = if input.peek(Token![:]) {
+            input.parse::<Token![:]>()?;
+            Some(input.parse()?)
+        } else {
+            None
+        };
         input.parse::<Token![=]>()?;
         let name = input.parse()?;
         let values = if input.peek(syn::token::Brace) {
@@ -308,6 +349,7 @@ impl Parse for EntityItem {
             attrs,
             vis,
             ident,
+            key_type,
             name,
             values,
         })
@@ -331,6 +373,7 @@ fn entity(root: &Path, item: EntityItem) -> syn::Result<Tokens> {
         attrs,
         vis,
         ident,
+        key_type,
         name,
         values,
     } = item;
@@ -382,7 +425,7 @@ fn entity(root: &Path, item: EntityItem) -> syn::Result<Tokens> {
                 "specify global or within = relation",
             ));
         }
-        if within.is_some() && keys.is_none() {
+        if within.is_some() && keys.is_none() && key_type.is_none() {
             return Err(syn::Error::new_spanned(
                 attr,
                 "a scoped runtime entity needs id = attribute",
@@ -396,7 +439,52 @@ fn entity(root: &Path, item: EntityItem) -> syn::Result<Tokens> {
         }
     }
     let local = within.is_some();
-    let parent = within.map_or_else(|| quote!(None), |r| quote!(Some((#r).__scope_type())));
+    let parent = within
+        .as_ref()
+        .map_or_else(|| quote!(None), |r| quote!(Some((#r).__scope_type())));
+    let relation = relation_name(&name)?;
+    let registration = register(
+        root,
+        quote!(#root::__private::Declaration::Relation(#ident.__meta())),
+        ident.span(),
+    );
+    if let Some(key) = key_type {
+        if anonymous || values.is_some() || keys.is_some() {
+            return Err(syn::Error::new_spanned(
+                key,
+                "a typed key requires #[named(global)] or #[named(within = relation)] without id or constants",
+            ));
+        }
+        let scope = within.map_or_else(|| quote!(()), |r| quote!(#root::NamedHandle<#r>));
+        let id = format!("{relation}.id");
+        let key_description = format!("Identifier of {relation}");
+        let key_registration = register(
+            root,
+            quote!(#root::__private::Declaration::Relation(&KEY)),
+            ident.span(),
+        );
+        return Ok(quote! {
+            #[allow(non_camel_case_types)]
+            #vis enum #ident {}
+            impl #root::__private::NamedSpec for #ident {
+                type Key = #key;
+                type Parent = #scope;
+            }
+            #(#docs)*
+            #[allow(non_upper_case_globals)]
+            #vis static #ident: #root::__private::NamedDeclaration<#ident> = {
+                static KEY: #root::__private::RelationMeta = #root::__private::RelationMeta::__new(
+                    #id, #root::RelationKind::Attribute, <#key as #root::EntityKey>::TYPE,
+                    false, #key_description,
+                );
+                #key_registration
+                #root::__private::NamedDeclaration::__new(
+                    #root::__private::RelationMeta::__named(#name, #description, #parent, &[&KEY])
+                )
+            };
+            #registration
+        });
+    }
     let keys = keys.unwrap_or_default();
     let metadata = if anonymous {
         quote!(#root::__private::RelationMeta::__new(#name, #root::RelationKind::Entity,
@@ -404,12 +492,6 @@ fn entity(root: &Path, item: EntityItem) -> syn::Result<Tokens> {
     } else {
         quote!(#root::__private::RelationMeta::__named(#name, #description, #parent, &[#((#keys).__id_key()),*]))
     };
-    let relation = relation_name(&name)?;
-    let registration = register(
-        root,
-        quote!(#root::__private::Declaration::Relation(#ident.__meta())),
-        ident.span(),
-    );
     let relation_static = |vis: Tokens, ident: &Ident| {
         quote! {
             #[allow(non_upper_case_globals)]
@@ -775,6 +857,35 @@ pub fn with_context(args: TokenStream, item: TokenStream) -> TokenStream {
     quote!(#function).into()
 }
 
+/// Use the ordinary `span!` grammar for a function returning `Result`.
+/// The generated scope observes early returns, including `?`, before closing.
+#[proc_macro_attribute]
+pub fn span_result(args: TokenStream, item: TokenStream) -> TokenStream {
+    let args = Tokens::from(args);
+    let mut function = parse_macro_input!(item as syn::ItemFn);
+    if let Some(token) = function.sig.constness {
+        return syn::Error::new_spanned(token, "a span requires a non-const function")
+            .into_compile_error()
+            .into();
+    }
+    let body = &function.block;
+    let owner = Ident::new("__sprintr_span", Span::mixed_site());
+    let scoped = if function.sig.asyncness.is_some() {
+        quote! {
+            let #owner = ::sprintr_prototype::span!(#args);
+            ::sprintr_prototype::Instrument::instrument_result(async move #body, #owner).await
+        }
+    } else {
+        quote! {
+            let #owner = ::sprintr_prototype::span!(#args).enter();
+            #[allow(clippy::redundant_closure_call)]
+            #owner.finish((move || #body)())
+        }
+    };
+    *function.block = syn::parse_quote!({ #scoped });
+    quote!(#function).into()
+}
+
 struct EventInput(Option<Expr>, Input);
 impl Parse for EventInput {
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
@@ -831,7 +942,20 @@ impl Parse for ExceptionInput {
 
 #[proc_macro]
 pub fn exception(input: TokenStream) -> TokenStream {
-    let ExceptionInput(variant, mut input) = parse_macro_input!(input as ExceptionInput);
+    let ExceptionInput(variant, input) = parse_macro_input!(input as ExceptionInput);
+    diagnostic(Some(variant), input)
+}
+
+#[proc_macro]
+pub fn reason(input: TokenStream) -> TokenStream {
+    let EventInput(cause, mut input) = parse_macro_input!(input as EventInput);
+    if let Some(cause) = cause {
+        input.arguments.push(syn::parse_quote!(cause = #cause));
+    }
+    diagnostic(None, input)
+}
+
+fn diagnostic(variant: Option<Path>, mut input: Input) -> TokenStream {
     let root = &input.root;
     let cause = if let Some(Expr::Assign(a)) = input.arguments.last()
         && matches!(a.left.as_ref(), Expr::Path(p) if p.path.is_ident("cause"))
@@ -843,12 +967,15 @@ pub fn exception(input: TokenStream) -> TokenStream {
     } else {
         None
     };
-    let class = variant
-        .segments
-        .iter()
-        .map(|s| s.ident.to_string())
-        .collect::<Vec<_>>()
-        .join("::");
+    let class = match &variant {
+        Some(variant) => variant
+            .segments
+            .iter()
+            .map(|s| s.ident.to_string())
+            .collect::<Vec<_>>()
+            .join("::"),
+        None => "Reason".into(),
+    };
     let fragment = bytes(
         &format!("\"exception.class\":{}", json(&class)),
         input.format.span(),
@@ -861,14 +988,21 @@ pub fn exception(input: TokenStream) -> TokenStream {
     );
     let mode = Capture::Exception(cause.is_some());
     let cause = cause.unwrap_or_else(|| quote!(None));
-    let result = compile(&input, mode).map(|Compiled { declaration, stack, arguments, display }| quote! {{
-        static __CLASS: #root::Named = #root::Named::__new(&#root::schema::exception_class, #class, #class, #fragment);
-        #registration
-        #declaration
-        static __SITE: #root::__private::ErrorSite = #root::__private::ErrorSite::new(
-            &__STATEMENT, #class, ::core::panic::Location::caller(), #display);
-        #variant(#root::__private::capture_exception(&__SITE, #stack, [#(#root::__private::OwnedField::capture(#arguments)),*], #cause))
-    }});
+    let result = compile(&input, mode).map(|Compiled { declaration, stack, arguments, display }| {
+        let fields = quote!([#(#root::__private::OwnedField::capture(#arguments)),*]);
+        let construct = match variant {
+            Some(variant) => quote!(#variant(#root::__private::capture_exception(&__SITE, #stack, #fields, #cause))),
+            None => quote!(#root::Reason::__new(&__SITE, #stack, #fields, #cause)),
+        };
+        quote! {{
+            static __CLASS: #root::Named = #root::Named::__new(&#root::schema::exception_class, #class, #class, #fragment);
+            #registration
+            #declaration
+            static __SITE: #root::__private::ErrorSite = #root::__private::ErrorSite::new(
+                &__STATEMENT, #class, ::core::panic::Location::caller(), #display);
+            #construct
+        }}
+    });
     result.unwrap_or_else(syn::Error::into_compile_error).into()
 }
 

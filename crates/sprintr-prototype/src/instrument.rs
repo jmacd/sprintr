@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::{EntityContext, Span, SpanOwner};
+use crate::{EntityContext, Span, SpanOwner, exception::ErrorSource};
 use pin_project_lite::pin_project;
 use std::{
     future::Future,
@@ -58,6 +58,24 @@ pub trait Instrument: Future + Sized {
             owner: Some(owner),
         }
     }
+
+    /// Report a returned `Result` on the span's end. Cancelling the future
+    /// still runs its cleanup in scope and closes without a result.
+    fn instrument_result<T, E: ErrorSource<K>, K>(
+        self,
+        span: Span,
+    ) -> impl Future<Output = Result<T, E>>
+    where
+        Self: Future<Output = Result<T, E>>,
+    {
+        // Own the scoped future even if cancelled before the first poll.
+        let work = self.instrument(span);
+        async move {
+            let mut work = std::pin::pin!(work);
+            let (span, result) = std::future::poll_fn(|cx| work.as_mut().poll_scoped(cx)).await;
+            span.finish(result)
+        }
+    }
 }
 impl<F: Future> Instrument for F {}
 
@@ -82,6 +100,12 @@ pin_project! {
 impl<F: Future, O: Activate> Future for Instrumented<F, O> {
     type Output = F::Output;
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
+        self.poll_scoped(cx).map(|(_, output)| output)
+    }
+}
+
+impl<F: Future, O: Activate> Instrumented<F, O> {
+    fn poll_scoped(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<(O, F::Output)> {
         let mut this = self.project();
         let result = this
             .owner
@@ -99,9 +123,6 @@ impl<F: Future, O: Activate> Future for Instrumented<F, O> {
                 }
                 result
             });
-        if result.is_ready() {
-            drop(this.owner.take());
-        }
-        result
+        result.map(|output| (this.owner.take().expect("active owner"), output))
     }
 }

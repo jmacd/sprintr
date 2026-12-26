@@ -5,7 +5,10 @@ use crate::{
     Attribute, EntityHandle, GlobalEntityRef, Named, RecordAddress, SpanRef, TracePropagation,
     json_error,
 };
+use std::cell::{Cell, RefCell};
 use std::io;
+use std::marker::PhantomData;
+use std::rc::Rc;
 use std::sync::Arc;
 
 /// A context association can refer to an application handle or a declared named entity.
@@ -13,6 +16,8 @@ pub enum ContextEntity<'a> {
     Handle(&'a EntityHandle),
     External(&'a GlobalEntityRef),
     Named(&'static Named),
+    #[doc(hidden)]
+    Invalid(&'a io::Error),
 }
 
 impl<'a> From<&'a GlobalEntityRef> for ContextEntity<'a> {
@@ -59,15 +64,15 @@ pub(crate) enum ContextDefinition {
 
 impl Attribute<EntityHandle> {
     /// Bind this role to an entity of its declared relation. This emits no record.
-    pub fn context<'a>(
-        &'static self,
-        value: impl Into<ContextEntity<'a>>,
-    ) -> io::Result<EntityContext> {
+    pub fn context<'a>(&self, value: impl Into<ContextEntity<'a>>) -> io::Result<EntityContext> {
         let rt = runtime();
         let attribute = rt.relation(self.__meta()).map_err(io::Error::other)?;
         let name = &rt.definitions[attribute].name;
         let named_key;
         let (relation, key, definition) = match value.into() {
+            ContextEntity::Invalid(error) => {
+                return Err(io::Error::new(error.kind(), error.to_string()));
+            }
             ContextEntity::External(reference) => {
                 let target = self.check_published(reference)?;
                 (
@@ -143,11 +148,16 @@ impl EntityContext {
     pub fn in_scope<R>(&self, f: impl FnOnce() -> R) -> R {
         self.snapshot().in_scope(f)
     }
+
+    /// Overlay this prepared association until the returned guard drops.
+    pub fn enter(&self) -> Entered {
+        self.snapshot().enter()
+    }
 }
 
 // A prepared single binding needs no additional allocation to enter a scope.
 #[derive(Clone, Default)]
-enum Bindings {
+pub(crate) enum Bindings {
     #[default]
     Empty,
     One(EntityContext),
@@ -158,14 +168,139 @@ enum Bindings {
 /// Activation is scoped to the calling thread and does not transfer a logger.
 #[derive(Clone, Default)]
 pub struct Context {
-    bindings: Bindings,
+    pub(crate) bindings: Bindings,
     origin: Option<RecordAddress>,
     span: Option<SpanRef>,
     unparented_propagation: Option<Arc<TracePropagation>>,
     pub(crate) trace_entity: Option<crate::Trace>,
 }
 
-scoped_tls_hkt::scoped_thread_local!(static CURRENT: Context);
+// Each callback (including one future poll) starts with a borrowed snapshot.
+// Give it a stack identity only if synchronous work inside it enters a guard.
+struct Scope<'a> {
+    base: &'a Context,
+    id: Cell<Option<u64>>,
+}
+
+impl<'a> Scope<'a> {
+    const fn new(base: &'a Context) -> Self {
+        Self {
+            base,
+            id: Cell::new(None),
+        }
+    }
+}
+
+struct Frame {
+    scope: u64,
+    id: u64,
+    context: Rc<Context>,
+}
+
+struct Frames {
+    next: u64,
+    active: Vec<Frame>,
+    spare: Vec<Rc<Context>>,
+}
+
+impl Frames {
+    fn push(&mut self, scope: &Scope<'_>, context: Context) -> Entered {
+        self.next = self.next.wrapping_add(1);
+        let id = self.next;
+        let key = scope.id.get().unwrap_or(id);
+        scope.id.set(Some(key));
+        // A reader holds a cheap thread-local reference across formatting
+        // and delivery. Reuse the slot once no readers are left.
+        let mut slot = self.spare.pop().unwrap_or_default();
+        *Rc::make_mut(&mut slot) = context;
+        self.active.push(Frame {
+            scope: key,
+            id,
+            context: slot,
+        });
+        Entered {
+            id,
+            _thread: PhantomData,
+        }
+    }
+
+    fn remove(&mut self, id: u64) {
+        // Explicitly dropping an outer guard must not resurrect it later.
+        if let Some(index) = self.active.iter().rposition(|frame| frame.id == id) {
+            let mut slot = self.active.remove(index).context;
+            if let Some(context) = Rc::get_mut(&mut slot) {
+                *context = Context::root();
+                self.spare.push(slot);
+            }
+        }
+    }
+}
+
+scoped_tls_hkt::scoped_thread_local!(static CURRENT: for<'a> &'a Scope<'a>);
+static EMPTY: Context = Context::root();
+thread_local! {
+    static ROOT: Scope<'static> = const { Scope::new(&EMPTY) };
+    static FRAMES: RefCell<Frames> = const { RefCell::new(Frames {
+        next: 0, active: Vec::new(), spare: Vec::new(),
+    }) };
+}
+
+fn with_scope<R>(f: impl FnOnce(&Scope<'_>) -> R) -> R {
+    if CURRENT.is_set() {
+        CURRENT.with(f)
+    } else {
+        ROOT.with(f)
+    }
+}
+
+/// A synchronous, thread-local scope. Keep the guard in a named variable.
+/// Drop it before `.await`, even on a single-threaded executor. For async
+/// work, use [`crate::Instrument::instrument`] instead.
+///
+/// Scenario: an executor may move a future to another thread.
+/// Guarantees: a future holding a synchronous guard across `.await` is not `Send`.
+/// ```compile_fail
+/// fn needs_send(_: impl Send) {}
+/// needs_send(async {
+///     let _guard = sprintr_prototype::Context::root().enter();
+///     std::future::pending::<()>().await;
+/// });
+/// ```
+#[must_use = "bind the guard to a local variable to keep the scope active"]
+pub struct Entered {
+    id: u64,
+    _thread: PhantomData<Rc<()>>,
+}
+
+impl Drop for Entered {
+    fn drop(&mut self) {
+        // A guard can outlive the TLS stack during thread teardown.
+        let _ = FRAMES.try_with(|frames| frames.borrow_mut().remove(self.id));
+    }
+}
+
+/// Best-effort activation for the checked snapshot returned by `with!(role = value)`.
+/// Import via `sprintr_prototype::prelude::*`. Use `?` on the snapshot instead
+/// when the caller needs to handle a binding error explicitly.
+pub trait EnterContext {
+    fn enter(self) -> Entered;
+    fn scope<F: Future>(self, work: F) -> crate::Instrumented<F, Context>;
+}
+
+fn inherited(error: io::Error) -> Context {
+    crate::process::context_error(error);
+    Context::current()
+}
+
+impl EnterContext for io::Result<Context> {
+    fn enter(self) -> Entered {
+        self.unwrap_or_else(inherited).enter()
+    }
+
+    fn scope<F: Future>(self, work: F) -> crate::Instrumented<F, Context> {
+        self.unwrap_or_else(inherited).scope(work)
+    }
+}
 
 impl Context {
     /// An empty detached bag. No record is emitted.
@@ -234,16 +369,30 @@ impl Context {
 
     /// Detach a snapshot of the active bindings, or an empty root outside any scope.
     pub fn current() -> Self {
-        if CURRENT.is_set() {
-            CURRENT.with(Clone::clone)
-        } else {
-            Self::root()
-        }
+        with_current(Clone::clone)
+    }
+
+    /// Check for a recorded span without cloning the current snapshot.
+    pub fn has_current_span() -> bool {
+        with_current(|context| context.span().is_some())
+    }
+
+    /// Make this snapshot current for the remainder of a synchronous scope.
+    pub fn enter(self) -> Entered {
+        FRAMES
+            .try_with(|frames| with_scope(|scope| frames.borrow_mut().push(scope, self)))
+            .unwrap_or_else(|error| {
+                crate::process::context_error(io::Error::other(error));
+                Entered {
+                    id: 0,
+                    _thread: PhantomData,
+                }
+            })
     }
 
     /// Install this entire bag on the current thread until `f` returns or unwinds.
     pub fn in_scope<R>(&self, f: impl FnOnce() -> R) -> R {
-        CURRENT.set(self, f)
+        CURRENT.set(&Scope::new(self), f)
     }
 
     /// Install this snapshot for each poll and for cleanup of `work`.
@@ -317,10 +466,24 @@ impl Context {
     }
 }
 
-pub(crate) fn with_current<R>(f: impl FnOnce(&Context) -> R) -> R {
-    if CURRENT.is_set() {
-        CURRENT.with(f)
-    } else {
-        f(&Context::root())
+impl Scope<'_> {
+    fn entered(&self) -> Option<Rc<Context>> {
+        let id = self.id.get()?;
+        // Release the stack borrow before invoking user formatters or sinks.
+        FRAMES
+            .try_with(|frames| {
+                frames
+                    .borrow()
+                    .active
+                    .iter()
+                    .rev()
+                    .find(|frame| frame.scope == id)
+                    .map(|frame| Rc::clone(&frame.context))
+            })
+            .unwrap_or(None)
     }
+}
+
+pub(crate) fn with_current<R>(f: impl FnOnce(&Context) -> R) -> R {
+    with_scope(|scope| f(scope.entered().as_deref().unwrap_or(scope.base)))
 }

@@ -8,6 +8,10 @@ license = "Apache-2.0"
 readme = "README.md"
 publish = false
 
+[[example]]
+name = "rpc_lock"
+test = true
+
 [features]
 otap = ["dep:serde_cbor"]
 recording-bench = ["otap"]
