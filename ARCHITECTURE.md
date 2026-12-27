@@ -316,6 +316,15 @@ recording retains simultaneous observations together without accumulating
 state or copying measurements into context. Histograms can be derived
 from these observations downstream.
 
+For a foreign source, the optional `..readings` suffix specializes the
+callsite's compiled statement at runtime. The bridge resolves the static
+instrument declarations and puts the readings in relation ID order. It
+caches the statement by that ordered list, sharing it across threads.
+Fixed slots retain their positions. Each specialization has ordinary
+statement metadata and participates in the same first-use publication
+rules as a statically written statement. An empty set uses the original
+statement. Neither values nor external label strings become cache keys.
+
 ### Structured arguments
 
 Building on [open-telemetry/otel-arrow#4450](https://github.com/open-telemetry/otel-arrow/pull/4450),

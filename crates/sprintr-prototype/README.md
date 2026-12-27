@@ -858,6 +858,25 @@ accept any of those numeric types without temporality. Aggregation is a
 reader decision. `span_end!(owner, result = work(); rows = n)` returns
 the result unchanged, and links the diagnostic on failure.
 
+To bridge a source with a runtime selection of counters, map each counter
+to a declared instrument with `instrument.read(value)` and pass the
+iterator as the last unprinted field. For example:
+
+```rust
+use sprintr_prototype::{info, instruments};
+instruments! {
+    /// Bytes read since opening the file
+    bytes: counter<u64> = "file.bytes", unit = "By", temporality = cumulative;
+}
+fn snapshot(total: Option<u64>) {
+    info!("file statistics"; ..total.map(|n| bytes.read(n)));
+}
+```
+
+The bridge reuses the same statement for the same set of instruments
+at this callsite. Each instrument may occur once in the imported set.
+`None` here omits the field; `Some(0)` records a zero.
+
 ### Globally and locally named entities
 
 For an identity-only handle, give the declaration a Rust key type. The

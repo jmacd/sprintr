@@ -193,6 +193,31 @@ impl<T: ?Sized> Clone for Attribute<T> {
 /// Measurement slots can be used in statements, but never as context or ID keys.
 pub struct Measurement<T>(PhantomData<T>);
 
+/// A single reading paired with its statically declared instrument.
+/// Use `..readings` after `;` to import a set of readings on an event.
+#[derive(Clone, Copy)]
+pub struct Reading {
+    pub(crate) instrument: &'static RelationMeta,
+    pub(crate) value: BorrowedArgument<'static>,
+}
+
+macro_rules! reading {
+    ($ty:ty) => {
+        impl Attribute<Measurement<$ty>> {
+            pub fn read(&self, value: $ty) -> Reading {
+                Reading {
+                    instrument: self.meta,
+                    value: self.__value(&value),
+                }
+            }
+        }
+    };
+}
+
+reading!(u64);
+reading!(i64);
+reading!(f64);
+
 impl Attribute<Measurement<u64>> {
     #[doc(hidden)]
     pub fn __value(&self, value: &u64) -> BorrowedArgument<'static> {

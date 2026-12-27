@@ -738,6 +738,7 @@ struct Compiled {
 #[derive(Clone, Copy, PartialEq)]
 enum Capture {
     Statement,
+    Bridge,
     Nested,
     Exception(bool),
 }
@@ -931,7 +932,7 @@ fn compile(input: &Input, capture: Capture) -> syn::Result<Compiled> {
                 &__ENCODED,
                 &[#(#attributes),*],
                 &[#(&#values),*],
-                &[#(#arg_keys),*],
+                &[#(::std::borrow::Cow::Borrowed(#arg_keys)),*],
             );
         }
     };
@@ -942,12 +943,13 @@ fn compile(input: &Input, capture: Capture) -> syn::Result<Compiled> {
     };
     let source_format = &input.format;
     let cause = matches!(capture, Capture::Exception(true));
+    let bridge = capture == Capture::Bridge;
     let declaration = quote! {
         #declaration
         #[#root::__private::linkme::distributed_slice(#root::__private::CATALOG_SITES)]
         #[linkme(crate = #root::__private::linkme)]
         static __CATALOG_SITE: #root::__private::CatalogSite = #root::__private::CatalogSite {
-            template: #template, source_format: #source_format, cause: #cause,
+            template: #template, source_format: #source_format, cause: #cause, bridge: #bridge,
             module: ::core::module_path!(), location: ::core::panic::Location::caller()
         };
     };
@@ -1094,8 +1096,35 @@ impl Parse for EventInput {
 /// Write a statement whose template carries the given static named values.
 #[proc_macro]
 pub fn record(input: TokenStream) -> TokenStream {
-    let EventInput(encoding, input) = parse_macro_input!(input as EventInput);
+    let EventInput(encoding, mut input) = parse_macro_input!(input as EventInput);
     let encoding = encoding.map_or_else(|| quote!(None), |e| quote!(Some(#e)));
+    if let Some(Expr::Range(syn::ExprRange {
+        start: None,
+        limits: syn::RangeLimits::HalfOpen(_),
+        end: Some(readings),
+        ..
+    })) = input.fields.last()
+    {
+        let readings = readings.clone();
+        input.fields.pop();
+        let root = &input.root;
+        let result = compile(&input, Capture::Bridge).map(
+            |Compiled {
+                 declaration,
+                 stack,
+                 arguments,
+                 ..
+             }| {
+                quote! {{
+                    #declaration
+                    static __BRIDGE: ::std::sync::LazyLock<#root::__private::MeasurementBridge> =
+                        ::std::sync::LazyLock::new(::core::default::Default::default);
+                    __BRIDGE.write(&__STATEMENT, #stack, &[#(#arguments),*], #encoding, #readings)
+                }}
+            },
+        );
+        return result.unwrap_or_else(syn::Error::into_compile_error).into();
+    }
     event(input, format_ident!("write_event"), quote!(, #encoding))
 }
 

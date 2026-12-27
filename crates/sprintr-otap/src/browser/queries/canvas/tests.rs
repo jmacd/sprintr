@@ -761,8 +761,8 @@ async fn wide_end_keeps_measures_queryable_and_renders_the_linked_failure() {
     let (_dir, db, ()) = recording(1_000, || {
         let scan = span!("scan"; bytes = 42u64);
         let failure = reason!("read failed at {}", bytes = 17u64);
-        span_end!(scan, result = Err::<(), _>(failure); outstanding = -1, temperature = 0.25)
-            .unwrap_err();
+        let readings = [outstanding.read(-1), temperature.read(0.25)];
+        span_end!(scan, result = Err::<(), _>(failure); ..readings).unwrap_err();
     })
     .await;
     let window = |params| db.canvas_window(serde_json::from_value(params).unwrap());

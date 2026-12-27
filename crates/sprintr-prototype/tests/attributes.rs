@@ -236,6 +236,54 @@ fn invalid_measurements_reject_the_whole_event_before_first_use() {
     assert!(replayed(&encoded).contains("request.elapsed = 0.0"));
 }
 
+#[test]
+fn imported_instrument_sets_reuse_statements_without_reusing_values() {
+    use sprintr_prototype::{instruments, schema::catalog};
+    instruments! {
+        /// Number of observed rows
+        rows: counter<u64> = "import.rows", unit = "{row}", temporality = cumulative;
+        /// Current number of queued items
+        depth: gauge<i64> = "import.depth", unit = "{item}";
+    }
+    let mut logger = started_logger();
+    logger.with_default(|| {
+        let emit = |readings: Vec<sprintr_prototype::Reading>| {
+            info!("snapshot {}", account_name = "A"; retry_count = 2u64, ..readings);
+        };
+        emit(vec![rows.read(0), depth.read(-1)]);
+        emit(vec![depth.read(2), rows.read(5)]);
+        emit(vec![depth.read(0)]);
+        emit(vec![]);
+    });
+    let encoded = logger.into_inner();
+    let events = records(&encoded);
+    let ids: Vec<_> = events.iter().map(|e| e.attrs["log.statement"]).collect();
+    assert_eq!(ids[0], ids[1]);
+    assert!(events[1].defs.is_empty());
+    assert_ne!(ids[1], ids[2]);
+    assert_ne!(ids[2], ids[3]);
+    assert_eq!(events[3].args.len(), 2);
+    let body = replayed(&encoded);
+    for (line, expected) in body.lines().skip(1).step_by(2).zip([
+        ("import.rows = 0", "import.depth = -1"),
+        ("import.rows = 5", "import.depth = 2"),
+    ]) {
+        assert!(
+            line.contains(expected.0) && line.contains(expected.1),
+            "{line}"
+        );
+    }
+    let catalog = catalog().unwrap();
+    let site = &catalog
+        .sites
+        .iter()
+        .find(|s| s.descriptor.source_format == "snapshot {}")
+        .unwrap()
+        .descriptor;
+    assert!(site.imports_measurements);
+    assert_eq!(site.arguments.len(), 2);
+}
+
 /// Scenario: an oversized first use is followed by a smaller occurrence of the same statement.
 /// Guarantees: encoding rollback preserves all first-use definitions for the retry.
 #[test]

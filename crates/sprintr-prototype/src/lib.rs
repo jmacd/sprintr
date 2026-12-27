@@ -36,7 +36,7 @@ use statement::Statement;
 use stream::StreamState;
 
 pub use context::{Context, ContextEntity, EnterContext, Entered, EntityContext};
-pub use declare::{Attribute, Entity, Measurement, Named, SpanAttribute};
+pub use declare::{Attribute, Entity, Measurement, Named, Reading, SpanAttribute};
 pub use entity::BorrowedArgument as Value;
 pub use entity::{
     EntityHandle, EntityIdentity, GlobalEntityRef, IdentityScopeRef, IdentityValues, Within,
@@ -658,7 +658,8 @@ pub mod __private {
     pub use crate::schema::{CatalogSite, CatalogTemplate, LocatedDeclaration};
     pub use crate::stack::capture_stack;
     pub use crate::statement::{
-        NestedTemplate, Statement, concatenate, encoded_len, json_string, json_string_len,
+        MeasurementBridge, NestedTemplate, Statement, concatenate, encoded_len, json_string,
+        json_string_len,
     };
     pub use crate::structured::{ScalarArgument, StructuredArgument, formatted_value};
     pub use linkme;

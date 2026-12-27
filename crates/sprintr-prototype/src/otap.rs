@@ -14,6 +14,7 @@ use crate::{
 };
 use serde::Serialize;
 use std::{
+    borrow::Cow,
     cell::RefCell,
     io::{self, Write},
     num::{NonZeroU128, NonZeroUsize},
@@ -121,7 +122,7 @@ impl<'a> TryFrom<Value<'a>> for Scalar<'a> {
 /// the staged reference maps stay borrowed across a batch rollover.
 #[derive(Clone, Copy)]
 pub struct ScalarArgs<'a> {
-    keys: &'static [&'static str],
+    keys: &'a [Cow<'static, str>],
     values: &'a [Value<'a>],
     maps: &'a [u8],
     map_lengths: &'a [usize],
@@ -132,7 +133,7 @@ impl<'a> ScalarArgs<'a> {
     /// Stage record addresses in scratch. Published entity maps are already
     /// encoded, but still count against the same record budget.
     fn stage(
-        keys: &'static [&'static str],
+        keys: &'a [Cow<'static, str>],
         values: &'a [Value<'a>],
         record_relation: usize,
         guid: Option<NonZeroU128>,
@@ -149,7 +150,7 @@ impl<'a> ScalarArgs<'a> {
         let start = scratch.as_slice().len();
         let mut remaining = scratch.remaining();
         let mut bytes = 0usize;
-        for (&key, &value) in keys.iter().zip(values) {
+        for (key, &value) in keys.iter().zip(values) {
             let scalar = match value {
                 Value::GlobalRecord(role, target) => {
                     if let Some(role) = role {
@@ -214,12 +215,12 @@ impl<'a> ScalarArgs<'a> {
         ))
     }
 
-    pub fn iter(self) -> impl ExactSizeIterator<Item = (&'static str, Scalar<'a>)> {
+    pub fn iter(self) -> impl ExactSizeIterator<Item = (&'a str, Scalar<'a>)> {
         let mut lengths = self.map_lengths.iter();
         let mut maps = self.maps;
         self.keys
             .iter()
-            .copied()
+            .map(Cow::as_ref)
             .zip(self.values.iter().map(move |&v| match v {
                 Value::GlobalEntity(_, target) => Scalar::Kvlist(target.otap()),
                 Value::GlobalRecord(..) | Value::Exception(..) => {
@@ -496,7 +497,7 @@ impl Encoder {
                 ));
             }
         };
-        let keys = stmt.arg_keys;
+        let keys = &stmt.arg_keys;
         let stmt = stmt.resolve()?;
         let plan = stmt
             .otap
@@ -702,7 +703,7 @@ mod tests {
             record: RecordAddress::new(1, 0).unwrap(),
         };
         let values = [Value::GlobalRecord(None, &target), Value::String("x")];
-        let keys = &["args.0", "args.1"];
+        let keys = &["args.0", "args.1"].map(Cow::Borrowed);
         let map =
             serde_cbor::to_vec(&std::collections::BTreeMap::from([("$ref", target)])).unwrap();
         let mut lengths = Vec::new();
@@ -738,12 +739,11 @@ mod tests {
         let mut lengths = Vec::new();
         let mut scratch = HeapBuffer::with_capacity_and_limit(0, map.len() + 1);
         scratch.write_all(b"ab").unwrap();
-        assert!(
-            ScalarArgs::stage(&["args.0"], &values, 0, None, &mut scratch, &mut lengths).is_err()
-        );
+        let keys = &[Cow::Borrowed("args.0")];
+        assert!(ScalarArgs::stage(keys, &values, 0, None, &mut scratch, &mut lengths).is_err());
         scratch.truncate(1);
         let (args, prefix) =
-            ScalarArgs::stage(&["args.0"], &values, 0, None, &mut scratch, &mut lengths).unwrap();
+            ScalarArgs::stage(keys, &values, 0, None, &mut scratch, &mut lengths).unwrap();
         assert_eq!(prefix, b"a");
         assert_eq!(args.bytes, "args.0".len() + map.len());
         let Some(("args.0", Scalar::Kvlist(bytes))) = args.iter().next() else {
@@ -769,7 +769,7 @@ mod tests {
         let values = [entity, Value::GlobalRecord(None, &origin), entity];
         let record = serde_cbor::to_vec(&Reference { target: &origin }).unwrap();
         let total = target.otap().len() * 2 + record.len();
-        let keys = &["args.0", "args.1", "args.2"];
+        let keys = &["args.0", "args.1", "args.2"].map(Cow::Borrowed);
         let mut lengths = Vec::new();
         let mut short = HeapBuffer::with_capacity_and_limit(0, total - 1);
         assert!(ScalarArgs::stage(keys, &values, 0, None, &mut short, &mut lengths).is_err());

@@ -17,8 +17,8 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 pub struct Statement {
     encoded: Cow<'static, [u8]>,
     #[cfg(feature = "otap")]
-    pub(crate) arg_keys: &'static [&'static str],
-    attributes: &'static [&'static RelationMeta],
+    pub(crate) arg_keys: Cow<'static, [Cow<'static, str>]>,
+    attributes: Cow<'static, [&'static RelationMeta]>,
     values: &'static [&'static Named],
     resolved: OnceLock<Result<Resolved, String>>,
 }
@@ -179,13 +179,13 @@ impl Statement {
         encoded: &'static [u8],
         attributes: &'static [&'static RelationMeta],
         values: &'static [&'static Named],
-        _arg_keys: &'static [&'static str],
+        _arg_keys: &'static [Cow<'static, str>],
     ) -> Self {
         Self {
             encoded: Cow::Borrowed(encoded),
             #[cfg(feature = "otap")]
-            arg_keys: _arg_keys,
-            attributes,
+            arg_keys: Cow::Borrowed(_arg_keys),
+            attributes: Cow::Borrowed(attributes),
             values,
             resolved: OnceLock::new(),
         }
@@ -242,7 +242,7 @@ impl Statement {
             }
         }
         let mut names = Vec::new();
-        for attribute in self.attributes {
+        for attribute in self.attributes.iter() {
             let index = runtime.relation(attribute)?;
             add(index);
             let name = runtime.definitions[index].name.as_str();
@@ -265,9 +265,89 @@ impl Statement {
         template: StatementTemplate,
         level: &'static [&'static Named],
     ) -> io::Result<Self> {
-        let mut stmt = Self::new(&[], &[], level, &["args.0"]);
+        let mut stmt = Self::new(&[], &[], level, &[Cow::Borrowed("args.0")]);
         stmt.encoded = Cow::Owned(serde_json::to_vec(&template).map_err(crate::json_error)?);
         Ok(stmt)
+    }
+}
+
+/// One cache per importing callsite. A shape contains only resolved relation
+/// IDs, never foreign labels, measurement values or the order of discovery.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct MeasurementBridge {
+    shapes: Mutex<HashMap<Vec<usize>, Arc<Statement>>>,
+}
+
+impl MeasurementBridge {
+    pub fn write(
+        &self,
+        site: &'static Statement,
+        stack: io::Result<&[u64]>,
+        fixed: &[crate::Value<'_>],
+        attachment: Option<crate::__private::RecordAttachment<'_>>,
+        readings: impl IntoIterator<Item = crate::Reading>,
+    ) -> io::Result<Option<crate::RecordAddress>> {
+        let rt = runtime();
+        let mut fields = readings
+            .into_iter()
+            .map(|reading| {
+                let index = rt.relation(reading.instrument).map_err(io::Error::other)?;
+                Ok((index, reading))
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        if fields.is_empty() {
+            return crate::__private::write_event(site, stack, fixed, attachment);
+        }
+        fields.sort_unstable_by_key(|&(index, _)| index);
+        for pair in fields.windows(2) {
+            if pair[0].0 == pair[1].0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("duplicate measurement {:?}", rt.definitions[pair[0].0].name),
+                ));
+            }
+        }
+        let key = fields.iter().map(|&(index, _)| index).collect();
+        let statement = {
+            let mut shapes = self
+                .shapes
+                .lock()
+                .map_err(|_| io::Error::other("measurement bridge cache poisoned"))?;
+            match shapes.entry(key) {
+                Entry::Occupied(entry) => Arc::clone(entry.get()),
+                Entry::Vacant(entry) => {
+                    let mut template: StatementTemplate = serde_json::from_slice(&site.encoded)?;
+                    let mut attributes = site.attributes.to_vec();
+                    for (slot, &(_, reading)) in fields.iter().enumerate() {
+                        template.refs.push(BTreeMap::from([(
+                            reading.instrument.name.into(),
+                            crate::ArgumentBinding {
+                                argument: fixed.len() + slot,
+                            },
+                        )]));
+                        attributes.push(reading.instrument);
+                    }
+                    let statement = Statement {
+                        encoded: Cow::Owned(serde_json::to_vec(&template)?),
+                        #[cfg(feature = "otap")]
+                        arg_keys: Cow::Owned(
+                            (0..fixed.len() + fields.len())
+                                .map(|i| Cow::Owned(sprintr_message::otap_arg_key(i)))
+                                .collect(),
+                        ),
+                        attributes: Cow::Owned(attributes),
+                        values: site.values,
+                        resolved: OnceLock::new(),
+                    };
+                    Arc::clone(entry.insert(Arc::new(statement)))
+                }
+            }
+        };
+        let mut args = Vec::with_capacity(fixed.len() + fields.len());
+        args.extend_from_slice(fixed);
+        args.extend(fields.into_iter().map(|(_, reading)| reading.value));
+        crate::__private::write_event(&statement, stack, &args, attachment)
     }
 }
 

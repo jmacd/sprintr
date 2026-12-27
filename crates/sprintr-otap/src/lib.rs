@@ -48,15 +48,12 @@ impl Header {
 }
 
 fn fields<'a>(row: &LogRow<'a>) -> impl Iterator<Item = (&'a str, Scalar<'a>)> + use<'a> {
-    row.args
-        .iter()
-        .map(|(key, value)| (key as &'a str, value))
-        .chain(
-            row.defs
-                .iter()
-                .chain(row.context.iter())
-                .map(|(k, v)| (k, Scalar::Kvlist(v))),
-        )
+    row.args.iter().chain(
+        row.defs
+            .iter()
+            .chain(row.context.iter())
+            .map(|(k, v)| (k, Scalar::Kvlist(v))),
+    )
 }
 
 struct Columns {

@@ -284,6 +284,33 @@ relation with its numeric type, instrument, unit, description and, for
 counters, temporality. The reader uses the statement's argument bindings
 to find the values even when the sentence contains no placeholders.
 
+### Importing a variable set of measurements
+
+When another library exposes counters at runtime, map the ones you
+recognize to declared instruments. Use `.read(value)` to pair each reading
+with its instrument, then append the iterator as the last field after `;`:
+
+```rust
+let readings = counters.iter().filter_map(|(name, value)| match name.as_str() {
+    "output_rows" => Some(output_rows.read(*value)),
+    "bytes_scanned" => Some(bytes_read.read(*value)),
+    _ => None,
+});
+span_end!(scan, "partition closed"; partition = 3u64, ..readings);
+```
+
+The same `..readings` suffix works with `info!`, `warn!`, `error!` and
+`context!`. Each callsite caches one statement per distinct set of
+instruments. A different input order or value reuses the statement. An
+empty iterator emits just the fixed fields. Combine repeated readings of
+the same instrument before passing them to the bridge; duplicates in the
+iterator reject the event.
+
+The compiled catalog marks these sites with `imports_measurements` and
+lists their fixed arguments. Each recording supplies the exact argument
+bindings for the sets actually observed. Prefer ordinary fields when
+the set is already known at the callsite.
+
 ### When a value has several parts
 
 For a value such as a point, keep the fields and their presentation
