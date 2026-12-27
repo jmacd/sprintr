@@ -43,11 +43,26 @@ jobs:
   measure:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    env:
+      # Keep debug assertions without the large Arrow/DataFusion debug sections.
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      OTAP_TEST_FEATURES: recording-bench,browser
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: git submodule update --init --depth 1 -- tools/otel-arrow
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            .
+            crates/sprintr-otap
+          # Keep optimized manual benchmark artifacts out of the push cache.
+          key: ${{ github.event_name }}
+          cache-bin: false
       - name: Replay legible output without OTAP
         run: cargo test --locked -p sprintr-prototype --no-default-features --test legible --test startup
       - name: Check measurement declarations and statement bindings
@@ -73,6 +88,6 @@ jobs:
             --features recording-bench --bench contention --bench pressure | tee -a "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
       - name: Check native OTAP and mixed-thread Parquet readback
-        run: cargo test --release --locked --manifest-path crates/sprintr-otap/Cargo.toml --features recording-bench --lib
+        run: cargo test --locked --manifest-path crates/sprintr-otap/Cargo.toml --features "$OTAP_TEST_FEATURES" --lib
       - name: Check projected span results
-        run: cargo test --release --locked --manifest-path crates/sprintr-otap/Cargo.toml --features recording-bench,browser --bin sprintr-serve -- span_status_comes_only_from_the_returned_result wide_end_keeps_measures_queryable_and_renders_the_linked_failure
+        run: cargo test --locked --manifest-path crates/sprintr-otap/Cargo.toml --features "$OTAP_TEST_FEATURES" --bin sprintr-serve -- span_status_comes_only_from_the_returned_result wide_end_keeps_measures_queryable_and_renders_the_linked_failure
