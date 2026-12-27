@@ -251,7 +251,7 @@ function details(s,d) {
     const name=f.key.startsWith("context.")?f.pivot_name:f.pivot_slot!=null?slotName(f.pivot_slot,f.label):f.label?`${f.key} · ${f.label}`:f.key;
     const value=fieldValue(s,f);
     if((f.pivot_name||f.pivot_slot!=null) && !f.long_chars && (f.txt?.length??0)<=256 && !f.target){
-      const token=f.type===2?`i:${f.num}`:`s:${f.txt}`;
+      const token=f.type===2?`i:${f.num}`:f.type===3?`f:${f.num}`:`s:${f.txt}`;
       const pick=f.pivot_slot!=null?{statement:`${r.guid}:${r.stmt}`,slot:f.pivot_slot,slot_label:f.label||null,attr:null}
         :{slot:null,slot_label:null,attr:f.pivot_name};
       item(name,link(String(value),s,{...pivot(s,"val",token),...pick}));

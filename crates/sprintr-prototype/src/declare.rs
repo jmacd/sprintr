@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::__private::{BorrowedArgument, Unsigned, unsigned};
-use crate::{EntityHandle, IdScope, RelationDefinition, RelationKind, RelationType};
+use crate::{
+    EntityHandle, IdScope, InstrumentKind, RelationDefinition, RelationKind, RelationType,
+    Temporality,
+};
 use std::io;
 use std::marker::PhantomData;
 
@@ -27,9 +30,33 @@ pub(crate) struct NamedIdentity {
 enum DeclaredType {
     Literal(RelationType),
     Entity(&'static RelationMeta),
+    Measurement(
+        RelationType,
+        InstrumentKind,
+        &'static str,
+        Option<Temporality>,
+    ),
 }
 
 impl RelationMeta {
+    pub const fn __metric(
+        name: &'static str,
+        description: &'static str,
+        ty: RelationType,
+        instrument: InstrumentKind,
+        unit: &'static str,
+        temporality: Option<Temporality>,
+    ) -> Self {
+        Self {
+            name,
+            kind: RelationKind::Metric,
+            value_type: DeclaredType::Measurement(ty, instrument, unit, temporality),
+            anonymous: false,
+            identity: None,
+            description,
+        }
+    }
+
     #[doc(hidden)]
     pub const fn __new(
         name: &'static str,
@@ -81,12 +108,24 @@ impl RelationMeta {
                 id_keys.push(name);
             }
         }
+        let (value_type, instrument, unit, temporality) = match &self.value_type {
+            DeclaredType::Literal(ty) => (ty.clone(), None, None, None),
+            DeclaredType::Entity(target) => (
+                RelationType::Entity(recorded_name(target)?),
+                None,
+                None,
+                None,
+            ),
+            DeclaredType::Measurement(ty, kind, unit, temporality) => {
+                (ty.clone(), Some(*kind), Some((*unit).into()), *temporality)
+            }
+        };
         Ok(RelationDefinition {
             kind: self.kind,
-            value_type: match &self.value_type {
-                DeclaredType::Literal(ty) => ty.clone(),
-                DeclaredType::Entity(target) => RelationType::Entity(recorded_name(target)?),
-            },
+            value_type,
+            instrument,
+            unit,
+            temporality,
             desc: self.description.into(),
             anonymous: self.anonymous,
             id_scope: self.identity.as_ref().map(|i| {
@@ -127,6 +166,7 @@ impl RelationMeta {
         match self.kind {
             RelationKind::Attribute => "attribute",
             RelationKind::Entity => "entity",
+            RelationKind::Metric => "metric",
         }
     }
 }
@@ -147,6 +187,71 @@ impl<T: ?Sized> Copy for Attribute<T> {}
 impl<T: ?Sized> Clone for Attribute<T> {
     fn clone(&self) -> Self {
         *self
+    }
+}
+
+/// Measurement slots can be used in statements, but never as context or ID keys.
+pub struct Measurement<T>(PhantomData<T>);
+
+/// A single reading paired with its statically declared instrument.
+/// Use `..readings` after `;` to import a set of readings on an event.
+#[derive(Clone, Copy)]
+pub struct Reading {
+    pub(crate) instrument: &'static RelationMeta,
+    pub(crate) value: BorrowedArgument<'static>,
+}
+
+macro_rules! reading {
+    ($ty:ty) => {
+        impl Attribute<Measurement<$ty>> {
+            pub fn read(&self, value: $ty) -> Reading {
+                Reading {
+                    instrument: self.meta,
+                    value: self.__value(&value),
+                }
+            }
+        }
+    };
+}
+
+reading!(u64);
+reading!(i64);
+reading!(f64);
+
+impl Attribute<Measurement<u64>> {
+    #[doc(hidden)]
+    pub fn __value(&self, value: &u64) -> BorrowedArgument<'static> {
+        BorrowedArgument::Unsigned(*value)
+    }
+
+    #[doc(hidden)]
+    pub fn __hex_value(&self, value: &u64) -> BorrowedArgument<'static> {
+        self.__value(value)
+    }
+}
+
+impl Attribute<Measurement<i64>> {
+    #[doc(hidden)]
+    pub fn __value(&self, value: &i64) -> BorrowedArgument<'static> {
+        BorrowedArgument::Signed(*value)
+    }
+}
+
+impl Attribute<Measurement<f64>> {
+    #[doc(hidden)]
+    pub fn __value(&self, value: &f64) -> BorrowedArgument<'static> {
+        if !value.is_finite() {
+            return BorrowedArgument::InvalidMeasurement("non-finite measurement");
+        }
+        if *value < 0.0
+            && matches!(
+                self.meta.value_type,
+                DeclaredType::Measurement(_, InstrumentKind::Counter, ..)
+            )
+        {
+            return BorrowedArgument::InvalidMeasurement("negative counter measurement");
+        }
+        BorrowedArgument::Double(*value)
     }
 }
 

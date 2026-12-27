@@ -11,7 +11,7 @@ publish = false
 
 [features]
 browser = ["dep:axum", "dep:datafusion", "dep:tokio", "dep:serde", "dep:serde_json", "dep:serde_cbor", "dep:tempfile", "dep:clap", "dep:arrow-json", "dep:hex", "dep:addr2line", "dep:object"]
-recording = ["dep:otel-arrow-dfe-core-nodes", "dep:parquet", "dep:arrow", "dep:event-listener", "dep:flume", "dep:object_store", "dep:tokio"]
+recording = ["dep:otel-arrow-dfe-core-nodes", "dep:arrow", "dep:event-listener", "dep:flume", "dep:object_store", "dep:tokio"]
 recording-bench = ["recording", "sprintr-prototype/recording-bench"]
 send = ["dep:tokio", "dep:tokio-stream"]
 
@@ -57,7 +57,6 @@ object_store = { version = "0.13.2", default-features = false, features = ["fs"]
 otel-arrow-dfe-pdata = { path = "../../tools/otel-arrow/rust/otap-dataflow/crates/pdata" }
 sprintr-prototype = { path = "../sprintr-prototype", features = ["otap"] }
 otel-arrow-dfe-core-nodes = { path = "../../tools/otel-arrow/rust/otap-dataflow/crates/core-nodes", default-features = false, features = ["parquet"], optional = true }
-parquet = { version = "59.3", default-features = false, features = ["arrow"], optional = true }
 datafusion = { version = "55.1", default-features = false, features = ["parquet", "sql", "string_expressions", "nested_expressions", "unicode_expressions", "encoding_expressions"], optional = true }
 arrow-json = { version = "59.3", optional = true }
 axum = { version = "0.8", optional = true }
@@ -77,6 +76,7 @@ allocation-counter = "0.8"
 arrow = "59.3"
 arrow-ipc = "59.3"
 getrandom = "0.3"
+parquet = { version = "59.3", default-features = false, features = ["arrow"] }
 prost = "0.14"
 serde_json = "1"
 tempfile = "3"

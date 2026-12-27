@@ -2,8 +2,9 @@
 -- the underlying string is too long to put in a page or URL.
 WITH slots AS (
   SELECT a.part, a.rid, a.key, cast(a.type AS BIGINT) AS ty,
-         CASE a.type WHEN 1 THEN a.textval WHEN 2 THEN cast(a.intval AS VARCHAR) END AS val
-  FROM attrs a WHERE a.type IN (1, 2)
+         CASE a.type WHEN 1 THEN a.textval WHEN 2 THEN cast(a.intval AS VARCHAR)
+              WHEN 3 THEN cast(a.doubleval AS VARCHAR) END AS val
+  FROM attrs a WHERE a.type IN (1, 2, 3)
 )
 SELECT r.address, coalesce(b.name,a.key) AS name, a.ty, a.val,
        concat(r.address,'|',a.key) AS occurrence,

@@ -9,16 +9,13 @@
 //! files in `wire/`. E.g., `--otap target/wire-demo 3 64 16` fits the anchor
 //! and all three links in one DFE input batch. No receiver is started.
 //!
-//! This generator uses the DFE ID and schema transforms with an independent
-//! partition for each batch.
-//! Example dependencies: the pinned `otel-arrow-dfe-core-nodes` (`parquet`
-//! feature only) and `parquet` 59.3 (`arrow` feature).
+//! The same embedded DFE exporter handles this example and process recordings.
 
 use otel_arrow_dfe_pdata::encode::producer::Producer;
 use prost::Message as _;
 use sprintr_otap::{
-    BatchSink, Logger,
-    recording::{create_tables, write_partition},
+    Logger,
+    recording::{create_tables, parquet_sink_with},
 };
 use sprintr_prototype::{
     GlobalRecordRef, attributes, context, info,
@@ -133,6 +130,10 @@ fn options() -> io::Result<Options> {
 // abort rather than publishing a recording with silently missing samples.
 struct CountAccepted<'a, S>(&'a Cell<u64>, S);
 impl<S: Sink> Sink for CountAccepted<'_, S> {
+    fn execution_guid(&self) -> Option<NonZeroU128> {
+        self.1.execution_guid()
+    }
+
     fn accept(&mut self, row: LogRow<'_>) -> io::Result<()> {
         self.1.accept(row)?;
         self.0.set(self.0.get() + 1);
@@ -237,33 +238,33 @@ fn span_workload(count: u64) -> io::Result<()> {
     })
 }
 
-fn generate(root: &Path, opts: &Options, guid: NonZeroU128) -> io::Result<(u64, u64)> {
+fn generate(root: &Path, opts: &Options, guid: NonZeroU128) -> io::Result<(u64, usize)> {
     create_tables(root)?;
-    let wire_dir = root.join("wire");
-    if opts.wire {
-        fs::create_dir(&wire_dir)?;
+    let wire_dir = opts.wire.then(|| root.join("wire"));
+    if let Some(dir) = &wire_dir {
+        fs::create_dir(dir)?;
     }
-    let mut parts = 0;
+    let mut batch_id = 0u64;
     let accepted = Cell::new(0);
-    let sink = BatchSink::new(
+    let sink = parquet_sink_with(
+        root,
         guid,
         "example.recording".into(),
         opts.batch_rows,
         BATCH_BYTES.try_into().unwrap(),
-        |logs| {
-            write_partition(root, logs)?;
-            if opts.wire {
+        move |logs| {
+            if let Some(dir) = &wire_dir {
                 // Reset IPC/dictionary state at each file so a fresh receiver
                 // can consume any one file without reading its predecessors.
                 let bar = Producer::new()
                     .produce_bar(&mut logs.clone().into())
                     .map_err(io::Error::other)?;
                 fs::write(
-                    wire_dir.join(format!("batch-{parts:016}.otap")),
+                    dir.join(format!("batch-{batch_id:016}.otap")),
                     bar.encode_length_delimited_to_vec(),
                 )?;
+                batch_id += 1;
             }
-            parts += 1;
             Ok(())
         },
     )?;
@@ -274,57 +275,48 @@ fn generate(root: &Path, opts: &Options, guid: NonZeroU128) -> io::Result<(u64, 
             .unwrap(),
     );
     logger.start()?;
-    if opts.locks {
-        let before = accepted.get();
-        logger.with_default(|| lock_workload(guid))?;
-        // Five span pairs, two publications and seven observations.
-        if accepted.get() - before != 19 {
-            return Err(io::Error::other("incomplete contention recording"));
+    let before = accepted.get();
+    let result: io::Result<u64> = logger.with_default(|| {
+        if opts.locks {
+            lock_workload(guid)?;
+            // Five span pairs, two publications and seven observations.
+            Ok(19)
+        } else if opts.spans {
+            span_workload(opts.samples)?;
+            Ok(opts.samples * 2)
+        } else {
+            sample_workload(opts, guid, &accepted)?;
+            Ok(opts.samples + 1)
         }
-        logger.flush()?;
-        drop(logger);
-        return Ok((accepted.get(), parts));
+    });
+    logger.flush()?;
+    let expected = result?;
+    if accepted.get() - before != expected {
+        return Err(io::Error::other("incomplete recording"));
     }
-    if opts.spans {
-        let before = accepted.get();
-        logger.with_default(|| span_workload(opts.samples))?;
-        if accepted.get() - before != opts.samples * 2 {
-            return Err(io::Error::other(
-                "expected exactly one accepted start and end per span",
-            ));
-        }
-        logger.flush()?;
-        drop(logger);
-        return Ok((accepted.get(), parts));
-    }
-    let record = logger
-        .with_default(|| context!("recording requested"))
+    let parts = fs::read_dir(root.join("logs"))?.try_fold(0, |n, entry| entry.map(|_| n + 1))?;
+    Ok((accepted.get(), parts))
+}
+
+fn sample_workload(opts: &Options, guid: NonZeroU128, accepted: &Cell<u64>) -> io::Result<()> {
+    let record = context!("recording requested")
         .origin()
         .ok_or_else(|| io::Error::other("anchor record was not accepted"))?;
     let anchor = GlobalRecordRef { guid, record };
     let target = opts.target.unwrap_or(anchor);
     println!("Anchor: {anchor}");
-    if !opts.wire {
-        logger.flush()?; // Even small browser demos contain a cross-partition link.
-    }
-
     let mut payload = vec![0; opts.payload_bytes];
     let mut state = 1;
-    logger.with_default(|| -> io::Result<()> {
-        for n in 0..opts.samples {
-            fill_payload(&mut payload, &mut state);
-            let text = std::str::from_utf8(&payload).expect("ASCII payload");
-            let before = accepted.get();
-            info!("sample {n:x} for {}: {text:s}", requested_by = target);
-            if accepted.get() == before {
-                return Err(io::Error::other(format!("sample {n} was not accepted")));
-            }
+    for n in 0..opts.samples {
+        fill_payload(&mut payload, &mut state);
+        let text = std::str::from_utf8(&payload).expect("ASCII payload");
+        let before = accepted.get();
+        info!("sample {n:x} for {}: {text:s}", requested_by = target);
+        if accepted.get() == before {
+            return Err(io::Error::other(format!("sample {n} was not accepted")));
         }
-        Ok(())
-    })?;
-    logger.flush()?;
-    drop(logger);
-    Ok((accepted.get(), parts))
+    }
+    Ok(())
 }
 
 fn main() -> io::Result<()> {

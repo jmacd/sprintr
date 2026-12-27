@@ -370,10 +370,13 @@ impl Recording {
                          cast(get_field(scope,'name') AS VARCHAR) AS logger,
                          encode({},'hex') AS trace_id,encode({},'hex') AS span_id,{} AS flags",
                         input.name.replace('\'',"''"),optional("trace_id","Binary"),optional("span_id","Binary"),optional("flags","Int64")),
+                    // OTAP may omit an all-zero numeric column. Only rows carrying
+                    // the corresponding AnyValue tag denote a measured zero.
                     "log_attrs"=>format!(
                         "cast(parent_id AS BIGINT) AS rid,cast(key AS VARCHAR) AS key,cast(type AS BIGINT) AS type,
-                         {} AS textval,{} AS intval,{} AS raw",
-                        optional("str","Utf8"),optional("int","Int64"),optional("ser","Binary")),
+                         {} AS textval,CASE WHEN type=2 THEN coalesce({},0) END AS intval,
+                         CASE WHEN type=3 THEN coalesce({},cast(0 AS DOUBLE)) END AS doubleval,{} AS raw",
+                        optional("str","Utf8"),optional("int","Int64"),optional("double","Float64"),optional("ser","Binary")),
                     "resource_attrs"=>"cast(parent_id AS BIGINT) AS parent_id,cast(key AS VARCHAR) AS key,cast(str AS VARCHAR) AS guid".into(),
                     "scope_attrs"=>"cast(parent_id AS BIGINT) AS parent_id,cast(key AS VARCHAR) AS key,cast(\"int\" AS BIGINT) AS tid".into(),
                     _=>unreachable!(),
@@ -557,7 +560,7 @@ impl Recording {
         // Assign equal long values a single exact token in a spillable sort.
         // Interactive aggregates need only the short token, never the bulk text.
         self.materialize("attribute_values", "SELECT address,name,slot_owner,arg_label,field,ty,
-            concat(CASE ty WHEN 1 THEN 's:' WHEN 2 THEN 'i:' ELSE 'r:' END,val) AS value,
+            concat(CASE ty WHEN 1 THEN 's:' WHEN 2 THEN 'i:' WHEN 3 THEN 'f:' ELSE 'r:' END,val) AS value,
             substr(val,1,128) AS label,length(val)>128 AS shortened
             FROM attr_occurrences WHERE length(val)<=256
             UNION ALL
@@ -664,25 +667,26 @@ impl Recording {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[cfg(feature = "recording")]
+    use sprintr_otap::{
+        Logger,
+        recording::{create_tables, parquet_sink},
+    };
 
     #[cfg(feature = "recording")]
     #[tokio::test]
     async fn span_status_comes_only_from_the_returned_result() {
-        use sprintr_otap::{
-            BatchSink, Logger,
-            recording::{create_tables, write_partition},
-        };
         use sprintr_prototype::{Reason, info, reason, span};
 
         let dir = tempfile::tempdir().unwrap();
         create_tables(dir.path()).unwrap();
         let budget = 65536usize.try_into().unwrap();
-        let sink = BatchSink::new(
+        let sink = parquet_sink(
+            dir.path(),
             17u128.try_into().unwrap(),
             "returns".into(),
             2u16.try_into().unwrap(),
             budget,
-            |batch| write_partition(dir.path(), batch),
         )
         .unwrap();
         let mut logger = Logger::new(sink, budget);
@@ -722,10 +726,6 @@ mod tests {
     #[cfg(feature = "recording")]
     #[tokio::test]
     async fn published_provider_has_one_definition_and_exact_cross_thread_links() {
-        use sprintr_otap::{
-            BatchSink, Logger,
-            recording::{create_tables, write_partition},
-        };
         use sprintr_prototype::{attributes, entities, info, span};
         entities! {
             /// Table in the native publication fixture
@@ -740,15 +740,14 @@ mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
         create_tables(dir.path()).unwrap();
-        let dest = dir.path().to_owned();
         let guid = 17u128.try_into().unwrap();
         let budget = 65536usize.try_into().unwrap();
-        let sink = BatchSink::new(
+        let sink = parquet_sink(
+            dir.path(),
             guid,
             "table".into(),
             1u16.try_into().unwrap(),
             budget,
-            move |b| write_partition(&dest, b),
         )
         .unwrap();
         let mut logger = Logger::new(sink, budget);
@@ -807,10 +806,6 @@ mod tests {
     #[cfg(feature = "recording")]
     #[tokio::test]
     async fn interleaved_tasks_link_only_to_their_own_published_definition() {
-        use sprintr_otap::{
-            BatchSink, Logger,
-            recording::{create_tables, write_partition},
-        };
         use sprintr_prototype::{GlobalEntityRef, Instrument, attributes, info, span};
         use std::{
             future::poll_fn,
@@ -826,13 +821,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         create_tables(dir.path()).unwrap();
         let guid = 17u128.try_into().unwrap();
-        let out = dir.path().to_owned();
-        let sink = BatchSink::new(
+        let sink = parquet_sink(
+            dir.path(),
             guid,
             "worker".into(),
             2u16.try_into().unwrap(),
             (1usize << 20).try_into().unwrap(),
-            move |batch| write_partition(&out, batch),
         )
         .unwrap();
         let mut logger = Logger::new(sink, (64usize << 10).try_into().unwrap());

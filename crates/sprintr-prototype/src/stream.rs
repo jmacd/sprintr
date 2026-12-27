@@ -169,7 +169,7 @@ impl StreamState {
         args: EventArgs<'_>,
         record: Record<'_>,
     ) -> io::Result<()> {
-        let timestamp = crate::timestamp_now()?;
+        let timestamp = args.timestamp()?;
         context::with_current(|cx| {
             let state = &mut self.accepted;
             let first = !state.statements.contains(&statement.id);

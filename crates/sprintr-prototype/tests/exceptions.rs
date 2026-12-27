@@ -51,6 +51,10 @@ fn deferred_reasons_are_reported_once_with_their_original_context_and_typed_caus
     assert_eq!(lines[1].args, [Argument::String("ok".into())]);
     assert!(lines[1].context.is_empty());
     assert_eq!(lines[4].args, [Argument::Unsigned(42)]);
+    // The inner failure occurred inside lookup, though both definitions
+    // were published after its end. The wrapper has its own capture time.
+    assert!((lines[2].timestamp..=lines[3].timestamp).contains(&lines[4].timestamp));
+    assert!((lines[3].timestamp..=lines[6].timestamp).contains(&lines[5].timestamp));
     assert_eq!(
         lines[4].span_links().unwrap(),
         lines[3].span_links().unwrap()

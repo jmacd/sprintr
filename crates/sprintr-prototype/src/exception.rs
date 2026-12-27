@@ -16,6 +16,7 @@ use std::{
     num::NonZeroU64,
     panic::Location,
     rc::Rc,
+    time::SystemTime,
 };
 
 mod reason;
@@ -154,6 +155,8 @@ pub(crate) type Role = &'static Attribute<EntityHandle>;
 pub enum OwnedField {
     Text(Box<str>),
     Unsigned(u64),
+    Signed(i64),
+    Double(f64),
     Entity(Option<Role>, EntityHandle),
     Span(SpanRef),
     GlobalRecord(Option<Role>, crate::GlobalRecordRef),
@@ -167,6 +170,9 @@ impl OwnedField {
         match arg {
             Value::String(s) => Self::Text(s.into()),
             Value::Unsigned(n) => Self::Unsigned(n),
+            Value::Signed(n) => Self::Signed(n),
+            Value::Double(n) => Self::Double(n),
+            Value::InvalidMeasurement(why) => Self::Invalid(why),
             Value::Debug(value) => {
                 let mut s = String::new();
                 if fmt::write(&mut s, format_args!("{value:?}")).is_err() {
@@ -190,6 +196,8 @@ impl OwnedField {
         match self {
             Self::Text(s) => Value::String(s),
             Self::Unsigned(n) => Value::Unsigned(*n),
+            Self::Signed(n) => Value::Signed(*n),
+            Self::Double(n) => Value::Double(*n),
             Self::Entity(Some(role), e) => Value::EntityArgument(role, e),
             Self::Entity(None, e) => Value::Entity(e),
             Self::Span(s) => Value::Span(s),
@@ -205,6 +213,8 @@ impl fmt::Display for OwnedField {
         match self {
             Self::Text(s) => f.write_str(s),
             Self::Unsigned(n) => fmt::Display::fmt(n, f),
+            Self::Signed(n) => fmt::Display::fmt(n, f),
+            Self::Double(n) => fmt::Display::fmt(n, f),
             Self::Entity(_, e) => f.write_str(e.encoded_body()),
             Self::Span(s) => write!(f, "{}", s.start().span_start_ref()),
             Self::GlobalRecord(_, t) => write!(f, "{t}"),
@@ -258,16 +268,17 @@ impl RetainedArgument for StructuredError {}
 impl RetainedArgument for ExceptionRef {}
 impl RetainedArgument for crate::GlobalRecordRef {}
 
-#[derive(Clone, Copy)]
 pub(crate) struct Occurrence {
+    pub occurred_at: SystemTime,
     pub id: NonZeroU64,
     pub cause: Option<ExceptionTarget>,
 }
 impl Occurrence {
     fn publish(
+        occurred_at: SystemTime,
         fields: &[OwnedField],
         cause: io::Result<Option<ExceptionTarget>>,
-        emit: impl FnOnce(Self) -> io::Result<Option<RecordAddress>>,
+        emit: impl FnOnce(&Self) -> io::Result<Option<RecordAddress>>,
     ) -> Option<ExceptionTarget> {
         let uid = next_uid().map(|n| NonZeroU64::new(n).expect("positive entity UID"));
         let id = uid.as_ref().ok().copied();
@@ -277,12 +288,16 @@ impl Occurrence {
                     return Err(io::Error::other(*why));
                 }
             }
-            emit(Self { id, cause: cause? })
+            emit(&Self {
+                occurred_at,
+                id,
+                cause: cause?,
+            })
         }));
         Some(ExceptionTarget { id: id?, origin })
     }
 
-    pub(crate) fn relation(self) -> &'static crate::declare::RelationMeta {
+    pub(crate) fn relation(&self) -> &'static crate::declare::RelationMeta {
         if self.cause.is_some() {
             crate::schema::exception_cause.__meta()
         } else {
@@ -290,7 +305,7 @@ impl Occurrence {
         }
     }
 
-    pub(crate) fn write_definition(self, out: &mut impl Write) -> io::Result<()> {
+    pub(crate) fn write_definition(&self, out: &mut impl Write) -> io::Result<()> {
         write!(out, "\"{EXCEPTION}:{}\":{{", self.id)?;
         if let Some(t) = self.cause {
             write!(out, "\"{EXCEPTION_CAUSE}\":{{\"$ref\":\"{t}\"}}")?;
@@ -308,7 +323,7 @@ pub fn capture_exception<const N: usize>(
 ) -> StructuredError {
     let stack_pcs: Box<[u64]> = stack.as_ref().map_or(&[][..], |s| *s).into();
     let source = cause.as_ref().map(Cause::target).transpose();
-    let target = Occurrence::publish(&fields, source, |occurrence| {
+    let target = Occurrence::publish(SystemTime::now(), &fields, source, |occurrence| {
         dispatch(
             site.statement,
             Ok(stack?),

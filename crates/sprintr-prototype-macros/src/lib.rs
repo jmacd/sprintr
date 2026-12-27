@@ -17,6 +17,7 @@ struct Input {
     values: Vec<Path>,
     format: LitStr,
     arguments: Vec<Expr>,
+    fields: Vec<Expr>,
 }
 
 impl Parse for Input {
@@ -31,18 +32,29 @@ impl Parse for Input {
         input.parse::<Token![;]>()?;
         let format = input.parse()?;
         let mut arguments = Vec::new();
-        while !input.is_empty() {
+        while input.peek(Token![,]) {
             input.parse::<Token![,]>()?;
             if input.is_empty() {
                 break;
             }
             arguments.push(input.parse()?);
         }
+        let fields = if input.is_empty() {
+            Vec::new()
+        } else {
+            input.parse::<Token![;]>()?;
+            let fields = Punctuated::<Expr, Token![,]>::parse_terminated(input)?;
+            if fields.is_empty() {
+                return Err(input.error("expected a declared field after `;`"));
+            }
+            fields.into_iter().collect()
+        };
         Ok(Self {
             root,
             values,
             format,
             arguments,
+            fields,
         })
     }
 }
@@ -285,14 +297,26 @@ fn attribute(root: &Path, item: AttributeItem) -> syn::Result<Tokens> {
             )
         }
     };
-    let label = json_content(&format!("@{value}"), name.span());
-    let reference = bytes(&format!("{{{}:{{\"$arg\":", json(&value)), name.span());
+    Ok(declared_slot(root, &docs, &vis, &ident, &value, ty, meta))
+}
+
+fn declared_slot(
+    root: &Path,
+    docs: &[syn::Attribute],
+    vis: &Visibility,
+    ident: &Ident,
+    value: &str,
+    ty: Tokens,
+    meta: Tokens,
+) -> Tokens {
+    let label = json_content(&format!("@{value}"), ident.span());
+    let reference = bytes(&format!("{{{}:{{\"$arg\":", json(value)), ident.span());
     let registration = register(
         root,
         quote!(#root::__private::Declaration::Relation(#ident.__meta())),
         ident.span(),
     );
-    Ok(quote! {
+    quote! {
         #(#docs)*
         #[allow(non_upper_case_globals)]
         #vis static #ident: #root::Attribute<#ty> = {
@@ -300,7 +324,144 @@ fn attribute(root: &Path, item: AttributeItem) -> syn::Result<Tokens> {
             #root::Attribute::__new(&META, #label, #reference)
         };
         #registration
-    })
+    }
+}
+
+struct InstrumentItem {
+    docs: Documented,
+    vis: Visibility,
+    ident: Ident,
+    instrument: Ident,
+    number: Ident,
+    name: LitStr,
+    unit: LitStr,
+    temporality: Option<Ident>,
+}
+
+impl Parse for InstrumentItem {
+    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
+        let attrs = input.call(syn::Attribute::parse_outer)?;
+        let vis = input.parse()?;
+        let ident = input.parse()?;
+        let docs = documented(attrs, &ident)?;
+        if docs.anonymous {
+            return Err(syn::Error::new(
+                ident.span(),
+                "instruments cannot be anonymous",
+            ));
+        }
+        input.parse::<Token![:]>()?;
+        let instrument = input.parse()?;
+        input.parse::<Token![<]>()?;
+        let number = input.parse()?;
+        input.parse::<Token![>]>()?;
+        input.parse::<Token![=]>()?;
+        let name = input.parse()?;
+        input.parse::<Token![,]>()?;
+        let option = |key: &str| -> syn::Result<()> {
+            let label: Ident = input.parse()?;
+            if label != key {
+                return Err(syn::Error::new(label.span(), format!("expected `{key}`")));
+            }
+            input.parse::<Token![=]>()?;
+            Ok(())
+        };
+        option("unit")?;
+        let unit = input.parse()?;
+        let temporality = if input.peek(Token![,]) {
+            input.parse::<Token![,]>()?;
+            option("temporality")?;
+            Some(input.parse()?)
+        } else {
+            None
+        };
+        input.parse::<Token![;]>()?;
+        Ok(Self {
+            docs,
+            vis,
+            ident,
+            instrument,
+            number,
+            name,
+            unit,
+            temporality,
+        })
+    }
+}
+
+#[proc_macro]
+pub fn instruments(input: TokenStream) -> TokenStream {
+    let Declarations { root, items } = parse_macro_input!(input as Declarations<InstrumentItem>);
+    items
+        .into_iter()
+        .map(|item| instrument(&root, item))
+        .collect::<syn::Result<Tokens>>()
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+fn instrument(root: &Path, item: InstrumentItem) -> syn::Result<Tokens> {
+    let InstrumentItem {
+        docs,
+        vis,
+        ident,
+        instrument,
+        number,
+        name,
+        unit,
+        temporality,
+    } = item;
+    let value = relation_name(&name)?;
+    let description = docs.description;
+    let kind = match instrument.to_string().as_str() {
+        "counter" => quote!(#root::InstrumentKind::Counter),
+        "up_down_counter" => quote!(#root::InstrumentKind::UpDownCounter),
+        "gauge" => quote!(#root::InstrumentKind::Gauge),
+        _ => {
+            return Err(syn::Error::new(
+                instrument.span(),
+                "expected counter, up_down_counter, or gauge",
+            ));
+        }
+    };
+    let ty = match number.to_string().as_str() {
+        "u64" if instrument != "up_down_counter" => quote!(#root::RelationType::U64),
+        "i64" if instrument != "counter" => quote!(#root::RelationType::I64),
+        "f64" => quote!(#root::RelationType::F64),
+        _ => {
+            return Err(syn::Error::new(
+                number.span(),
+                "use u64 or f64 for counters, i64 or f64 for up/down counters, and u64, i64 or f64 for gauges",
+            ));
+        }
+    };
+    if unit.value().is_empty() || !unit.value().is_ascii() || unit.value().len() > 63 {
+        return Err(syn::Error::new(
+            unit.span(),
+            "expected a unit of 1 to 63 ASCII characters",
+        ));
+    }
+    let temporality = match temporality {
+        Some(t) if instrument == "gauge" => {
+            return Err(syn::Error::new(t.span(), "gauges have no temporality"));
+        }
+        None if instrument == "gauge" => quote!(None),
+        Some(t) if t == "cumulative" => quote!(Some(#root::Temporality::Cumulative)),
+        Some(t) if t != "delta" => {
+            return Err(syn::Error::new(t.span(), "expected delta or cumulative"));
+        }
+        _ => quote!(Some(#root::Temporality::Delta)),
+    };
+    let meta = quote!(#root::__private::RelationMeta::__metric(#name, #description, #ty, #kind, #unit, #temporality));
+    Ok(declared_slot(
+        root,
+        &docs.docs,
+        &vis,
+        &ident,
+        &value,
+        quote!(#root::Measurement<#number>),
+        meta,
+    ))
 }
 
 struct EntityItem {
@@ -577,6 +738,7 @@ struct Compiled {
 #[derive(Clone, Copy, PartialEq)]
 enum Capture {
     Statement,
+    Bridge,
     Nested,
     Exception(bool),
 }
@@ -593,6 +755,19 @@ fn compile(input: &Input, capture: Capture) -> syn::Result<Compiled> {
     let mut message = Vec::new();
     let mut references = Vec::new();
     let mut display = String::new();
+    let mut bind = |attribute: &Tokens, position: usize| {
+        if nested {
+            attributes.push(quote!((#position, (#attribute).__meta())));
+        } else {
+            if !attributes.is_empty() {
+                references.push(quote!(b","));
+            }
+            let index = bytes(&format!("{position}}}}}"), span);
+            references.push(quote!((#attribute).__reference()));
+            references.push(quote!(#index));
+            attributes.push(quote!((#attribute).__meta()));
+        }
+    };
     for part in parts {
         match part {
             Part::Literal(text) => {
@@ -646,18 +821,7 @@ fn compile(input: &Input, capture: Capture) -> syn::Result<Compiled> {
                     if field.format == "?" {
                         return Err(error("use :s or :x for a typed attribute, not Debug text"));
                     }
-                    let position = arguments.len();
-                    if nested {
-                        attributes.push(quote!((#position, (#attribute).__meta())));
-                    } else {
-                        if !attributes.is_empty() {
-                            references.push(quote!(b","));
-                        }
-                        let index = bytes(&format!("{position}}}}}"), span);
-                        references.push(quote!((#attribute).__reference()));
-                        references.push(quote!(#index));
-                        attributes.push(quote!((#attribute).__meta()));
-                    }
+                    bind(&attribute, arguments.len());
                     let suffix = bytes(&format!("{suffix}}}"), span);
                     message.push(quote!(b"{"));
                     message.push(quote!((#attribute).__label()));
@@ -708,6 +872,30 @@ fn compile(input: &Input, capture: Capture) -> syn::Result<Compiled> {
     if let Some(extra) = positional.next() {
         return Err(syn::Error::new_spanned(extra, "unused positional argument"));
     }
+    let printed = arguments.len();
+    for field in &input.fields {
+        if nested {
+            return Err(syn::Error::new_spanned(
+                field,
+                "unprinted fields belong on the event, not a nested formatter",
+            ));
+        }
+        let Expr::Assign(assignment) = field else {
+            return Err(syn::Error::new_spanned(
+                field,
+                "expected `field = value` after `;`",
+            ));
+        };
+        let Expr::Path(attribute) = assignment.left.as_ref() else {
+            return Err(syn::Error::new_spanned(
+                &assignment.left,
+                "expected a declared field path",
+            ));
+        };
+        let value = &assignment.right;
+        bind(&quote!(#attribute), arguments.len());
+        arguments.push(quote!((#attribute).__value(&(#value))));
+    }
     let mut fragments = Vec::new();
     for (index, value) in input.values.iter().enumerate() {
         if index > 0 {
@@ -744,7 +932,7 @@ fn compile(input: &Input, capture: Capture) -> syn::Result<Compiled> {
                 &__ENCODED,
                 &[#(#attributes),*],
                 &[#(&#values),*],
-                &[#(#arg_keys),*],
+                &[#(::std::borrow::Cow::Borrowed(#arg_keys)),*],
             );
         }
     };
@@ -755,12 +943,13 @@ fn compile(input: &Input, capture: Capture) -> syn::Result<Compiled> {
     };
     let source_format = &input.format;
     let cause = matches!(capture, Capture::Exception(true));
+    let bridge = capture == Capture::Bridge;
     let declaration = quote! {
         #declaration
         #[#root::__private::linkme::distributed_slice(#root::__private::CATALOG_SITES)]
         #[linkme(crate = #root::__private::linkme)]
         static __CATALOG_SITE: #root::__private::CatalogSite = #root::__private::CatalogSite {
-            template: #template, source_format: #source_format, cause: #cause,
+            template: #template, source_format: #source_format, cause: #cause, bridge: #bridge,
             module: ::core::module_path!(), location: ::core::panic::Location::caller()
         };
     };
@@ -768,7 +957,7 @@ fn compile(input: &Input, capture: Capture) -> syn::Result<Compiled> {
     let stack = quote! {
         #root::__private::capture_stack(&mut [0u64; #root::MAX_STACK_DEPTH])
     };
-    let positions = (0..arguments.len()).map(syn::Index::from);
+    let positions = (0..printed).map(syn::Index::from);
     let display = quote!(|__fields, __f| ::core::write!(__f, #display #(, __fields[#positions])*));
     Ok(Compiled {
         declaration,
@@ -907,8 +1096,35 @@ impl Parse for EventInput {
 /// Write a statement whose template carries the given static named values.
 #[proc_macro]
 pub fn record(input: TokenStream) -> TokenStream {
-    let EventInput(encoding, input) = parse_macro_input!(input as EventInput);
+    let EventInput(encoding, mut input) = parse_macro_input!(input as EventInput);
     let encoding = encoding.map_or_else(|| quote!(None), |e| quote!(Some(#e)));
+    if let Some(Expr::Range(syn::ExprRange {
+        start: None,
+        limits: syn::RangeLimits::HalfOpen(_),
+        end: Some(readings),
+        ..
+    })) = input.fields.last()
+    {
+        let readings = readings.clone();
+        input.fields.pop();
+        let root = &input.root;
+        let result = compile(&input, Capture::Bridge).map(
+            |Compiled {
+                 declaration,
+                 stack,
+                 arguments,
+                 ..
+             }| {
+                quote! {{
+                    #declaration
+                    static __BRIDGE: ::std::sync::LazyLock<#root::__private::MeasurementBridge> =
+                        ::std::sync::LazyLock::new(::core::default::Default::default);
+                    __BRIDGE.write(&__STATEMENT, #stack, &[#(#arguments),*], #encoding, #readings)
+                }}
+            },
+        );
+        return result.unwrap_or_else(syn::Error::into_compile_error).into();
+    }
     event(input, format_ident!("write_event"), quote!(, #encoding))
 }
 
@@ -957,16 +1173,21 @@ pub fn reason(input: TokenStream) -> TokenStream {
 
 fn diagnostic(variant: Option<Path>, mut input: Input) -> TokenStream {
     let root = &input.root;
-    let cause = if let Some(Expr::Assign(a)) = input.arguments.last()
-        && matches!(a.left.as_ref(), Expr::Path(p) if p.path.is_ident("cause"))
-    {
-        let value = &a.right;
-        let value = quote!(Some(::core::convert::Into::into(#value)));
-        input.arguments.pop();
-        Some(value)
-    } else {
-        None
-    };
+    let mut cause = None;
+    for values in [&mut input.arguments, &mut input.fields] {
+        if let Some(Expr::Assign(a)) = values.last()
+            && matches!(a.left.as_ref(), Expr::Path(p) if p.path.is_ident("cause"))
+        {
+            if cause.is_some() {
+                return syn::Error::new_spanned(a, "duplicate diagnostic cause")
+                    .into_compile_error()
+                    .into();
+            }
+            let value = &a.right;
+            cause = Some(quote!(Some(::core::convert::Into::into(#value))));
+            values.pop();
+        }
+    }
     let class = match &variant {
         Some(variant) => variant
             .segments

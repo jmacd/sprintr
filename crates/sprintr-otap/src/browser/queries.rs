@@ -187,7 +187,10 @@ impl Selection {
             let pred = match self.val.as_deref() {
                 None => String::new(),
                 Some(v) => {
-                    if !matches!(v.split_once(':').map(|x| x.0), Some("s" | "i" | "r" | "at")) {
+                    if !matches!(
+                        v.split_once(':').map(|x| x.0),
+                        Some("s" | "i" | "f" | "r" | "at")
+                    ) {
                         return Err(invalid("expected a typed attribute value"));
                     }
                     format!(" AND value={}", b.text(v))
@@ -296,6 +299,43 @@ impl Recording {
     }
 
     async fn format_messages(&self, rows: &mut [Value], structured: bool) -> io::Result<()> {
+        self.format_direct(rows, structured).await?;
+        // Resolve just the visible failures. The diagnostic owns the arguments;
+        // its slots must not become links or measurements on the end record.
+        let mut bind = Bind::default();
+        let sources = rows
+            .iter()
+            .filter(|r| {
+                r["template"] == sprintr_prototype::RESULT_END_TEMPLATE
+                    && r["message"] == "span ended: err"
+            })
+            .map(|r| Ok(bind.text(text(r, "address")?)))
+            .collect::<io::Result<Vec<_>>>()?;
+        if sources.is_empty() {
+            return Ok(());
+        }
+        let mut causes = self.rows(&format!(
+            "SELECT DISTINCT x.source,r.part,r.rid,cast(r.stmt AS VARCHAR) AS stmt,
+                substr(s.template,1,4096) AS template,length(s.template)>4096 AS template_shortened
+             FROM refs x JOIN span_events e ON e.address=x.source AND e.kind='SPAN_END'
+             JOIN records r ON r.address=x.target_record
+             JOIN statements s ON r.guid=s.guid AND s.field=concat('defs.log.statement:',cast(r.stmt AS VARCHAR))
+             WHERE x.field='context.span.outcome.error' AND s.kind='EXCEPTION' AND x.source IN ({})",
+            sources.join(",")
+        ),bind.0).await?;
+        self.format_direct(&mut causes, false).await?;
+        for cause in causes {
+            for row in rows.iter_mut().filter(|r| r["address"] == cause["source"]) {
+                row["message"] = cause["message"].clone();
+                if structured {
+                    row["runs"] = json!([]);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn format_direct(&self, rows: &mut [Value], structured: bool) -> io::Result<()> {
         if !rows.is_empty() {
             let mut bind = Bind::default();
             let mut tests = Vec::new();
@@ -309,7 +349,7 @@ impl Recording {
                     &format!(
                         "SELECT part,rid,key,type,length(textval) AS chars,
                 CASE WHEN length(textval)<={INLINE_TEXT_CHARS} THEN textval END AS txt,
-                cast(intval AS VARCHAR) AS num,CASE WHEN type=5 THEN sprintr_ref(raw) END AS target
+                coalesce(cast(intval AS VARCHAR),cast(doubleval AS VARCHAR)) AS num,CASE WHEN type=5 THEN sprintr_ref(raw) END AS target
                 FROM attrs WHERE ({}) AND starts_with(key,'args.')
                 AND try_cast(substr(key,6) AS BIGINT) BETWEEN 0 AND 31 LIMIT {}",
                         tests.join(" OR "),
@@ -577,7 +617,7 @@ impl Recording {
         })?;
         let mut fields=self.rows(&format!("SELECT key,type,b.name AS binding,b.arg_label,substr(textval,1,16384) AS txt,length(textval)>16384 AS shortened,
             CASE WHEN length(textval)>{INLINE_TEXT_CHARS} THEN length(textval) END AS long_chars,
-            cast(intval AS VARCHAR) AS num, sprintr_json(raw) AS object,
+            coalesce(cast(intval AS VARCHAR),cast(doubleval AS VARCHAR)) AS num, sprintr_json(raw) AS object,
             x.target,x.target_record,coalesce(x.target_name,x.display_name) AS target_name
             FROM attrs LEFT JOIN (SELECT slot,min(name) AS name,min(arg_label) AS arg_label FROM bindings
               WHERE guid=$4 AND field=$5 AND slot IS NOT NULL GROUP BY slot) b ON key=b.slot
@@ -588,7 +628,7 @@ impl Recording {
         let more = fields.len() > PAGE;
         fields.truncate(PAGE);
         for f in &mut fields {
-            if !matches!(f["type"].as_i64(), Some(1 | 2 | 5))
+            if !matches!(f["type"].as_i64(), Some(1 | 2 | 3 | 5))
                 || text(f, "key")?.starts_with("defs.")
             {
                 continue;
@@ -646,7 +686,7 @@ fn render(
                 if runs.is_some() {
                     run = json!({"slot":i,"name":field.name,"format":field.format,
                         "type":a["type"],"chars":a["chars"],"target":a["target"],
-                        "value":if a["type"]==2 { &a["num"] } else { &a["txt"] }});
+                        "value":if a["type"]==2 || a["type"]==3 { &a["num"] } else { &a["txt"] }});
                 }
                 i += 1;
                 match (field.spec, integer(a, "type")?) {
@@ -658,7 +698,7 @@ fn render(
                             out.push_str(text(a, "txt")?);
                         }
                     }
-                    (Spec::String, 2) => out.push_str(text(a, "num")?),
+                    (Spec::String, 2 | 3) => out.push_str(text(a, "num")?),
                     (Spec::String, 5) => out.push_str(text(a, "target")?),
                     (
                         Spec::Hex {

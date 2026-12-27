@@ -78,11 +78,7 @@ pub fn register(ctx: &SessionContext) {
                         }
                     }
                 }
-                if values.next().is_some() {
-                    return Err(DataFusionError::Execution(
-                        "extra span name arguments".into(),
-                    ));
-                }
+                // Trailing slots are event fields, not part of the span name.
                 out.append_value(&text);
             }
             Ok(ColumnarValue::Array(Arc::new(out.finish())))

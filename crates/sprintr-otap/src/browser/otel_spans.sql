@@ -5,6 +5,7 @@ WITH names AS (
   SELECT e.address,
          array_agg(arrow_cast(CASE a.type WHEN 1 THEN a.textval
                    WHEN 2 THEN cast(a.intval AS VARCHAR)
+                   WHEN 3 THEN cast(a.doubleval AS VARCHAR)
                    WHEN 5 THEN sprintr_ref(a.raw) END,'Utf8')
                    ORDER BY cast(substr(a.key, 6) AS BIGINT)) AS args
   FROM span_events e JOIN attrs a ON a.part = e.part AND a.rid = e.rid

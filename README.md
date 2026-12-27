@@ -187,8 +187,9 @@ creation of an error are three different things.
 Use `:s` for `AsRef<str>` and `:x` for `u8`, `u16`, `u32`, or `u64`.
 Hex accepts `#`, zero padding, and a fixed width up to 4096. A bare
 `{}` is for a declared attribute, a reference, or a structured value.
-For ordinary decimal numbers, declare a `u64` field. Signed integers,
-floats, indexed slots, and named overrides are outside the current grammar.
+For ordinary decimal numbers, declare a `u64` field. Signed integers and
+floats use [instruments](#measurements-on-an-event). Indexed slots and
+named overrides are outside the current grammar.
 For an unlabelled expression containing `:` or braces, use a local first.
 Each placeholder evaluates its argument once per occurrence.
 
@@ -226,6 +227,89 @@ Doc comments are required and become recorded descriptions. Canonical
 names are process-wide; dots are part of the name. Equal declarations
 share a name. If declarations conflict, startup warns and gives the later
 one a content-derived suffix. Use the recorded name when querying.
+
+### Measurements on an event
+
+Use `instruments!` to declare a number with a unit and a measurement
+kind. Put the values you want in the sentence before `;`. After `;`,
+list any additional declared fields. Both sides accept attributes and
+measurements, and every expression is evaluated once per slot.
+
+```rust
+use sprintr_prototype::{attributes, info, instruments, span, span_end};
+
+attributes! {
+    /// Output partition
+    partition: u64 = "scan.partition";
+}
+instruments! {
+    /// Rows delivered by this batch
+    output_rows: counter<u64> = "scan.rows", unit = "{row}";
+    /// Bytes read since this scan started
+    bytes_read: counter<u64> = "scan.bytes", unit = "By", temporality = cumulative;
+    /// Change in the number of queued batches
+    queued: up_down_counter<i64> = "scan.queued", unit = "{batch}";
+    /// Current fraction of buffer capacity in use
+    occupancy: gauge<f64> = "scan.occupancy", unit = "1";
+}
+
+let scan = span!("scan partition {}", partition = 3u64);
+scan.in_scope(|| {
+    info!("delivered {} rows", output_rows = 4;
+        queued = -1, occupancy = 0.25, partition = 3u64);
+});
+span_end!(scan, "scan complete"; bytes_read = 1885, output_rows = 0);
+```
+
+The last line records **one** span end with a timestamp, stack, context
+and two measurements. A zero is an observation. An absent field means
+the statement supplied no value. Measurements belong to that event only;
+`with!` cannot make them part of the context.
+
+| Instrument | Value type | Delta (default) | `temporality = cumulative` |
+|---|---|---|---|
+| `counter` | `u64` or `f64` | Nonnegative increment | Running total |
+| `up_down_counter` | `i64` or `f64` | Signed change | Net change since the start |
+| `gauge` | `u64`, `i64` or `f64` | Current reading, no temporality | Not applicable |
+
+Use `temporality = delta` to make the default explicit. The caller supplies
+the value, whether measured inline or sampled from another source. Sprintr
+records the raw numbers together. Readers can build histograms from them
+or compute differences between cumulative readings of the same series.
+Use finite floats and nonnegative counter values. A unit is required;
+use `"1"` for a dimensionless quantity.
+
+The catalog and recording describe each instrument as a `kind: "metric"`
+relation with its numeric type, instrument, unit, description and, for
+counters, temporality. The reader uses the statement's argument bindings
+to find the values even when the sentence contains no placeholders.
+
+### Importing a variable set of measurements
+
+When another library exposes counters at runtime, map the ones you
+recognize to declared instruments. Use `.read(value)` to pair each reading
+with its instrument, then append the iterator as the last field after `;`:
+
+```rust
+let readings = counters.iter().filter_map(|(name, value)| match name.as_str() {
+    "output_rows" => Some(output_rows.read(*value)),
+    "bytes_scanned" => Some(bytes_read.read(*value)),
+    _ => None,
+});
+span_end!(scan, "partition closed"; partition = 3u64, ..readings);
+```
+
+The same `..readings` suffix works with `info!`, `warn!`, `error!` and
+`context!`. Each callsite caches one statement per distinct set of
+instruments. A different input order or value reuses the statement. An
+empty iterator emits just the fixed fields. Combine repeated readings of
+the same instrument before passing them to the bridge; duplicates in the
+iterator reject the event.
+
+The compiled catalog marks these sites with `imports_measurements` and
+lists their fixed arguments. Each recording supplies the exact argument
+bindings for the sets actually observed. Prefer ordinary fields when
+the set is already known at the callsite.
 
 ### When a value has several parts
 
@@ -370,6 +454,18 @@ let handler = span!("server: {:s}", request.method).enter();
 handler.finish(increment(counter))
 ```
 
+Use `span_end!` for a custom closing sentence or to add fields to a
+result-aware close. It consumes the span, entered guard or transferred
+owner exactly once. The result form returns the original `Result`:
+
+```rust
+span_end!(handler, result = increment(counter); queued = -1)
+```
+
+On failure the reader shows the linked diagnostic's message when available.
+Its arguments and measurements stay on the original exception. The end
+record retains its own fields and `span.outcome`.
+
 `finish` records the outcome and gives you back the same `Result`.
 Pass the **whole result**. Writing `increment(counter)?` before `finish`
 would return early on failure and leave the outcome unspecified.
@@ -437,14 +533,15 @@ fn load(name: &str) -> Result<String, Reason> {
 }
 ```
 
-`reason!` owns a template, fields, source location, stack, and snapshot
-of the context. Creating, displaying, or discarding the diagnostic writes
+`reason!` captures the time, template, fields, source location, stack, and
+current context. Creating, displaying, or discarding the diagnostic writes
 no event. `because!` builds one only on `Err` and keeps the original error
 as its cause. Use it to add a fact, such as the path above. If the span
 already says everything you would add, propagate the error directly.
 
-The first report of a `Reason` publishes its cause chain. Further reports
-of the same diagnostic or its clones refer to that occurrence. The
+The first report of a `Reason` publishes its cause chain. Each exception
+keeps its capture time and receives its record address at publication.
+Further reports of the same diagnostic or its clones refer to that occurrence. The
 exception describes **what went wrong**. `SPAN_END` describes **which
 operation failed**. The successful payload stays in the program.
 
@@ -570,6 +667,7 @@ I/O operation can still leave a partial line. [Buffer examples and allocation be
 | Capability | JSON Lines | Direct OTAP logs |
 |---|---|---|
 | Strings and unsigned numbers | Full `u64` | Through `i64::MAX` |
+| Signed and floating-point measurements | `i64`, finite `f64` | Native integer and double |
 | Local handles, nested `StructuredValue`, `:?` arguments | Yes | Use scalar fields and qualified references instead. |
 | Published entities, record links, spans, outcomes, exceptions | Yes | Yes, with supported fields and an execution GUID for exception links. |
 | Typical reader | `sprintr replay` or `sprintr browse` | `sprintr-serve` over closed Parquet |
@@ -586,7 +684,7 @@ The default SDK needs neither an executor nor the Arrow workspace.
 |---|---|---|
 | `sprintr-prototype` | `log-bridge` | `log_bridge::LogBridge::record` for an existing Rust `log` logger |
 | `sprintr-prototype` | `otap` | OTAP encoder, `Sink`, `ConcurrentSink`, and `LogRow` |
-| `sprintr-otap` | `recording` | Parquet tables, partition writer, threaded pipeline, and `recording` example |
+| `sprintr-otap` | `recording` | Embedded DFE Parquet export, threaded pipeline, and `recording` example |
 | `sprintr-otap` | `browser` | `sprintr-serve` and span export |
 | `sprintr-otap` | `send` | The `send` example for a loopback Arrow Logs receiver |
 | Both | `recording-bench` | Producer profiling and [measurement tools](GUIDE.md#direct-otap-producer-baseline) |
@@ -605,13 +703,15 @@ supplies `execution_guid()` to qualify exception links. `start_process()`
 serializes encoding across workers. `start_threaded()` lets workers encode
 independently and submit rows to a shared sink.
 
-For Parquet, create an empty staging directory, call `create_tables`,
-then either send sealed batches to `write_partition` or call `start_pipeline`
-with the directory, GUID, scope, batch row limit, batch byte limit, and
-record byte limit. The pipeline queues up to 4,096 events and one batch's
-payload budget. A full queue stalls producers, including executor threads.
-An oversized event fails immediately. Stop all producers and check `finish()`
-before publishing. See [the recording recipes](GUIDE.md#direct-otap-logs-scalar-prototype).
+For Parquet, create an empty staging directory and call `create_tables`.
+Use `start_pipeline` with the directory, GUID, scope, batch row limit,
+batch byte limit, and record byte limit. For a scoped `Logger`, pass the
+first five arguments to `parquet_sink` and the record byte limit to
+`Logger::new`. Both use the embedded DFE Parquet writer. The queue holds
+up to 4,096 events and one batch's payload budget. A full queue stalls
+producers, including executor threads. An oversized event fails immediately.
+Stop all producers and check `finish()` (scoped logger: `flush()`) before
+publishing. See [the recording recipes](GUIDE.md#direct-otap-logs-scalar-prototype).
 
 ## Reading tools
 

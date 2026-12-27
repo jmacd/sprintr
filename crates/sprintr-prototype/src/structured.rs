@@ -196,6 +196,12 @@ impl<'a> Encoder<'a> {
             Value::Failed(..) => Err(invalid("result attributes require a reporting event")),
             Value::String(s) => serde_json::to_writer(&mut self.buf, s).map_err(json_error),
             Value::Unsigned(n) => serde_json::to_writer(&mut self.buf, &n).map_err(json_error),
+            Value::Signed(n) => serde_json::to_writer(&mut self.buf, &n).map_err(json_error),
+            Value::Double(n) if n.is_finite() => {
+                serde_json::to_writer(&mut self.buf, &n).map_err(json_error)
+            }
+            Value::Double(_) => Err(invalid("non-finite measurement")),
+            Value::InvalidMeasurement(why) => Err(invalid(why)),
             Value::GlobalRecord(role, target) => {
                 if let Some(role) = role {
                     role.check_relation(self.record.record_relation)?;

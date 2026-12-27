@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import {relationships} from "./explorer.js";
+import {number as show,relationships} from "./explorer.js";
 
 // Keep one bounded reading window while stepping between its records.
 let page;
@@ -14,6 +14,10 @@ function shortAddress(address){
 }
 function caption(field){
   return field.target_name || field.entity_key || shortAddress(field.target);
+}
+function metricLabel(declaration){
+  if(declaration?.kind!=="metric")return null;
+  return [declaration.temporality,declaration.instrument,declaration.unit].filter(Boolean).join(" ");
 }
 function typeName(type){
   return type?.entity?`entity<${type.entity}>`:type;
@@ -161,7 +165,6 @@ export async function logCanvas(host,s,{signal,get,el,href,link,ts,duration,pres
       if(numeric.occurrences==="0"){
         panel.append(el("p","No values for this numeric argument in this scope."));
       }else{
-        const show=n=>BigInt(n).toLocaleString();
         panel.append(el("p",`${show(numeric.occurrences)} values in ${show(numeric.records)} records`,"meta"),
           table([["Sum",show(numeric.total)],["Minimum",show(numeric.minimum)],["Maximum",show(numeric.maximum)]]));
       }
@@ -272,7 +275,7 @@ export async function logCanvas(host,s,{signal,get,el,href,link,ts,duration,pres
   window.addEventListener("scroll",hide,{signal});
   window.addEventListener("resize",hide,{signal});
   function fieldDetail(f){
-    return [f.name,f.field??"statement",typeName(f.declaration?.type),f.declaration?.desc,
+    return [f.name,f.field??"statement",typeName(f.declaration?.type),metricLabel(f.declaration),f.declaration?.desc,
       f.target??f.label,f.target&&!f.origin?"Unresolved reference":null].filter(Boolean).join("\n");
   }
   function reference(r,f){
@@ -291,9 +294,9 @@ export async function logCanvas(host,s,{signal,get,el,href,link,ts,duration,pres
       const value=run.target?reference(r,field):link(run.text,s,field?explore(r,field):inspectRow(r));
       if(!run.target)value.className="lc-arg";
       if(r.marked_fields?.includes(field?.field))value.classList.add("lc-mark");
-      const type=run.type===2?"u64":run.type===1?"string":typeName(field?.declaration?.type)??(field?.entity_key?"entity":"record");
+      const type=typeName(field?.declaration?.type)??(run.type===2?"u64":run.type===3?"f64":run.type===1?"string":field?.entity_key?"entity":"record");
       const detail=[run.name||field?.name||`args.${run.slot}`,`${type} · argument ${run.slot}${run.format?` · :${run.format}`:""}`,
-        field?.declaration?.desc,run.type===1 && run.value!=null?JSON.stringify(run.value):run.value??run.target??`${run.chars} characters · Open record details for a preview`,
+        metricLabel(field?.declaration),field?.declaration?.desc,run.type===1 && run.value!=null?JSON.stringify(run.value):run.value??run.target??`${run.chars} characters · Open record details for a preview`,
         run.shortened?"Shortened for display":null].filter(Boolean).join("\n");
       line.append(inspect(value,detail,active));
     }
@@ -304,7 +307,7 @@ export async function logCanvas(host,s,{signal,get,el,href,link,ts,duration,pres
     if(data.sources.length>1 && s.get("group")!=="source")line.append(el("strong",r.source_name));
     if(relative)line.append(el("span",`${time(r.clock_ns)} elapsed`));
     for(const f of r.fields){
-      if(f.field?.startsWith("args."))continue;
+      if(f.field?.startsWith("args.") && r.runs.some(run=>run.slot!=null && f.field===`args.${run.slot}`))continue;
       const item=el("span",f.name==="log.level"?"":`${f.name} = `);
       item.append(f.target?reference(r,f):link(f.label+(f.shortened?"…":""),s,explore(r,f)));
       inspect(item,fieldDetail(f),active);
@@ -426,6 +429,7 @@ export async function logCanvas(host,s,{signal,get,el,href,link,ts,duration,pres
       const menu=el("div",undefined,"lc-actions");
       panel.append(el("h3",field.name),el("strong",field.target?caption(field):field.label+(field.shortened?"…":"")));
       if(field.declaration?.desc)panel.append(el("p",field.declaration.desc,"meta"));
+      if(metricLabel(field.declaration))panel.append(el("p",metricLabel(field.declaration),"meta"));
       if(field.target){
         entityActions(menu,field.target,field.slot_owner?null:field.name);
         if(field.origin)menu.append(link("Open definition",s,{...choose(field.origin),panel:"record"}));
@@ -435,7 +439,7 @@ export async function logCanvas(host,s,{signal,get,el,href,link,ts,duration,pres
           {attr:field.name,slot:null,slot_label:null};
         menu.append(shelfAction("Where","Filter this value",{...close,...predicateChange,...filter,val:field.value}),
           link("Frequency of values",s,{...frequency,...predicateChange,...filter,facet:"value",val:null}));
-        if(!field.slot_owner && field.declaration?.type==="u64" && field.field?.startsWith("args.")){
+        if(!field.slot_owner && ["u64","i64","f64"].includes(field.declaration?.type) && field.field?.startsWith("args.")){
           const lane=r.positions?.length===1?r.positions[0].lane:null;
           menu.append(shelfAction("Measure","Totals by group",{view:"table",metric:field.name}));
           menu.append(link(`Measure in ${lane?"this lane":"visible records"}`,s,

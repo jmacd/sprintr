@@ -2,8 +2,8 @@
 
 use super::*;
 use sprintr_otap::{
-    BatchSink, Logger,
-    recording::{create_tables, write_partition},
+    Logger,
+    recording::{create_tables, parquet_sink},
 };
 use sprintr_prototype::{
     Context, GlobalEntityRef, attributes, context, entities, info,
@@ -39,6 +39,10 @@ struct Clock<S> {
 }
 
 impl<S: Sink> Sink for Clock<S> {
+    fn execution_guid(&self) -> Option<NonZeroU128> {
+        self.sink.execution_guid()
+    }
+
     fn accept(&mut self, mut row: LogRow<'_>) -> io::Result<()> {
         row.timestamp_ns = self.now;
         self.sink.accept(row)?;
@@ -55,12 +59,12 @@ async fn recording<T>(step: i64, write: impl FnOnce() -> T) -> (tempfile::TempDi
     let dir = tempfile::tempdir().unwrap();
     create_tables(dir.path()).unwrap();
     let budget = (1usize << 20).try_into().unwrap();
-    let sink = BatchSink::new(
+    let sink = parquet_sink(
+        dir.path(),
         GUID,
         "canvas".into(),
         128u16.try_into().unwrap(),
         budget,
-        |batch| write_partition(dir.path(), batch),
     )
     .unwrap();
     let mut logger = Logger::new(
@@ -746,6 +750,44 @@ async fn relationship_examples_require_a_shared_record_in_the_selection() {
 }
 
 #[tokio::test]
+async fn wide_end_keeps_measures_queryable_and_renders_the_linked_failure() {
+    use sprintr_prototype::{instruments, reason, span_end};
+    instruments! {
+        /// Change in outstanding requests
+        outstanding: up_down_counter<i64> = "canvas.outstanding", unit = "{request}";
+        /// Current temperature
+        temperature: gauge<f64> = "canvas.temperature", unit = "Cel";
+    }
+    let (_dir, db, ()) = recording(1_000, || {
+        let scan = span!("scan"; bytes = 42u64);
+        let failure = reason!("read failed at {}", bytes = 17u64);
+        let readings = [outstanding.read(-1), temperature.read(0.25)];
+        span_end!(scan, result = Err::<(), _>(failure); ..readings).unwrap_err();
+    })
+    .await;
+    let window = |params| db.canvas_window(serde_json::from_value(params).unwrap());
+    let page = window(json!({"attr":"canvas.outstanding","val":"i:-1"}))
+        .await
+        .unwrap();
+    let [end] = page["rows"].as_array().unwrap().as_slice() else {
+        panic!("expected one end")
+    };
+    assert_eq!(end["message"], "read failed at 17");
+    assert_eq!(end["span_name"], "scan");
+    let fields = end["fields"].as_array().unwrap();
+    let value = fields
+        .iter()
+        .find(|f| f["name"] == "canvas.temperature")
+        .unwrap();
+    assert_eq!(value["declaration"]["kind"], "metric");
+    assert_eq!(value["declaration"]["unit"], "Cel");
+    let summary = window(json!({"attr":"canvas.temperature","val":"f:0.25","summary":true,"measure":"canvas.temperature"}))
+        .await
+        .unwrap();
+    assert_eq!(summary["summary"]["numeric"]["total"], "0.25");
+}
+
+#[tokio::test]
 async fn numeric_summary_keeps_integer_precision_and_excludes_unbound_slots() {
     let (_dir, db, ()) = recording(1_000, || {
         let max = i64::MAX as u64;
@@ -775,12 +817,12 @@ fn comparison_input(
     let dir = tempfile::tempdir().unwrap();
     create_tables(dir.path()).unwrap();
     let budget = (1usize << 20).try_into().unwrap();
-    let sink = BatchSink::new(
+    let sink = parquet_sink(
+        dir.path(),
         guid,
         name.into(),
         64u16.try_into().unwrap(),
         budget,
-        |batch| write_partition(dir.path(), batch),
     )
     .unwrap();
     let mut logger = Logger::new(

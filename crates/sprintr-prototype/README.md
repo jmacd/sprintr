@@ -678,11 +678,13 @@ fn start(name: &str) -> Result<String, Reason> {
 }
 ```
 
-`reason!` owns the typed fields, source location, stack and current context.
+`reason!` captures the time, typed fields, source location, stack and current context.
 `because!` builds the same kind of diagnostic only on `Err`, retaining the
 original error as its source. `Reason` is `Send + Sync` and works with `?`
 in functions returning `anyhow::Result`. Handling or displaying it emits
 nothing. The first report publishes the cause chain, then the event.
+Each `Reason` keeps its capture time in JSON Lines `ts` and OTAP
+`time_unix_nano`, even if the reporting thread has already closed the span.
 Later reports of that `Reason`, including its clones, reuse the occurrence.
 
 `result` borrows the result and records `ok` or `err` without inspecting the
@@ -823,6 +825,57 @@ no scoping meaning, and equal declarations in different crates share a name.
 sprintr's own relations (`log.statement`, `log.level`, `process.pid`,
 `telemetry.sdk.*`) are declared the same way in `sprintr_prototype::schema`;
 only `log.relation`, the relation of relations, is built into the wire format.
+
+### Event measurements
+
+```rust
+use sprintr_prototype::{instruments, info, span, span_end};
+
+instruments! {
+    /// Output rows in this batch
+    rows: counter<u64> = "scan.rows", unit = "{row}";
+    /// Bytes read since the start of the scan
+    bytes: counter<u64> = "scan.bytes", unit = "By", temporality = cumulative;
+    /// Change in outstanding reads
+    pending: up_down_counter<i64> = "scan.pending", unit = "{read}";
+    /// Current CPU utilization
+    cpu: gauge<f64> = "scan.cpu", unit = "1";
+}
+# sprintr_prototype::start()?;
+let scan = span!("scan").enter();
+info!("read {} rows", rows = 12; cpu = 0.75);
+span_end!(scan, "finished"; bytes = 512, pending = -1);
+# Ok::<(), std::io::Error>(())
+```
+
+After `;`, each `name = value` supplies an additional typed slot without a
+placeholder. These slots work on event statements including `reason!` and
+span starts and ends. Instruments are event-local; they have no `.context()`
+or `.bind()` operation. Both counter kinds accept `temporality = delta`
+(the default) or `temporality = cumulative`. Counters use `u64` or a finite
+nonnegative `f64`, up/down counters use `i64` or finite `f64`, and gauges
+accept any of those numeric types without temporality. Aggregation is a
+reader decision. `span_end!(owner, result = work(); rows = n)` returns
+the result unchanged, and links the diagnostic on failure.
+
+To bridge a source with a runtime selection of counters, map each counter
+to a declared instrument with `instrument.read(value)` and pass the
+iterator as the last unprinted field. For example:
+
+```rust
+use sprintr_prototype::{info, instruments};
+instruments! {
+    /// Bytes read since opening the file
+    bytes: counter<u64> = "file.bytes", unit = "By", temporality = cumulative;
+}
+fn snapshot(total: Option<u64>) {
+    info!("file statistics"; ..total.map(|n| bytes.read(n)));
+}
+```
+
+The bridge reuses the same statement for the same set of instruments
+at this callsite. Each instrument may occur once in the imported set.
+`None` here omits the field; `Some(0)` records a zero.
 
 ### Globally and locally named entities
 
@@ -1199,7 +1252,7 @@ contention, and retained-memory policies still need production evaluation.
   expressions; attributed labels use canonical names. All placeholders consume
   `args` in occurrence order, not by name lookup.
 
-Bare `{name}` string capture in a log statement, signed integers, floats, named argument
+Bare `{name}` string capture in a log statement, untyped signed integers and floats, named argument
 overrides, and indexed placeholders are deliberately unsupported. Bind explicit
 expressions containing braces or colons to local variables first, so their
 stored labels cannot be mistaken for placeholder syntax. Invalid source formats,

@@ -66,11 +66,75 @@ fn read_table(root: &Path, name: &str) -> (std::ffi::OsString, RecordBatch) {
     assert!(files.next().is_none(), "expected one {name} file");
     let mut reader = ParquetRecordBatchReaderBuilder::try_new(fs::File::open(file.path()).unwrap())
         .unwrap()
+        .with_batch_size(4096)
         .build()
         .unwrap();
     let rows = reader.next().unwrap().unwrap();
     assert!(reader.next().is_none());
     (part.file_name(), rows)
+}
+
+/// Individual OTAP batches use byte-sized key indices. The Parquet reader
+/// must be able to read more than 256 distinct keys in one batch.
+#[test]
+fn attribute_keys_outgrow_each_otap_dictionary() {
+    sprintr_prototype::entities! {
+        /// A separate definition key per publication
+        #[anonymous]
+        item = "test.item";
+    }
+    let root = tempfile::tempdir().unwrap();
+    let guid = NonZeroU128::MIN;
+    let sink = parquet_sink_with(
+        root.path(),
+        guid,
+        "test".into(),
+        100.try_into().unwrap(),
+        LIMIT,
+        |logs| {
+            let keys = logs.get(Payload::LogAttrs).unwrap().column_by_name("key").unwrap();
+            assert!(matches!(keys.data_type(), DataType::Dictionary(index, _) if **index == DataType::UInt8));
+            Ok(())
+        },
+    )
+    .unwrap();
+    let mut logger = Logger::new(sink, LIMIT);
+    logger.start().unwrap();
+    let expected = logger.with_default(|| {
+        (0..300)
+            .map(|_| {
+                let published = item.publish(guid, serde_json::json!({})).unwrap();
+                format!("defs.{}", published.key)
+            })
+            .collect::<Vec<_>>()
+    });
+    logger.flush().unwrap();
+
+    let (_, attrs) = read_table(root.path(), "log_attrs");
+    let keys = attrs.column_by_name("key").unwrap().as_string::<i32>();
+    let actual: Vec<_> = keys
+        .iter()
+        .flatten()
+        .filter(|key| key.starts_with("defs.test.item:"))
+        .collect();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn observer_error_reaches_the_recording_owner() {
+    let root = tempfile::tempdir().unwrap();
+    let sink = parquet_sink_with(
+        root.path(),
+        NonZeroU128::MIN,
+        "test".into(),
+        100.try_into().unwrap(),
+        LIMIT,
+        |_| Err(io::Error::other("wire write failed")),
+    )
+    .unwrap();
+    let mut logger = Logger::new(sink, LIMIT);
+    logger.start().unwrap();
+    assert_eq!(logger.flush().unwrap_err().to_string(), "wire write failed");
 }
 
 /// Scenario: The worker order reverses across batches and shutdown drains a partial tail.
@@ -79,15 +143,15 @@ fn read_table(root: &Path, name: &str) -> (std::ffi::OsString, RecordBatch) {
 #[test]
 fn mixed_threads_round_trip_through_one_partition() {
     let root = tempfile::tempdir().unwrap();
-    let store = LocalFileSystem::new_with_prefix(root.path()).unwrap();
-    let batch = Batch::new(
+    let sink = parquet_sink(
+        root.path(),
         NonZeroU128::MIN,
         "test".into(),
         3.try_into().unwrap(),
         LIMIT,
     )
     .unwrap();
-    let mut logger = Logger::new(Queue::start(batch, store).unwrap(), LIMIT);
+    let mut logger = Logger::new(sink, LIMIT);
     logger.start().unwrap();
     let emit = |n| {
         let value = format!("event-{n}");

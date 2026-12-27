@@ -237,6 +237,7 @@ and opens the individual occurrences. No global logger is installed by the SDK.
 
 The existing logging macros can write directly into the four OTAP **logs**
 tables. The writer accepts strings, unsigned integers (through `i64::MAX`),
+signed and floating-point [measurements](README.md#measurements-on-an-event),
 qualified record addresses and declared references to published entities.
 It captures the native call stack and publishes statement and schema
 definitions on first accepted use. `span!` starts and ends are log records;
@@ -290,9 +291,14 @@ of installing a scoped logger on each worker. The threads share one OTAP
 output and its first-use definitions. Instrument spawned futures with
 `future.instrument(span)` to carry their span identity and entity bindings; selecting
 an output does not select a parent span. After joining the workers, call the
-returned handle's `finish()` to flush and report rejected records. For local
-Parquet output, the `recording` feature exposes `recording::create_tables` and
-`recording::write_partition`; publish the staging directory after `finish()`.
+returned handle's `finish()` to flush and report rejected records.
+
+For local Parquet output, enable `recording` and call `recording::create_tables`
+on an empty staging directory. For a scoped logger, pass `recording::parquet_sink`
+to `Logger::new`. Its first `flush()` drains the worker and closes the files.
+Publish the directory only if that call succeeds. `recording::parquet_sink_with`
+also calls an observer on each sealed OTAP batch before export. An observer
+error stops the worker and is returned by `flush()`.
 
 For a single process recording across threads, call `recording::start_pipeline`
 with the staging directory, execution GUID, scope name, batch row and byte
@@ -306,11 +312,14 @@ If the consumer exits, blocked producers wake and the recording reports
 the failure at `finish()`.
 
 One consumer builds native OTAP batches with a scope per emitting thread.
-It seals on row or byte limits, after 200 ms, or at shutdown. The DFE
-Parquet exporter's writer manager appends these batches to four files per
-partition until rotation or close. No batch processor is involved. Stop
-producers and wait for `finish()` before publishing. A write failure or
-30-second drain timeout leaves the recording unpublished by the caller.
+It seals on row or byte limits, after 200 ms, or at shutdown. Both recording
+paths use the DFE Parquet exporter's `WriterManager` in process. It appends
+batches to the four tables in one partition until file rotation or close.
+Sprintr expands batch-local Arrow dictionaries to their value types for
+storage, so the first batch's index width places no limit on later batches.
+Parquet still chooses its own dictionary encoding. Stop producers and wait
+for `finish()` before publishing. A write failure or 30-second drain timeout
+leaves the recording unpublished by the caller.
 
 ### Browse a recording larger than the query memory budget
 
@@ -358,9 +367,10 @@ edit it, or select a value in a log sentence to see which shelves it can
 change. **Display** switches views while keeping the selection.
 
 **From** chooses the recording. **Where** selects matching records; leave
-**Equals** blank for presence, or use `i:42` for an integer and `s:42` for text.
+**Equals** blank for presence, or use `i:42` for an integer, `f:1.5` for a
+float and `s:42` for text.
 **Expand** adds the surrounding traces to the matches. **Group by** arranges
-the result, **Measure** selects an integer argument and **Having** keeps
+the result, **Measure** selects a numeric argument and **Having** keeps
 groups with at least the specified record count. In **Table**, **Order by** sorts groups
 by record count, sum, first appearance or name. Each group counts distinct
 records. Each matching argument slot contributes once to its sum, minimum
@@ -430,11 +440,13 @@ lanes and the full time range in view, including records beyond the reading
 page. Choose a statement to filter to that callsite. A record in two lanes
 counts as one visible record and two placements.
 
-Select a declared integer argument and choose **Measure** to see its sum,
+Select a declared numeric argument and choose **Measure** to see its sum,
 minimum and maximum. For example, measure `watertown.io.bytes_read`
 in an object's lane to total the bytes returned. The panel shows both the
 number of values and the number of records carrying them. Each argument
-slot contributes once, even if its record appears in multiple lanes. Select
+slot contributes once, even if its record appears in multiple lanes. These
+summaries operate on raw values; summing cumulative readings does not
+give the total change. Select
 **All visible lanes** to compare with the total across lanes.
 
 To compare closed recordings, supply a name for each directory instead of
@@ -468,9 +480,10 @@ shutdown. Messages and field previews are bounded; the Parquet files
 retain complete values. This native view handles the direct writer's
 scalar arguments and qualified record and entity references.
 
-**DFE wire path.** The generator uses the pinned DFE exporter's ID and
-schema transforms, starting a fresh `_part_id` per batch. To exercise a
-real native OTAP receiver, generate a small single-batch stream with
+**DFE wire path.** The generator writes Parquet through the same embedded
+exporter as a process recording. `--otap` also saves each original OTAP
+batch, with its own dictionaries, in `wire/`. To exercise a native OTAP
+receiver, generate a small single-batch stream with
 `"$bin/examples/recording" --otap target/wire-demo-0001 2 64 16`.
 Build `df_engine` with `--no-default-features --features otap,parquet,crypto-ring`.
 Run it in a new directory containing `parquet/`, using
@@ -807,6 +820,9 @@ counts, throughput, latency, contention, and retained memory all matter.
 The current allocation assertions do not establish production readiness.
 
 ### Direct OTAP producer baseline
+
+In GitHub Actions, select **OTAP producer baseline** and **Run workflow**
+to collect the benchmarks. Pushes run the correctness checks only.
 
 On a performance host with `tools/otel-arrow` initialized, run the two
 optimized binaries separately so the allocation counter stays out of timing:

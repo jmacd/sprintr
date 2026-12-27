@@ -30,6 +30,7 @@ pub struct CatalogSite {
     pub location: &'static Location<'static>,
     pub source_format: &'static str,
     pub cause: bool,
+    pub bridge: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,6 +80,9 @@ pub struct Descriptor {
     pub attrs: BTreeMap<String, String>,
     pub arguments: Vec<Slot>,
     pub has_cause: bool,
+    /// The listed slots are the fixed prefix; recordings supply the measured suffix.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub imports_measurements: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,6 +107,7 @@ pub struct Slot {
 #[serde(rename_all = "snake_case")]
 pub enum SlotCapture {
     Attribute,
+    Unprinted,
     String,
     Unsigned,
     DebugText,
@@ -272,6 +277,21 @@ impl CatalogSite {
         if recorded.next().is_some() {
             return Err(io::Error::other("extra recorded placeholder"));
         }
+        for (&slot, name) in bindings.range(arguments.len()..) {
+            if slot != arguments.len() {
+                return Err(io::Error::other("missing unprinted argument binding"));
+            }
+            let relation = relations
+                .get(name)
+                .ok_or_else(|| io::Error::other(format!("unknown field {name}")))?;
+            arguments.push(Slot {
+                label: format!("@{name}"),
+                attribute: Some(name.clone()),
+                capture: SlotCapture::Unprinted,
+                wire_type: Some(relation.definition.value_type.clone()),
+                specifier: String::new(),
+            });
+        }
         Ok(Site {
             source,
             descriptor: Descriptor {
@@ -281,6 +301,7 @@ impl CatalogSite {
                 attrs,
                 arguments,
                 has_cause: self.cause,
+                imports_measurements: self.bridge,
             },
         })
     }

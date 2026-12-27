@@ -51,6 +51,8 @@ pub fn otap_arg_key(slot: usize) -> String {
 }
 pub const SOURCE: &str = "log.source";
 pub const STACK: &str = "log.stack";
+/// The default result end uses the linked exception body when available.
+pub const RESULT_END_TEMPLATE: &str = "span ended: {@span.outcome}";
 /// A record `refs` key with this relation names a literal argument object.
 pub const STRUCT_NAME: &str = "struct.name";
 /// A named definition describing how to render a positional structured argument.
@@ -71,6 +73,22 @@ pub struct NamedEntity {
 pub enum RelationKind {
     Attribute,
     Entity,
+    Metric,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstrumentKind {
+    Counter,
+    UpDownCounter,
+    Gauge,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Temporality {
+    Delta,
+    Cumulative,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,6 +98,8 @@ pub enum RelationType {
     #[serde(rename = "[string]")]
     StringArray,
     U64,
+    I64,
+    F64,
     #[serde(rename = "[u64]")]
     U64Array,
     Object,
@@ -94,6 +114,24 @@ pub struct RelationDefinition {
     #[serde(rename = "type")]
     pub value_type: RelationType,
     pub desc: String,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub instrument: Option<InstrumentKind>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub unit: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub temporality: Option<Temporality>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub anonymous: bool,
     /// Only explicit metadata establishes the scope of a named entity.
@@ -128,7 +166,37 @@ impl RelationDefinition {
     /// Attributes label values; an entity-valued attribute declares its target relation.
     pub fn validate(&self, name: &str) -> Result<(), FormatError> {
         validate_relation_name(name)?;
+        if self.kind != RelationKind::Metric
+            && (self.instrument.is_some() || self.unit.is_some() || self.temporality.is_some())
+        {
+            return Err(FormatError(format!(
+                "unexpected metric metadata for {name:?}"
+            )));
+        }
         let supported = match self.kind {
+            RelationKind::Metric => {
+                !self.anonymous
+                    && self
+                        .unit
+                        .as_deref()
+                        .is_some_and(|u| !u.is_empty() && u.is_ascii() && u.len() <= 63)
+                    && matches!(
+                        (self.instrument, self.temporality, &self.value_type),
+                        (
+                            Some(InstrumentKind::Counter),
+                            Some(_),
+                            RelationType::U64 | RelationType::F64
+                        ) | (
+                            Some(InstrumentKind::UpDownCounter),
+                            Some(_),
+                            RelationType::I64 | RelationType::F64
+                        ) | (
+                            Some(InstrumentKind::Gauge),
+                            None,
+                            RelationType::U64 | RelationType::I64 | RelationType::F64
+                        )
+                    )
+            }
             RelationKind::Attribute => {
                 !self.anonymous
                     && matches!(
@@ -605,14 +673,16 @@ struct Binding {
     name: String,
     argument: usize,
     value_type: RelationType,
+    instrument: Option<InstrumentKind>,
 }
 
 struct CompiledStatement {
     template: StatementTemplate,
     parts: Vec<Part>,
     bindings: Vec<Binding>,
-    /// Placeholders without a specifier that render unsigned attributes in decimal.
+    /// Placeholders that render a declared number in decimal.
     decimal: Vec<bool>,
+    arity: usize,
 }
 
 impl CompiledStatement {
@@ -643,6 +713,7 @@ impl CompiledStatement {
             .collect();
         let mut bindings = Vec::new();
         let mut decimal = vec![false; fields.len()];
+        let mut arity = fields.len();
         for reference in &template.refs {
             if reference.len() != 1 {
                 return Err(FormatError(
@@ -652,18 +723,20 @@ impl CompiledStatement {
             let (name, binding) = reference.iter().next().expect("one binding");
             let definition =
                 relation(name).ok_or_else(|| FormatError(format!("unknown relation {name:?}")))?;
-            if definition.kind != RelationKind::Attribute {
+            if definition.kind == RelationKind::Entity {
                 return Err(FormatError(format!("{name:?} is not an attribute")));
             }
-            let Some(field) = fields.get(binding.argument) else {
-                return Err(FormatError(
-                    "argument binding is outside the statement's placeholders".into(),
-                ));
-            };
-            match (&definition.value_type, field.spec) {
-                (RelationType::String | RelationType::Entity(_), Spec::String) => {}
-                (RelationType::U64, Spec::String) => decimal[binding.argument] = true,
-                (RelationType::U64, Spec::Hex { .. }) => {}
+            // Unprinted fields follow the placeholders, with one binding per slot.
+            match (
+                &definition.value_type,
+                fields.get(binding.argument).map(|f| f.spec),
+            ) {
+                (_, None) if binding.argument == arity => arity += 1,
+                (RelationType::String | RelationType::Entity(_), Some(Spec::String)) => {}
+                (RelationType::U64 | RelationType::I64 | RelationType::F64, Some(Spec::String)) => {
+                    decimal[binding.argument] = true
+                }
+                (RelationType::U64, Some(Spec::Hex { .. })) => {}
                 _ => {
                     return Err(FormatError(format!(
                         "placeholder format does not match attribute {name:?}"
@@ -674,6 +747,7 @@ impl CompiledStatement {
                 name: name.clone(),
                 argument: binding.argument,
                 value_type: definition.value_type.clone(),
+                instrument: definition.instrument,
             });
         }
         for (index, field) in fields.iter().enumerate() {
@@ -692,6 +766,7 @@ impl CompiledStatement {
             parts,
             bindings,
             decimal,
+            arity,
         })
     }
 
@@ -701,15 +776,20 @@ impl CompiledStatement {
         record: &mut RecordArgs<'_>,
     ) -> Result<(String, std::ops::Range<usize>), FormatError> {
         let args = record.args();
-        if self.decimal.len() != args.len() {
+        if self.arity != args.len() {
             return Err(FormatError(format!(
-                "format has {} placeholders but record has {} arguments",
+                "format has {} placeholders and {} unprinted fields but record has {} arguments",
                 self.decimal.len(),
+                self.arity - self.decimal.len(),
                 args.len()
             )));
         }
         for binding in &self.bindings {
-            args[binding.argument].check_attribute(&binding.name, &binding.value_type)?;
+            args[binding.argument].check_attribute(
+                &binding.name,
+                &binding.value_type,
+                binding.instrument,
+            )?;
         }
         let timestamp = message.timestamp;
         let instant = UNIX_EPOCH
@@ -993,6 +1073,7 @@ impl Renderer {
                 || self.encoders.contains_key(key)
         };
         let mut context_exceptions = Vec::new();
+        let mut outcome_error = None;
         for (role, value) in &message.context {
             let Some(RelationDefinition {
                 kind: RelationKind::Attribute,
@@ -1006,7 +1087,11 @@ impl Renderer {
             };
             let external = value.external()?;
             if expected == EXCEPTION && value.entity.starts_with("log.thread:") {
-                context_exceptions.push(ExceptionTarget::parse(&value.entity)?);
+                let target = ExceptionTarget::parse(&value.entity)?;
+                if role == "span.outcome.error" {
+                    outcome_error = Some(target);
+                }
+                context_exceptions.push(target);
                 continue;
             }
             let key = external
@@ -1080,7 +1165,14 @@ impl Renderer {
         let kind = statement.template.attrs.get("log.kind").map(String::as_str);
         let span_event = span::SpanEvent::from_record(kind, address, arguments.span_links)?;
         self.spans.validate(span_event, address, &self.history)?;
-        let (output, body) = statement.render(message, &mut arguments)?;
+        let (mut output, mut body) = statement.render(message, &mut arguments)?;
+        if kind == Some("SPAN_END")
+            && statement.template.msg == RESULT_END_TEMPLATE
+            && let Some(diagnostic) = outcome_error.and_then(|t| self.exceptions.body(t))
+        {
+            output.replace_range(body.clone(), diagnostic);
+            body.end = body.start + diagnostic.len();
+        }
         let exception = exception::Occurrence::read(
             kind,
             statement,

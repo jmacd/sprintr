@@ -94,6 +94,25 @@ impl Selection {
 }
 
 impl Recording {
+    // Keep integer sums exact even when other measurements in the recording
+    // use floating-point values.
+    async fn measurement_type(&self, name: &str) -> io::Result<&'static str> {
+        let rows = self
+            .rows(
+                "SELECT declaration FROM declarations WHERE name=$1 LIMIT 1",
+                vec![name.to_owned().into()],
+            )
+            .await?;
+        if let Some(row) = rows.first() {
+            let declaration: sprintr_prototype::RelationDefinition =
+                serde_json::from_str(super::text(row, "declaration")?)?;
+            if declaration.value_type == sprintr_prototype::RelationType::F64 {
+                return Ok("DOUBLE");
+            }
+        }
+        Ok("DECIMAL(38,0)")
+    }
+
     async fn selection_scope(&self, q: &Selection, b: &mut Bind) -> io::Result<String> {
         let mut scope = q.canvas_scope_filter(b)?;
         if let Some(inputs) = &q.inputs {

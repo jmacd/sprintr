@@ -48,15 +48,12 @@ impl Header {
 }
 
 fn fields<'a>(row: &LogRow<'a>) -> impl Iterator<Item = (&'a str, Scalar<'a>)> + use<'a> {
-    row.args
-        .iter()
-        .map(|(key, value)| (key as &'a str, value))
-        .chain(
-            row.defs
-                .iter()
-                .chain(row.context.iter())
-                .map(|(k, v)| (k, Scalar::Kvlist(v))),
-        )
+    row.args.iter().chain(
+        row.defs
+            .iter()
+            .chain(row.context.iter())
+            .map(|(k, v)| (k, Scalar::Kvlist(v))),
+    )
 }
 
 struct Columns {
@@ -89,7 +86,8 @@ impl Columns {
         let id = self.rows;
         self.logs.append_id(Some(id));
         self.logs.append_time_unix_nano(row.timestamp_ns);
-        self.logs.append_observed_time_unix_nano(row.timestamp_ns);
+        // The DFE builder requires this column. OTLP zero leaves it unset for collectors.
+        self.logs.append_observed_time_unix_nano(0);
         // The builder's only error is a length mismatch. These fixed arrays
         // come from the SDK's nonzero u128/u64 identifiers.
         self.logs
@@ -137,6 +135,7 @@ impl Columns {
             match value {
                 Scalar::String(s) => self.attrs.any_values_builder.append_str(s.as_bytes()),
                 Scalar::Int(i) => self.attrs.any_values_builder.append_int(i),
+                Scalar::Double(n) => self.attrs.any_values_builder.append_double(n),
                 Scalar::Kvlist(map) => self.attrs.any_values_builder.append_map(map),
             }
         }
@@ -279,7 +278,7 @@ mod tests {
         proto::opentelemetry::{common::v1::any_value::Value, logs::v1::LogsData},
     };
     use prost::Message as _;
-    use sprintr_prototype::{Context, GlobalRecordRef, attributes, context, span};
+    use sprintr_prototype::{Context, GlobalRecordRef, attributes, context, reason, span};
 
     attributes! {
         /// Previous record in this example
@@ -292,6 +291,41 @@ mod tests {
 
     fn emit(n: u64) -> Context {
         context!("accepted {n:x}")
+    }
+
+    #[test]
+    fn deferred_exception_keeps_event_time_and_leaves_observation_unset() {
+        let mut proto = ProtoBuffer::default();
+        let budget = 65536usize.try_into().unwrap();
+        let sink = BatchSink::new(
+            NonZeroU128::MIN,
+            "test".into(),
+            16.try_into().unwrap(),
+            budget,
+            |logs| {
+                LogsProtoBytesEncoder::new()
+                    .encode(&mut logs.clone().into(), &mut proto)
+                    .map_err(io::Error::other)
+            },
+        )
+        .unwrap();
+        let mut logger = Logger::new(sink, budget);
+        logger.start().unwrap();
+        logger.with_default(|| {
+            let failure = span!("lookup").in_scope(|| reason!("missing"));
+            context!("report {failure}").origin().unwrap();
+        });
+        logger.flush().unwrap();
+        drop(logger);
+
+        let data = LogsData::decode(proto.as_ref()).unwrap();
+        let rows = &data.resource_logs[0].scope_logs[0].log_records;
+        let [_, start, end, failure, report] = rows.as_slice() else {
+            panic!("expected a span followed by the exception and its report");
+        };
+        assert!((start.time_unix_nano..=end.time_unix_nano).contains(&failure.time_unix_nano));
+        assert!(report.time_unix_nano >= end.time_unix_nano);
+        assert!(rows.iter().all(|row| row.observed_time_unix_nano == 0));
     }
 
     /// Scenario: startup, a span and its references each occupy their own batch.
