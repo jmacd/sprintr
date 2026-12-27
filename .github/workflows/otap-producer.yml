@@ -57,6 +57,7 @@ jobs:
       - name: Check published references and record budgets
         run: cargo test --locked -p sprintr-prototype --features otap --lib --test attributes --test entities --test exceptions --test spans --test stack_limit --test process_otap --test threaded_otap --example rpc_lock
       - name: Record the producer baseline
+        if: github.event_name == 'workflow_dispatch'
         shell: bash
         run: |
           {

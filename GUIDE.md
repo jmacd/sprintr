@@ -821,6 +821,9 @@ The current allocation assertions do not establish production readiness.
 
 ### Direct OTAP producer baseline
 
+In GitHub Actions, select **OTAP producer baseline** and **Run workflow**
+to collect the benchmarks. Pushes run the correctness checks only.
+
 On a performance host with `tools/otel-arrow` initialized, run the two
 optimized binaries separately so the allocation counter stays out of timing:
 
