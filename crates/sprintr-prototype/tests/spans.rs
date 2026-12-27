@@ -13,6 +13,55 @@ attributes! {
 }
 
 #[test]
+fn custom_ends_consume_the_owner_and_keep_measurements_off_the_diagnostic() {
+    use sprintr_prototype::{instruments, span_end};
+    instruments! {
+        /// Output rows for this partition
+        rows: counter<u64> = "work.rows", unit = "{row}";
+    }
+    let mut logger = common::started_logger();
+    logger.with_default(|| {
+        let owner = span!("read"; partition = 3u64).into_owner();
+        span_end!(owner, "returned {} rows", rows = 8; partition = 3u64);
+        let guard = span!("write").enter();
+        let failure = reason!("failed on {}", partition = 4u64; rows = 3);
+        let result = span_end!(guard, result = Err::<(), _>(failure.clone()); rows = 0);
+        assert_eq!(result.unwrap_err().reference(), failure.reference());
+        assert!(!Context::has_current_span());
+        let read = span!("second read");
+        let result = span_end!(read, result = Ok::<_, Reason>(42); rows = 9);
+        assert_eq!(result.unwrap(), 42);
+    });
+    let events = common::lines(&logger.into_inner());
+    let mut reader = Renderer::default();
+    let bodies: Vec<_> = events
+        .iter()
+        .map(|e| reader.render_body(e).unwrap())
+        .collect();
+    assert_eq!(
+        bodies[1..],
+        [
+            "read",
+            "returned 8 rows",
+            "write",
+            "failed on 4",
+            "failed on 4",
+            "second read",
+            "span ended: ok",
+        ]
+    );
+    assert_eq!(
+        events[5].args,
+        [Argument::String("err".into()), Argument::Unsigned(0)]
+    );
+    assert_eq!(
+        events[5].span_links().unwrap(),
+        events[4].span_links().unwrap()
+    );
+    assert!(events[5].context.contains_key("span.outcome.error"));
+}
+
+#[test]
 fn children_and_transferred_owners_use_snapshots_not_a_live_registry() {
     use sprintr_prototype::{Definition, TracePropagation};
     let updated = TracePropagation {
@@ -327,7 +376,7 @@ fn result_futures_report_ready_after_cleanup_and_leave_cancellation_unspecified(
             "read input",
             "cleanup",
             "unavailable",
-            "span ended: err",
+            "unavailable",
             "cancel",
             "cleanup",
             "span ended",

@@ -51,7 +51,8 @@ pub fn argument_fields(
         for (i, slot) in site.descriptor.arguments.iter().enumerate() {
             let ty = match slot.wire_type {
                 Some(RelationType::String) => "string",
-                Some(RelationType::U64) => "int",
+                Some(RelationType::U64 | RelationType::I64) => "int",
+                Some(RelationType::F64) => "double",
                 _ => "any",
             };
             if let Some(known) = types.get_mut(i) {

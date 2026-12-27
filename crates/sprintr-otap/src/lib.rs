@@ -138,6 +138,7 @@ impl Columns {
             match value {
                 Scalar::String(s) => self.attrs.any_values_builder.append_str(s.as_bytes()),
                 Scalar::Int(i) => self.attrs.any_values_builder.append_int(i),
+                Scalar::Double(n) => self.attrs.any_values_builder.append_double(n),
                 Scalar::Kvlist(map) => self.attrs.any_values_builder.append_map(map),
             }
         }

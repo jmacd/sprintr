@@ -139,6 +139,103 @@ fn unsigned_attributes_render_decimal_and_hex() {
     );
 }
 
+#[test]
+fn wide_events_keep_printed_and_unprinted_measurements_in_one_record() {
+    use sprintr_prototype::{
+        instruments,
+        schema::{SlotCapture, catalog},
+    };
+    instruments! {
+        /// Rows produced by one batch
+        produced: counter<u64> = "scan.rows", unit = "{row}";
+        /// Bytes since the scan began
+        scanned: counter<u64> = "scan.bytes", unit = "By", temporality = cumulative;
+        /// Change in pending work
+        change: up_down_counter<i64> = "queue.change", unit = "{item}", temporality = delta;
+        /// Net outstanding work since startup
+        outstanding: up_down_counter<i64> = "queue.net", unit = "{item}", temporality = cumulative;
+        /// Current temperature
+        temperature: gauge<f64> = "sensor.temperature", unit = "Cel";
+    }
+
+    let mut logger = started_logger();
+    let mut reads = 0;
+    logger.with_default(|| {
+        info!("{} rows for {}", produced = 0, account_name = "A";
+            scanned = 120, change = -2, outstanding = 4, retry_count = 1u64,
+            temperature = { reads += 1; -3.25 });
+        info!("next {}", temperature = 4.5);
+        info!("done");
+    });
+    assert_eq!(reads, 1);
+    let encoded = logger.into_inner();
+    let events = records(&encoded);
+    let first = &events[0];
+    assert_eq!(
+        serde_json::to_value(&first.args).unwrap(),
+        serde_json::json!([0, "A", 120, -2, 4, 1, -3.25])
+    );
+    assert_eq!(template(first).refs[6]["sensor.temperature"].argument, 6);
+    assert!(
+        !events[1]
+            .defs
+            .contains_key("log.relation:sensor.temperature")
+    );
+    assert!(events[2].args.is_empty());
+    let mut reader = Renderer::default();
+    let bodies: Vec<_> = lines(&encoded)
+        .iter()
+        .map(|event| reader.render_body(event).unwrap())
+        .collect();
+    assert_eq!(bodies[1..], ["0 rows for A", "next 4.5", "done"]);
+    assert!(replayed(&encoded).contains("queue.change = -2"));
+
+    let catalog = catalog().unwrap();
+    let site = catalog
+        .sites
+        .iter()
+        .find(|s| s.descriptor.source_format == "{} rows for {}")
+        .unwrap();
+    assert_eq!(site.descriptor.arguments[6].capture, SlotCapture::Unprinted);
+    for (name, instrument, temporality) in [
+        ("scan.rows", "counter", Some("delta")),
+        ("scan.bytes", "counter", Some("cumulative")),
+        ("queue.change", "up_down_counter", Some("delta")),
+        ("queue.net", "up_down_counter", Some("cumulative")),
+        ("sensor.temperature", "gauge", None),
+    ] {
+        let def = serde_json::to_value(&first.defs[&format!("log.relation:{name}")]).unwrap();
+        assert_eq!(
+            def,
+            serde_json::to_value(&catalog.relations[name].definition).unwrap()
+        );
+        assert_eq!(def["kind"], "metric");
+        assert_eq!(def["instrument"], instrument);
+        assert_eq!(def["temporality"].as_str(), temporality);
+    }
+}
+
+#[test]
+fn invalid_measurements_reject_the_whole_event_before_first_use() {
+    use sprintr_prototype::{context, instruments};
+    instruments! {
+        /// Time spent in a request
+        elapsed: counter<f64> = "request.elapsed", unit = "s";
+    }
+    let mut logger = started_logger();
+    logger.with_default(|| {
+        for n in [-0.5, f64::NAN, f64::INFINITY, 0.0] {
+            let event = context!("request"; account_name = "Ada", elapsed = n);
+            assert_eq!(event.origin().is_some(), n == 0.0);
+        }
+    });
+    let encoded = logger.into_inner();
+    let events = records(&encoded);
+    assert_eq!(events.len(), 1);
+    assert!(events[0].defs.contains_key("log.relation:request.elapsed"));
+    assert!(replayed(&encoded).contains("request.elapsed = 0.0"));
+}
+
 /// Scenario: an oversized first use is followed by a smaller occurrence of the same statement.
 /// Guarantees: encoding rollback preserves all first-use definitions for the retry.
 #[test]

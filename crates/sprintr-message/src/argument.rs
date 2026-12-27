@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::{RelationType, format::FormatError, reference};
+use crate::{InstrumentKind, RelationType, format::FormatError, reference};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de, ser};
 use std::{collections::BTreeMap, fmt};
 
@@ -11,6 +11,9 @@ use std::{collections::BTreeMap, fmt};
 pub enum Argument {
     String(String),
     Unsigned(u64),
+    /// Negative integers and finite floating-point measurements. Positive
+    /// integers use `Unsigned`; the declaration supplies signedness.
+    Number(serde_json::Number),
     Reference {
         #[serde(rename = "$ref")]
         target: String,
@@ -30,8 +33,22 @@ fn serialize_literal<S: Serializer>(
 }
 
 impl Argument {
-    pub(super) fn check_attribute(&self, name: &str, ty: &RelationType) -> Result<(), FormatError> {
+    pub(super) fn check_attribute(
+        &self,
+        name: &str,
+        ty: &RelationType,
+        instrument: Option<InstrumentKind>,
+    ) -> Result<(), FormatError> {
         match (self, ty) {
+            (Self::Unsigned(n), RelationType::I64) if i64::try_from(*n).is_ok() => Ok(()),
+            (Self::Number(n), RelationType::I64) if n.is_i64() => Ok(()),
+            (Self::Number(n), RelationType::F64)
+                if n.is_f64()
+                    && (instrument != Some(InstrumentKind::Counter)
+                        || n.as_f64().is_some_and(|v| v >= 0.0)) =>
+            {
+                Ok(())
+            }
             (Self::String(_), RelationType::String) | (Self::Unsigned(_), RelationType::U64) => {
                 Ok(())
             }
@@ -77,7 +94,7 @@ impl<'de> Deserialize<'de> for Argument {
             type Value = Argument;
 
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a string, unsigned integer, reference, literal object or array")
+                f.write_str("a string, number, reference, literal object or array")
             }
 
             fn visit_u64<E: de::Error>(self, value: u64) -> Result<Argument, E> {
@@ -85,7 +102,16 @@ impl<'de> Deserialize<'de> for Argument {
             }
 
             fn visit_i64<E: de::Error>(self, value: i64) -> Result<Argument, E> {
-                self.visit_u64(value.try_into().map_err(E::custom)?)
+                match u64::try_from(value) {
+                    Ok(n) => self.visit_u64(n),
+                    Err(_) => Ok(Argument::Number(value.into())),
+                }
+            }
+
+            fn visit_f64<E: de::Error>(self, value: f64) -> Result<Argument, E> {
+                serde_json::Number::from_f64(value)
+                    .map(Argument::Number)
+                    .ok_or_else(|| E::custom("non-finite measurement"))
             }
 
             fn visit_str<E: de::Error>(self, value: &str) -> Result<Argument, E> {

@@ -336,10 +336,6 @@ fn malformed_addresses_and_incompatible_arguments_fail() {
         json!({"$ref":"#/defs/session:9","extra":0}),
         json!({"extra":0,"$ref":"#/defs/session:9"}),
         json!([{"$ref":4}]),
-        json!([-1]),
-        json!({"nested":1.5}),
-        json!(-1),
-        json!(1.5),
         json!(false),
         Value::Null,
     ] {
@@ -366,6 +362,43 @@ fn structured(args: Value, refs: Value) -> Value {
         json!({"kind":"attribute","type":"string","desc":""});
     wire["defs"]["log.relation:count"] = json!({"kind":"attribute","type":"u64","desc":""});
     wire
+}
+
+#[test]
+fn measurement_slots_require_valid_declarations_and_contiguous_bindings() {
+    let mut wire = snapshot();
+    wire["defs"]["log.relation:delta"] = json!({
+        "kind":"metric","type":"i64","desc":"Change in queue depth",
+        "instrument":"up_down_counter","temporality":"delta","unit":"{item}"
+    });
+    wire["defs"]["log.statement:1"]["refs"] = json!([{"delta":{"$arg":1}}]);
+    wire["args"] = json!(["read", -1]);
+    assert!(
+        message(wire.clone())
+            .render()
+            .unwrap()
+            .ends_with("read\ndelta = -1")
+    );
+    for bad in [
+        json!(1.5),
+        json!([-1]),
+        json!({"nested":1.5}),
+        json!(u64::MAX),
+    ] {
+        let mut wrong = wire.clone();
+        wrong["args"][1] = bad;
+        assert!(message(wrong).render().is_err());
+    }
+    for key in ["temporality", "unit", "instrument"] {
+        let mut wrong = wire.clone();
+        wrong["defs"]["log.relation:delta"]
+            .as_object_mut()
+            .unwrap()
+            .remove(key);
+        assert!(message(wrong).render().is_err());
+    }
+    wire["defs"]["log.statement:1"]["refs"][0]["delta"]["$arg"] = json!(2);
+    assert!(message(wire).render().is_err());
 }
 
 fn encoder(msg: &str) -> Value {

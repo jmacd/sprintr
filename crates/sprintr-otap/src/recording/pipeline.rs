@@ -93,6 +93,7 @@ pub fn parquet_sink_with(
 enum Value {
     Text(Range<usize>),
     Int(i64),
+    Double(f64),
     Map(Range<usize>),
 }
 
@@ -123,6 +124,7 @@ impl Buffer {
                     Value::Text(start..self.text.len())
                 }
                 Scalar::Int(n) => Value::Int(n),
+                Scalar::Double(n) => Value::Double(n),
                 Scalar::Kvlist(bytes) => {
                     let start = self.binary.len();
                     self.binary.extend_from_slice(bytes);
@@ -138,6 +140,7 @@ impl Buffer {
             let scalar = match value {
                 Value::Text(range) => Scalar::String(&self.text[range.clone()]),
                 Value::Int(n) => Scalar::Int(*n),
+                Value::Double(n) => Scalar::Double(*n),
                 Value::Map(range) => Scalar::Kvlist(&self.binary[range.clone()]),
             };
             (&self.text[name.clone()], scalar)

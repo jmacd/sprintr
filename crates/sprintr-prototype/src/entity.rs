@@ -441,6 +441,10 @@ impl EntityHandle {
 pub enum BorrowedArgument<'a> {
     String(&'a str),
     Unsigned(u64),
+    Signed(i64),
+    Double(f64),
+    #[doc(hidden)]
+    InvalidMeasurement(&'static str),
     Entity(&'a EntityHandle),
     Span(&'a crate::SpanRef),
     #[doc(hidden)]

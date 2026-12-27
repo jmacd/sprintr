@@ -47,9 +47,10 @@ impl Recording {
         // Aggregate each address before joining it to a group. Two argument
         // slots are two samples, but two roles never double the record count.
         let (join, projection) = if let Some(name) = &q.metric {
+            let ty = self.measurement_type(name).await?;
             sql.push_str(&format!(
-                ", samples AS (SELECT address,cast(substr(value,3) AS DECIMAL(38,0)) AS amount
-                   FROM attribute_values WHERE name={} AND ty=2 AND slot_owner IS NULL
+                ", samples AS (SELECT address,cast(substr(value,3) AS {ty}) AS amount
+                   FROM attribute_values WHERE name={} AND ty IN (2,3) AND slot_owner IS NULL
                      AND starts_with(field,'args.')),
                  measured AS (SELECT address,count(*) AS n,sum(amount) AS amount,
                      min(amount) AS smallest,max(amount) AS largest FROM samples GROUP BY address)",

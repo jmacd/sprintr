@@ -105,8 +105,8 @@ impl<'a> RecordArgs<'a> {
                         return Err(FormatError(format!("duplicate layout at {fragment:?}")));
                     }
                 }
-                (_, None) if def.kind == RelationKind::Attribute => {
-                    arg.check_attribute(name, &def.value_type)?;
+                (_, None) if def.kind != RelationKind::Entity => {
+                    arg.check_attribute(name, &def.value_type, def.instrument)?;
                     record
                         .annotations
                         .entry(path)
@@ -197,10 +197,9 @@ impl<'a> RecordArgs<'a> {
         decimal: bool,
     ) -> Result<(), FormatError> {
         match (field.spec, arg) {
-            (Spec::String, Argument::Unsigned(_)) if !decimal => Err(FormatError(format!(
-                "argument {} must be a string",
-                field.name
-            ))),
+            (Spec::String, Argument::Unsigned(_) | Argument::Number(_)) if !decimal => Err(
+                FormatError(format!("argument {} must be a string", field.name)),
+            ),
             (Spec::String, _) => self.write_value(out, path, arg, false),
             (
                 Spec::Hex {
@@ -237,6 +236,7 @@ impl<'a> RecordArgs<'a> {
             Argument::String(s) if debug => write!(out, "{s:?}").expect("string formatting"),
             Argument::String(s) => out.push_str(s),
             Argument::Unsigned(n) => write!(out, "{n}").expect("string formatting"),
+            Argument::Number(n) => write!(out, "{n}").expect("string formatting"),
             Argument::Reference { target } => match reference::parse(target)? {
                 Target::GlobalRecord(address) => {
                     // This stream alone cannot resolve a peer's observation.

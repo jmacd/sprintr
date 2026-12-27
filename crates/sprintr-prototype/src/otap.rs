@@ -93,6 +93,7 @@ impl<'a> DefinitionAttrs<'a> {
 pub enum Scalar<'a> {
     String(&'a str),
     Int(i64),
+    Double(f64),
     /// One CBOR map for the OTLP AnyValue `kvlist_value` arm.
     Kvlist(&'a [u8]),
 }
@@ -105,6 +106,9 @@ impl<'a> TryFrom<Value<'a>> for Scalar<'a> {
             Value::String(s) => Ok(Self::String(s)),
             Value::Failed(..) => Ok(Self::String("err")),
             Value::Unsigned(v) => signed(v).map(Self::Int),
+            Value::Signed(v) => Ok(Self::Int(v)),
+            Value::Double(v) if v.is_finite() => Ok(Self::Double(v)),
+            Value::InvalidMeasurement(why) => Err(io::Error::new(io::ErrorKind::InvalidInput, why)),
             _ => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "unsupported non-scalar argument in OTAP scalar output",
@@ -187,7 +191,7 @@ impl<'a> ScalarArgs<'a> {
             };
             let size = match scalar {
                 Scalar::String(s) => s.len(),
-                Scalar::Int(_) => size_of::<i64>(),
+                Scalar::Int(_) | Scalar::Double(_) => size_of::<i64>(),
                 Scalar::Kvlist(map) => {
                     remaining = remaining
                         .checked_sub(map.len())

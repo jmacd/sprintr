@@ -143,6 +143,11 @@ pub(super) struct ExceptionIndex {
 }
 
 impl ExceptionIndex {
+    pub fn body(&self, target: ExceptionTarget) -> Option<&str> {
+        let (id, occurrence) = self.by_origin.get(&target.origin?)?;
+        (target.id == *id).then_some(occurrence.as_ref()?.body.as_str())
+    }
+
     pub fn validate(
         &self,
         here: Option<RecordAddress>,

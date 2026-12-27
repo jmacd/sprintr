@@ -298,6 +298,12 @@ pub struct EnteredSpan {
 }
 
 impl EnteredSpan {
+    #[doc(hidden)]
+    pub fn __end_with(self, emit: impl FnOnce()) {
+        drop(self.scope);
+        self.span.__end_with(emit);
+    }
+
     /// Leave the scope, record the result on `SPAN_END` and return it unchanged.
     /// Pass the whole result: `guard.finish(work())`, not `guard.finish(work()?)`.
     pub fn finish<T, E: ErrorSource<K>, K>(self, result: Result<T, E>) -> Result<T, E> {
@@ -414,6 +420,11 @@ impl Span {
         drop(self);
     }
 
+    #[doc(hidden)]
+    pub fn __end_with(mut self, emit: impl FnOnce()) {
+        self.close(emit);
+    }
+
     /// Close with the returned result, without inspecting or formatting the success value.
     pub fn finish<T, E: ErrorSource<K>, K>(mut self, result: Result<T, E>) -> Result<T, E> {
         self.close(|| result_event(&result));
@@ -461,6 +472,11 @@ impl Drop for Span {
 pub struct SpanOwner(Option<SpanRef>);
 
 impl SpanOwner {
+    #[doc(hidden)]
+    pub fn __end_with(mut self, emit: impl FnOnce()) {
+        self.close(emit);
+    }
+
     pub fn reference(&self) -> Option<SpanRef> {
         self.0.clone()
     }

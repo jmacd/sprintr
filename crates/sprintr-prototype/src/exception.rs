@@ -155,6 +155,8 @@ pub(crate) type Role = &'static Attribute<EntityHandle>;
 pub enum OwnedField {
     Text(Box<str>),
     Unsigned(u64),
+    Signed(i64),
+    Double(f64),
     Entity(Option<Role>, EntityHandle),
     Span(SpanRef),
     GlobalRecord(Option<Role>, crate::GlobalRecordRef),
@@ -168,6 +170,9 @@ impl OwnedField {
         match arg {
             Value::String(s) => Self::Text(s.into()),
             Value::Unsigned(n) => Self::Unsigned(n),
+            Value::Signed(n) => Self::Signed(n),
+            Value::Double(n) => Self::Double(n),
+            Value::InvalidMeasurement(why) => Self::Invalid(why),
             Value::Debug(value) => {
                 let mut s = String::new();
                 if fmt::write(&mut s, format_args!("{value:?}")).is_err() {
@@ -191,6 +196,8 @@ impl OwnedField {
         match self {
             Self::Text(s) => Value::String(s),
             Self::Unsigned(n) => Value::Unsigned(*n),
+            Self::Signed(n) => Value::Signed(*n),
+            Self::Double(n) => Value::Double(*n),
             Self::Entity(Some(role), e) => Value::EntityArgument(role, e),
             Self::Entity(None, e) => Value::Entity(e),
             Self::Span(s) => Value::Span(s),
@@ -206,6 +213,8 @@ impl fmt::Display for OwnedField {
         match self {
             Self::Text(s) => f.write_str(s),
             Self::Unsigned(n) => fmt::Display::fmt(n, f),
+            Self::Signed(n) => fmt::Display::fmt(n, f),
+            Self::Double(n) => fmt::Display::fmt(n, f),
             Self::Entity(_, e) => f.write_str(e.encoded_body()),
             Self::Span(s) => write!(f, "{}", s.start().span_start_ref()),
             Self::GlobalRecord(_, t) => write!(f, "{t}"),

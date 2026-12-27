@@ -187,8 +187,9 @@ creation of an error are three different things.
 Use `:s` for `AsRef<str>` and `:x` for `u8`, `u16`, `u32`, or `u64`.
 Hex accepts `#`, zero padding, and a fixed width up to 4096. A bare
 `{}` is for a declared attribute, a reference, or a structured value.
-For ordinary decimal numbers, declare a `u64` field. Signed integers,
-floats, indexed slots, and named overrides are outside the current grammar.
+For ordinary decimal numbers, declare a `u64` field. Signed integers and
+floats use [instruments](#measurements-on-an-event). Indexed slots and
+named overrides are outside the current grammar.
 For an unlabelled expression containing `:` or braces, use a local first.
 Each placeholder evaluates its argument once per occurrence.
 
@@ -226,6 +227,62 @@ Doc comments are required and become recorded descriptions. Canonical
 names are process-wide; dots are part of the name. Equal declarations
 share a name. If declarations conflict, startup warns and gives the later
 one a content-derived suffix. Use the recorded name when querying.
+
+### Measurements on an event
+
+Use `instruments!` to declare a number with a unit and a measurement
+kind. Put the values you want in the sentence before `;`. After `;`,
+list any additional declared fields. Both sides accept attributes and
+measurements, and every expression is evaluated once per slot.
+
+```rust
+use sprintr_prototype::{attributes, info, instruments, span, span_end};
+
+attributes! {
+    /// Output partition
+    partition: u64 = "scan.partition";
+}
+instruments! {
+    /// Rows delivered by this batch
+    output_rows: counter<u64> = "scan.rows", unit = "{row}";
+    /// Bytes read since this scan started
+    bytes_read: counter<u64> = "scan.bytes", unit = "By", temporality = cumulative;
+    /// Change in the number of queued batches
+    queued: up_down_counter<i64> = "scan.queued", unit = "{batch}";
+    /// Current fraction of buffer capacity in use
+    occupancy: gauge<f64> = "scan.occupancy", unit = "1";
+}
+
+let scan = span!("scan partition {}", partition = 3u64);
+scan.in_scope(|| {
+    info!("delivered {} rows", output_rows = 4;
+        queued = -1, occupancy = 0.25, partition = 3u64);
+});
+span_end!(scan, "scan complete"; bytes_read = 1885, output_rows = 0);
+```
+
+The last line records **one** span end with a timestamp, stack, context
+and two measurements. A zero is an observation. An absent field means
+the statement supplied no value. Measurements belong to that event only;
+`with!` cannot make them part of the context.
+
+| Instrument | Value type | Delta (default) | `temporality = cumulative` |
+|---|---|---|---|
+| `counter` | `u64` or `f64` | Nonnegative increment | Running total |
+| `up_down_counter` | `i64` or `f64` | Signed change | Net change since the start |
+| `gauge` | `u64`, `i64` or `f64` | Current reading, no temporality | Not applicable |
+
+Use `temporality = delta` to make the default explicit. The caller supplies
+the value, whether measured inline or sampled from another source. Sprintr
+records the raw numbers together. Readers can build histograms from them
+or compute differences between cumulative readings of the same series.
+Use finite floats and nonnegative counter values. A unit is required;
+use `"1"` for a dimensionless quantity.
+
+The catalog and recording describe each instrument as a `kind: "metric"`
+relation with its numeric type, instrument, unit, description and, for
+counters, temporality. The reader uses the statement's argument bindings
+to find the values even when the sentence contains no placeholders.
 
 ### When a value has several parts
 
@@ -369,6 +426,18 @@ let _parent = extract(&request.headers).enter();
 let handler = span!("server: {:s}", request.method).enter();
 handler.finish(increment(counter))
 ```
+
+Use `span_end!` for a custom closing sentence or to add fields to a
+result-aware close. It consumes the span, entered guard or transferred
+owner exactly once. The result form returns the original `Result`:
+
+```rust
+span_end!(handler, result = increment(counter); queued = -1)
+```
+
+On failure the reader shows the linked diagnostic's message when available.
+Its arguments and measurements stay on the original exception. The end
+record retains its own fields and `span.outcome`.
 
 `finish` records the outcome and gives you back the same `Result`.
 Pass the **whole result**. Writing `increment(counter)?` before `finish`
@@ -571,6 +640,7 @@ I/O operation can still leave a partial line. [Buffer examples and allocation be
 | Capability | JSON Lines | Direct OTAP logs |
 |---|---|---|
 | Strings and unsigned numbers | Full `u64` | Through `i64::MAX` |
+| Signed and floating-point measurements | `i64`, finite `f64` | Native integer and double |
 | Local handles, nested `StructuredValue`, `:?` arguments | Yes | Use scalar fields and qualified references instead. |
 | Published entities, record links, spans, outcomes, exceptions | Yes | Yes, with supported fields and an execution GUID for exception links. |
 | Typical reader | `sprintr replay` or `sprintr browse` | `sprintr-serve` over closed Parquet |

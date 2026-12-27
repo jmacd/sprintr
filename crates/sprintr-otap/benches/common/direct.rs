@@ -22,6 +22,7 @@ use std::{cell::Cell, io};
 enum Value {
     Text(String),
     Integer(i64),
+    Double(f64),
     Map(Vec<u8>),
 }
 
@@ -46,6 +47,7 @@ impl<S: Sink> Sink for Capture<'_, S> {
             let value = match value {
                 Scalar::String(s) => Value::Text(s.into()),
                 Scalar::Int(i) => Value::Integer(i),
+                Scalar::Double(n) => Value::Double(n),
                 Scalar::Kvlist(map) => Value::Map(map.into()),
             };
             (key.into(), value)
@@ -165,6 +167,7 @@ impl Builders {
                 match value {
                     Value::Text(s) => attrs.any_values_builder.append_str(s.as_bytes()),
                     Value::Integer(i) => attrs.any_values_builder.append_int(*i),
+                    Value::Double(n) => attrs.any_values_builder.append_double(*n),
                     Value::Map(bytes) => attrs.any_values_builder.append_map(bytes),
                 }
             }

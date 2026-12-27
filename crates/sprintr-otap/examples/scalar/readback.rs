@@ -30,6 +30,7 @@ fn value(v: AnyValue) -> io::Result<Value> {
         None => Value::Null,
         Some(StringValue(v)) => v.into(),
         Some(IntValue(v)) => v.into(),
+        Some(DoubleValue(v)) if v.is_finite() => v.into(),
         Some(BoolValue(v)) => v.into(),
         Some(ArrayValue(a)) => {
             Value::Array(a.values.into_iter().map(value).collect::<io::Result<_>>()?)

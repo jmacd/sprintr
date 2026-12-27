@@ -5,10 +5,13 @@ on:
   push:
     paths:
       - .github/workflows/otap-producer.yml
+      - crates/sprintr-message/src/argument.rs
+      - crates/sprintr-message/src/lib.rs
       - crates/sprintr-otap/benches/**
       - crates/sprintr-otap/src/lib.rs
       - crates/sprintr-otap/src/browser/otel_spans.sql
       - crates/sprintr-otap/src/browser/recording.rs
+      - crates/sprintr-otap/src/browser/queries/canvas/tests.rs
       - crates/sprintr-otap/src/recording.rs
       - crates/sprintr-otap/src/recording/**
       - crates/sprintr-prototype/src/lib.rs
@@ -17,6 +20,7 @@ on:
       - crates/sprintr-prototype/src/instrument.rs
       - crates/sprintr-prototype/src/schema.rs
       - crates/sprintr-prototype/tests/spans.rs
+      - crates/sprintr-prototype/tests/attributes.rs
       - crates/sprintr-prototype/examples/rpc_lock.rs
       - crates/sprintr-prototype/examples/rpc_lock/**
       - crates/sprintr-prototype/src/declare.rs
@@ -46,10 +50,12 @@ jobs:
       - run: git submodule update --init --depth 1 -- tools/otel-arrow
       - name: Replay legible output without OTAP
         run: cargo test --locked -p sprintr-prototype --no-default-features --test legible --test startup
+      - name: Check measurement declarations and statement bindings
+        run: cargo test --locked -p sprintr-message --lib measurement_slots
       - name: Check lexical guards, async context and warm allocations
         run: cargo test --locked -p sprintr-prototype --features otap --test context --test context_failure --test allocations
       - name: Check published references and record budgets
-        run: cargo test --locked -p sprintr-prototype --features otap --lib --test entities --test exceptions --test spans --test stack_limit --test process_otap --test threaded_otap --example rpc_lock
+        run: cargo test --locked -p sprintr-prototype --features otap --lib --test attributes --test entities --test exceptions --test spans --test stack_limit --test process_otap --test threaded_otap --example rpc_lock
       - name: Record the producer baseline
         shell: bash
         run: |
@@ -68,4 +74,4 @@ jobs:
       - name: Check native OTAP and mixed-thread Parquet readback
         run: cargo test --release --locked --manifest-path crates/sprintr-otap/Cargo.toml --features recording-bench --lib
       - name: Check projected span results
-        run: cargo test --release --locked --manifest-path crates/sprintr-otap/Cargo.toml --features recording-bench,browser --bin sprintr-serve span_status_comes_only_from_the_returned_result
+        run: cargo test --release --locked --manifest-path crates/sprintr-otap/Cargo.toml --features recording-bench,browser --bin sprintr-serve -- span_status_comes_only_from_the_returned_result wide_end_keeps_measures_queryable_and_renders_the_linked_failure

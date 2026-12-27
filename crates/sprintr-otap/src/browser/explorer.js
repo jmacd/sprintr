@@ -8,7 +8,7 @@ const camera={...lanes,...paging,focus:null,focus_ns:null,from_ns:null,to_ns:nul
 const regroup={...camera,group:null,by:null,member:null,relative:null,min_records:null};
 export const relationships=center=>({...paging,view:"relationships",center});
 const short=target=>target.includes("/defs/")?target.split("/defs/")[1]:`record ${target.split("/").at(-1)}`;
-const number=n=>n==null?"—":BigInt(n).toLocaleString();
+export const number=n=>n==null?"—":/^-?\d+$/.test(n)?BigInt(n).toLocaleString():String(n);
 const label=(s,key)=>s.get(key)||"";
 const stages=s=>JSON.parse(s.get("inputs")||"[]");
 let vocabulary;
@@ -107,7 +107,7 @@ export function queryBar(views,host,s,view,{el,link,href,get,signal,filterKeys})
     if(key==="source"||!s.has(key))continue;
     const value=s.get(key);
     const text=key==="attr"?value:key==="slot"?s.get("slot_label")||`args.${value}`:
-      key==="val"?`= ${value.startsWith("s:")?JSON.stringify(value.slice(2)):value.startsWith("i:")?value.slice(2):value}`:
+      key==="val"?`= ${value.startsWith("s:")?JSON.stringify(value.slice(2)):/^[if]:/.test(value)?value.slice(2):value}`:
       `${key}: ${value}`;
     const reset=key==="attr"||key==="slot"||(key==="statement"&&s.has("slot"));
     predicate(text,{[key]:null,...reset&&clearArg});
@@ -115,7 +115,7 @@ export function queryBar(views,host,s,view,{el,link,href,get,signal,filterKeys})
   const showWhere=()=>where.show(predicates.join(" · ").replace(" · = "," = "));
   if(predicates.length)showWhere();
   const attr=input(where.form,"Attribute present","attr","Declared name");
-  const val=input(where.form,"Equals","val","s:text or i:42");
+  const val=input(where.form,"Equals","val","s:text, i:42 or f:1.5");
   where.form.append(el("button","Apply"));
   val.oninput=attr.oninput=()=>val.setCustomValidity("");
   where.form.onsubmit=e=>{
@@ -160,7 +160,7 @@ export function queryBar(views,host,s,view,{el,link,href,get,signal,filterKeys})
   };
 
   const measure=shelf("Measure",s.get("metric")||"Record count");
-  const metric=input(measure.form,"Integer argument","metric","Count only");
+  const metric=input(measure.form,"Numeric argument","metric","Count only");
   measure.form.append(el("button","Apply"));
   measure.form.onsubmit=e=>{
     e.preventDefault();

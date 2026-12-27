@@ -176,7 +176,7 @@ impl Recording {
                 WHERE trace_id=$1 AND address>$2 ORDER BY address",false),
             "measurements"=>("SELECT a.address,a.name AS field,min(a.label) AS number,count(*) AS occurrences
                 FROM attribute_values a JOIN graph_events e ON e.address=a.address
-                WHERE e.trace_id=$1 AND a.ty=2 AND a.slot_owner IS NULL
+                WHERE e.trace_id=$1 AND a.ty IN (2,3) AND a.slot_owner IS NULL
                 AND a.address IN (SELECT source FROM refs WHERE target=$4 AND target_record IS NOT NULL)
                 AND (a.address>$2 OR (a.address=$2 AND a.name>$3))
                 GROUP BY a.address,a.name ORDER BY a.address,a.name",true),

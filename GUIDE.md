@@ -237,6 +237,7 @@ and opens the individual occurrences. No global logger is installed by the SDK.
 
 The existing logging macros can write directly into the four OTAP **logs**
 tables. The writer accepts strings, unsigned integers (through `i64::MAX`),
+signed and floating-point [measurements](README.md#measurements-on-an-event),
 qualified record addresses and declared references to published entities.
 It captures the native call stack and publishes statement and schema
 definitions on first accepted use. `span!` starts and ends are log records;
@@ -366,9 +367,10 @@ edit it, or select a value in a log sentence to see which shelves it can
 change. **Display** switches views while keeping the selection.
 
 **From** chooses the recording. **Where** selects matching records; leave
-**Equals** blank for presence, or use `i:42` for an integer and `s:42` for text.
+**Equals** blank for presence, or use `i:42` for an integer, `f:1.5` for a
+float and `s:42` for text.
 **Expand** adds the surrounding traces to the matches. **Group by** arranges
-the result, **Measure** selects an integer argument and **Having** keeps
+the result, **Measure** selects a numeric argument and **Having** keeps
 groups with at least the specified record count. In **Table**, **Order by** sorts groups
 by record count, sum, first appearance or name. Each group counts distinct
 records. Each matching argument slot contributes once to its sum, minimum
@@ -438,11 +440,13 @@ lanes and the full time range in view, including records beyond the reading
 page. Choose a statement to filter to that callsite. A record in two lanes
 counts as one visible record and two placements.
 
-Select a declared integer argument and choose **Measure** to see its sum,
+Select a declared numeric argument and choose **Measure** to see its sum,
 minimum and maximum. For example, measure `watertown.io.bytes_read`
 in an object's lane to total the bytes returned. The panel shows both the
 number of values and the number of records carrying them. Each argument
-slot contributes once, even if its record appears in multiple lanes. Select
+slot contributes once, even if its record appears in multiple lanes. These
+summaries operate on raw values; summing cumulative readings does not
+give the total change. Select
 **All visible lanes** to compare with the total across lanes.
 
 To compare closed recordings, supply a name for each directory instead of

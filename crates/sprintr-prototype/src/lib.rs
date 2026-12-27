@@ -36,7 +36,7 @@ use statement::Statement;
 use stream::StreamState;
 
 pub use context::{Context, ContextEntity, EnterContext, Entered, EntityContext};
-pub use declare::{Attribute, Entity, Named, SpanAttribute};
+pub use declare::{Attribute, Entity, Measurement, Named, SpanAttribute};
 pub use entity::BorrowedArgument as Value;
 pub use entity::{
     EntityHandle, EntityIdentity, GlobalEntityRef, IdentityScopeRef, IdentityValues, Within,
@@ -50,11 +50,12 @@ pub use span::observation_ids;
 pub use span::{EnteredSpan, Span, SpanOwner, SpanRef, Trace};
 pub use sprintr_message::{
     Argument, ArgumentBinding, ContextRef, Definition, EncodeDefinition,
-    GlobalEntityRef as GlobalEntityAddress, GlobalRecordRef, IdScope, IdentityValue, Message,
-    OtelEncoding, OtelSpanIds, RECORD, RELATION, RELATION_PREFIX, RecordAddress, RecordingScope,
-    RelationDefinition, RelationKind, RelationType, Renderer, SOURCE, STACK, STATEMENT,
-    STATEMENT_PREFIX, STRUCT_ENCODE, StatementSource, StatementTemplate, THREAD, TracePropagation,
-    TraceState, format, format::FormatError,
+    GlobalEntityRef as GlobalEntityAddress, GlobalRecordRef, IdScope, IdentityValue,
+    InstrumentKind, Message, OtelEncoding, OtelSpanIds, RECORD, RELATION, RELATION_PREFIX,
+    RESULT_END_TEMPLATE, RecordAddress, RecordingScope, RelationDefinition, RelationKind,
+    RelationType, Renderer, SOURCE, STACK, STATEMENT, STATEMENT_PREFIX, STRUCT_ENCODE,
+    StatementSource, StatementTemplate, THREAD, Temporality, TracePropagation, TraceState, format,
+    format::FormatError,
 };
 pub use sprintr_prototype_macros::{span_result, with_context as with};
 pub use structured::{StructuredValue, ValueWriter};
@@ -78,7 +79,8 @@ pub mod log_bridge;
 #[doc(hidden)]
 pub use sprintr_prototype_macros::{
     attributes as __attributes, entities as __entities, exception as __exception,
-    reason as __reason, record as __record, span as __span, structured as __structured,
+    instruments as __instruments, reason as __reason, record as __record, span as __span,
+    structured as __structured,
 };
 
 /// Describe how a [`StructuredValue`] formats itself. Call `.encode(out)` on
@@ -142,6 +144,31 @@ macro_rules! structured {
 #[macro_export]
 macro_rules! attributes {
     ($($input:tt)*) => { $crate::__attributes!($crate; $($input)*); };
+}
+
+/// Declare numeric measurements for individual events. Counters default to
+/// `temporality = delta`; use `temporality = cumulative` for running totals.
+///
+/// A gauge has no temporality.
+/// ```compile_fail
+/// sprintr_prototype::instruments! {
+///     /// Current queue depth
+///     depth: gauge<i64> = "queue.depth", unit = "{item}", temporality = delta;
+/// }
+/// ```
+///
+/// A measurement cannot be inherited by another event.
+/// ```compile_fail
+/// use sprintr_prototype::{instruments, prelude::*};
+/// instruments! {
+///     /// Bytes read by this operation
+///     bytes: counter<u64> = "io.read", unit = "By";
+/// }
+/// let _guard = with!(bytes = 12u64).enter();
+/// ```
+#[macro_export]
+macro_rules! instruments {
+    ($($input:tt)*) => { $crate::__instruments!($crate; $($input)*); };
 }
 
 /// Declare entity relations and their statically named values.
@@ -337,6 +364,29 @@ macro_rules! span {
         $crate::__span!([$attributes] $crate; [$crate::schema::log_kind::SPAN_START]; $($input)*)
     };
     ($($input:tt)*) => { $crate::__span!($crate; [$crate::schema::log_kind::SPAN_START]; $($input)*) };
+}
+
+/// Consume a span, entered guard or transferred owner and emit its single end
+/// event. The result form returns the original `Result` without inspecting `Ok`.
+///
+/// ```compile_fail
+/// use sprintr_prototype::{span, span_end};
+/// let guard = span!("read").enter();
+/// span_end!(guard, "done");
+/// span_end!(guard, "again");
+/// ```
+#[macro_export]
+macro_rules! span_end {
+    ($owner:expr, result = $result:expr $(; $($fields:tt)+)?) => {{
+        let __result = $result;
+        $crate::span_end!($owner, "span ended: {}", $crate::schema::span_outcome = __result $(; $($fields)+)?);
+        __result
+    }};
+    ($owner:expr, $($input:tt)+) => {{
+        ($owner).__end_with(|| {
+            $crate::__private::report($crate::__record!($crate; [$crate::schema::log_kind::SPAN_END]; $($input)+))
+        })
+    }};
 }
 
 /// Start an [`Operation`] to store and enter as needed. This is the same

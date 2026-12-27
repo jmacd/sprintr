@@ -288,8 +288,10 @@ locates the definition; it does not make X the creator or the identity scope.
 
 ## Arguments
 
-Message format strings must contain exactly as many placeholders as
-there are positional arguments at the callsite. When >= 1 argument is
+Message placeholders consume the printed argument slots in order. A
+semicolon introduces additional declared slots on the same event. Each
+trailing slot must have a statement `refs` binding; these continue the
+indices after the final placeholder with no gaps. When >= 1 argument is
 present, the structured values are placed under the `args` section of
 the body, as a list.
     
@@ -303,6 +305,16 @@ the body, as a list.
   ]
 }
 ```
+
+### Measurement arguments
+
+A `metric` relation describes a scalar measurement. It supplies the
+instrument (`counter`, `up_down_counter`, or `gauge`), numeric type, unit
+and description. Counters also declare `delta` or `cumulative` temporality.
+The same `$arg` references identify printed and unprinted values. The
+recording retains simultaneous observations together without accumulating
+state or copying measurements into context. Histograms can be derived
+from these observations downstream.
 
 ### Structured arguments
 
@@ -534,7 +546,8 @@ namespace separator. The suffix is literal, independent of JSON Pointer escaping
 The scalar writer emits `args.<slot>` keys generated at macro expansion.
 The dot follows OTel attribute naming rules; the logical path to that
 argument is still `#/args/<slot>`.
-A string uses `LOG_ATTRS.str` and an integer uses `LOG_ATTRS.int`. A qualified
+A string uses `LOG_ATTRS.str`, an integer uses `LOG_ATTRS.int` and a floating
+point measurement uses `LOG_ATTRS.double`. A qualified
 record or published entity reference uses a singleton `{"$ref": target}` map
 in `LOG_ATTRS.ser`. For an entity argument, the statement's `$arg` binding
 names the declared role. The target carries both the publishing record and

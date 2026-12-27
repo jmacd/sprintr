@@ -370,10 +370,13 @@ impl Recording {
                          cast(get_field(scope,'name') AS VARCHAR) AS logger,
                          encode({},'hex') AS trace_id,encode({},'hex') AS span_id,{} AS flags",
                         input.name.replace('\'',"''"),optional("trace_id","Binary"),optional("span_id","Binary"),optional("flags","Int64")),
+                    // OTAP may omit an all-zero numeric column. Only rows carrying
+                    // the corresponding AnyValue tag denote a measured zero.
                     "log_attrs"=>format!(
                         "cast(parent_id AS BIGINT) AS rid,cast(key AS VARCHAR) AS key,cast(type AS BIGINT) AS type,
-                         {} AS textval,{} AS intval,{} AS raw",
-                        optional("str","Utf8"),optional("int","Int64"),optional("ser","Binary")),
+                         {} AS textval,CASE WHEN type=2 THEN coalesce({},0) END AS intval,
+                         CASE WHEN type=3 THEN coalesce({},cast(0 AS DOUBLE)) END AS doubleval,{} AS raw",
+                        optional("str","Utf8"),optional("int","Int64"),optional("double","Float64"),optional("ser","Binary")),
                     "resource_attrs"=>"cast(parent_id AS BIGINT) AS parent_id,cast(key AS VARCHAR) AS key,cast(str AS VARCHAR) AS guid".into(),
                     "scope_attrs"=>"cast(parent_id AS BIGINT) AS parent_id,cast(key AS VARCHAR) AS key,cast(\"int\" AS BIGINT) AS tid".into(),
                     _=>unreachable!(),
@@ -557,7 +560,7 @@ impl Recording {
         // Assign equal long values a single exact token in a spillable sort.
         // Interactive aggregates need only the short token, never the bulk text.
         self.materialize("attribute_values", "SELECT address,name,slot_owner,arg_label,field,ty,
-            concat(CASE ty WHEN 1 THEN 's:' WHEN 2 THEN 'i:' ELSE 'r:' END,val) AS value,
+            concat(CASE ty WHEN 1 THEN 's:' WHEN 2 THEN 'i:' WHEN 3 THEN 'f:' ELSE 'r:' END,val) AS value,
             substr(val,1,128) AS label,length(val)>128 AS shortened
             FROM attr_occurrences WHERE length(val)<=256
             UNION ALL

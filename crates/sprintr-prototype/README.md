@@ -826,6 +826,38 @@ sprintr's own relations (`log.statement`, `log.level`, `process.pid`,
 `telemetry.sdk.*`) are declared the same way in `sprintr_prototype::schema`;
 only `log.relation`, the relation of relations, is built into the wire format.
 
+### Event measurements
+
+```rust
+use sprintr_prototype::{instruments, info, span, span_end};
+
+instruments! {
+    /// Output rows in this batch
+    rows: counter<u64> = "scan.rows", unit = "{row}";
+    /// Bytes read since the start of the scan
+    bytes: counter<u64> = "scan.bytes", unit = "By", temporality = cumulative;
+    /// Change in outstanding reads
+    pending: up_down_counter<i64> = "scan.pending", unit = "{read}";
+    /// Current CPU utilization
+    cpu: gauge<f64> = "scan.cpu", unit = "1";
+}
+# sprintr_prototype::start()?;
+let scan = span!("scan").enter();
+info!("read {} rows", rows = 12; cpu = 0.75);
+span_end!(scan, "finished"; bytes = 512, pending = -1);
+# Ok::<(), std::io::Error>(())
+```
+
+After `;`, each `name = value` supplies an additional typed slot without a
+placeholder. These slots work on event statements including `reason!` and
+span starts and ends. Instruments are event-local; they have no `.context()`
+or `.bind()` operation. Both counter kinds accept `temporality = delta`
+(the default) or `temporality = cumulative`. Counters use `u64` or a finite
+nonnegative `f64`, up/down counters use `i64` or finite `f64`, and gauges
+accept any of those numeric types without temporality. Aggregation is a
+reader decision. `span_end!(owner, result = work(); rows = n)` returns
+the result unchanged, and links the diagnostic on failure.
+
 ### Globally and locally named entities
 
 For an identity-only handle, give the declaration a Rust key type. The
@@ -1201,7 +1233,7 @@ contention, and retained-memory policies still need production evaluation.
   expressions; attributed labels use canonical names. All placeholders consume
   `args` in occurrence order, not by name lookup.
 
-Bare `{name}` string capture in a log statement, signed integers, floats, named argument
+Bare `{name}` string capture in a log statement, untyped signed integers and floats, named argument
 overrides, and indexed placeholders are deliberately unsupported. Bind explicit
 expressions containing braces or colons to local variables first, so their
 stored labels cannot be mistaken for placeholder syntax. Invalid source formats,

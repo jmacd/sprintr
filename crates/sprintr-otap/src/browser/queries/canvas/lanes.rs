@@ -297,12 +297,12 @@ impl Recording {
         if let Some(name) = &q.measure {
             let mut params = args.clone();
             let attribute = params.text(name);
-            // Integer tokens are exact i:<decimal> values. Sum each declared slot
-            // once, even when its record has several visible placements.
+            let ty = self.measurement_type(name).await?;
+            // Sum each declared slot once, even across multiple visible placements.
             let numeric = self.rows(&format!(
                 "{sql}, samples AS (
-                    SELECT address,cast(substr(value,3) AS DECIMAL(38,0)) AS amount
-                    FROM attribute_values WHERE name={attribute} AND ty=2 AND slot_owner IS NULL
+                    SELECT address,cast(substr(value,3) AS {ty}) AS amount
+                    FROM attribute_values WHERE name={attribute} AND ty IN (2,3) AND slot_owner IS NULL
                       AND starts_with(field,'args.') AND address IN (SELECT address FROM population)
                 )
                 SELECT cast(count(DISTINCT address) AS VARCHAR) AS records,
