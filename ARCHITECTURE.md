@@ -701,6 +701,41 @@ establish the wire mapping, not a performance result.
    from batch seal and export; report cold versus warm sites, stack-on versus
    stack-off, bytes per record and binary size.
 
+### Why 2,749 events produced 4,376 Parquet files
+
+**Resolved for the Parquet recorder, December 2026.** Two independent
+decisions made thread scheduling determine the file count:
+
+1. The [original sink](https://github.com/jmacd/sprintr/blob/61a98a64a6fab0f3dee7fe387f08438d675c6229/crates/sprintr-otap/src/lib.rs#L182-L209)
+   stored one emitting thread per batch. With one shared sink, `A, B, A`
+   meant three batches even when all three events would fit in one.
+2. The [original writer](https://github.com/jmacd/sprintr/blob/61a98a64a6fab0f3dee7fe387f08438d675c6229/crates/sprintr-otap/src/recording.rs#L38-L80)
+   opened a fresh partition and closed four files per batch. The
+   [reason for isolating batches](https://github.com/jmacd/sprintr/blob/61a98a64a6fab0f3dee7fe387f08438d675c6229/README.md#L373-L389)
+   was correctness: the exporter remapped attribute `parent_id` values
+   but left nested `resource.id` and `scope.id` unchanged. Reusing local
+   IDs could silently assign a later event to the first batch's thread.
+
+In [Watertown's `rollup-0010` append](https://github.com/jmacd/watertown/blob/8780ae50362a09b49f00cc9d5009f64ad0ec0eab/docs/planning/0110-semantic-instrumentation/semantic-instrumentation-plan.md#what-we-know),
+12 threads produced 1,094 partitions, 805 with just one record.
+That is 1,094 times four files created and closed, not 4,376 simultaneous
+open file descriptors.
+
+**Keep thread identity, batch size and file rotation independent.** With
+the [DFE ID fix](https://github.com/jmacd/otel-arrow/commit/d9fd366f2eb5d8d812eddb65bb710b36c1b19615),
+one [consumer](crates/sprintr-otap/src/recording/pipeline.rs) selects a
+scope per emitting thread and appends successive OTAP batches through
+the same `WriterManager` until rotation or close. A [matched comparison](https://github.com/jmacd/watertown/blob/8780ae50362a09b49f00cc9d5009f64ad0ec0eab/docs/planning/0110-semantic-instrumentation/README.md#mixed-thread-parquet-recording)
+recorded all 2,749 events in three batches and four files. The standalone
+`BatchSink` still flushes on a thread switch; the Parquet recorder uses
+the mixed-thread path.
+
+When investigating file counts, separate files per recording from the
+number of recordings and from repeated opens by a reader. The [regression
+cases](crates/sprintr-otap/src/recording/pipeline/tests.rs) alternate
+producers and check both file count and the recovered thread and sequence
+of each event. A small file count alone would miss the attribution bug.
+
 ### Native Parquet browser
 
 For finished large recordings, native DataFusion opens the four OTAP log
