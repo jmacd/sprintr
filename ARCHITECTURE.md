@@ -1,5 +1,19 @@
 ## Objective
 
+**Sprintr is a debugging project first.** The immediate goal is to help
+developers and agents improve new software by comparing what a program
+actually did with what its author intended. The existing blocking recorder
+is useful for this work. During development we can let the caller wait
+for queue space to preserve evidence. Account for that wait when drawing
+conclusions about timing or concurrency.
+
+The first agent skill should work from a finished recording and the code
+that produced it. For example, a test expects a command to write a file,
+fail and roll back. A nonzero exit and an absent file also fit a command
+that failed before writing anything. Follow the recorded operation, error
+and effects to distinguish those cases. If the evidence cannot decide,
+identify the missing observation and suggest where to record it.
+
 sprintr (Structured PRINT in Rust) is a structured printing library that:
 
 - Compiles message formatting strings using source material
@@ -25,11 +39,11 @@ sprintr (Structured PRINT in Rust) is a structured printing library that:
 
 ## Performance goals
 
-**Performance is a primary outcome of this experiment.** Proving that
-the API, schema, and graph work is not sufficient if logging imposes
-avoidable allocations or repeats expensive encoding. Production-quality
-producer performance must shape the implementation from the beginning,
-not be postponed until a later rewrite or a switch to binary encoding.
+Efficient capture matters even in development. Avoid repeated encoding
+and unnecessary allocations so detailed recordings remain practical.
+The stronger [caller safety requirement](#caller-safety-for-live-diagnostics)
+applies to future diagnostic ports that continuously maintain a query
+result inside a running service.
 
 The ordinary producer path should borrow arguments, use compile-time
 format metadata, and encode directly into reusable or stack-backed
@@ -64,6 +78,43 @@ Owned decoded records and graph construction belong on the reader side
 and need not follow the producer's allocation budget. When a producer
 buffer is bounded, overflow must be reported without emitting malformed
 JSON or breaking the correspondence between formats and arguments.
+
+### Caller safety for live diagnostics
+
+**Long-term design requirement.** Sprintr is intended to serve as the
+logging SDK for the OTel Arrow DFE itself. When a diagnostic query is
+compiled into a live view such as `/requestz`, an application worker must be able to
+finish a logging call even when the consumer of its observations has
+stopped making progress. [Sampling](#sampling-a-live-diagnostic-query)
+reduces how often we pay for detail. It does not limit the cost of the
+one call that is selected.
+
+Before activating a query, account for the combined work of **all**
+diagnostics at each callsite, including span start, poll, cancellation
+and close. Aim for O(1) work per observation, independent of traffic,
+trace length and accumulated history. Otherwise require explicit limits
+on operations, bytes inspected or copied, and state per span, worker and
+process. A string predicate needs a byte budget. A grouped summary needs
+a limit on keys as well as a cheap update per key. Move work that cannot
+meet those limits to a reader or reject the live plan.
+
+Compile OPL predicates against typed slots before installing the plan.
+Use the active thread-local context for decisions and worker-local storage
+for updates. Carry the decision with the work across handoffs. A worker
+should never have to lock a shared query table, scan a trace, perform I/O
+or wait for queue space. A full queue or exhausted state budget must have
+a fixed-cost exit. Count and expose the resulting gaps separately from
+intentional sampling, without logging recursively through the same path.
+
+For `duration > 10s`, a worker can save a monotonic start time and compare
+it at close. A reader can expose overdue live spans without asking their
+workers to run. Keeping annotations from the start costs additional space;
+specify a limit and show where the history was truncated.
+
+Evaluate individual call latency, especially the tail, with a stalled
+consumer, saturated buffers, high cardinality and concurrent policy changes.
+Include first use and cleanup. The existing blocking Parquet recorder is
+an explicit debugging mode, not the admission policy for live diagnostics.
 
 ## Details
 
@@ -1045,6 +1096,31 @@ When loaded together, their records are part of the same global graph
 and can be navigated across the RPC boundary. The exact propagation
 format and mapping to OpenTelemetry tracing are left open; the design
 principle is to express the relationship using ordinary log references.
+
+### Sampling a live diagnostic query
+
+**Proposed.** At span creation, find or create the trace ID and generate
+the span ID. Sampling is the first decision after identity, before evaluating
+the query or retaining observations for it. Carry that decision and the
+query revision in the [execution context](#context). A trace sample follows
+the trace through child spans, task handoffs and RPCs. Each worker consults
+the decision when it activates the context, rather than sampling again for
+each poll, annotation or span end.
+
+For example, consider `spans where duration > 10s` with a 1% trace sample.
+Only admitted work needs a start time, deadline and any history requested
+by span expansion. The start initiates a [happened-before join](https://doi.org/10.1145/2815400.2815415):
+later observations can use facts carried forward from that start. A predicate
+on a start attribute can narrow the candidates immediately. A still-open
+span qualifies once its age exceeds ten seconds. Neither crossing the
+threshold nor expanding the trace draws another sample.
+
+Sampling controls the cost of observing work. Retention controls which
+observations survive. A `/requestz` view that lists **all** live requests
+needs unsampled start and close tracking, even if it samples detailed
+annotations or keeps only a few completed exemplars per latency bucket.
+Show the sampling policy and any capture gaps with the result so readers
+can distinguish a sampled population from a complete one.
 
 ## First milestone: message format and arguments
 
