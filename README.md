@@ -18,6 +18,7 @@ Rust SDK. The examples use the current `sprintr-prototype` crate.
 | I want to... | Start here |
 |---|---|
 | Read a real recording | [Two clients, one counter](#two-clients-one-counter) |
+| Investigate a bug or verify a test with an agent | [Sprintr debugging skill](.github/skills/sprintr-debug/SKILL.md) · [Headless queries and DuckDB](.github/skills/sprintr-debug/queries.md) |
 | Instrument my Rust program | [First program](#first-program) · [Messages and fields](#messages-and-fields) |
 | Follow an object through several requests | [Entities and names](#entities-and-names) · [Roles and context](#roles-and-context) |
 | Time a function, block, or future | [Spans and operations](#spans-and-operations) |
@@ -63,8 +64,9 @@ cargo run --locked -q -p sprintr-prototype --example rpc_lock -- --overflow > "$
 cargo run --locked -q -p sprintr-cli -- replay "$work/overflow.jsonl"
 ```
 
-Find `span ended: err` on the server. Its `span.outcome.error` points to
-`counter overflow at 18446744073709551615`. The failure carries the
+Find the server's `SPAN_END` with `span.outcome = err`. The reader shows
+`counter overflow at 18446744073709551615` by following `span.outcome.error`
+to the original exception. The failure carries the
 `server.held` role. The end record does not: the handler has released
 the mutex. The client logs a warning and ends with `ok` because it
 successfully received and handled the rejection.
@@ -714,6 +716,19 @@ Stop all producers and check `finish()` (scoped logger: `flush()`) before
 publishing. See [the recording recipes](GUIDE.md#direct-otap-logs-scalar-prototype).
 
 ## Reading tools
+
+To investigate a finished recording with an agent, use the
+[Sprintr debugging skill](.github/skills/sprintr-debug/SKILL.md). For example,
+from a Sprintr checkout in Copilot CLI:
+
+```text
+/sprintr-debug Compare this test's assertions with its recordings. Did the
+intended operation run before the failure? Show the evidence and the next
+observation that would distinguish the remaining explanations.
+```
+
+Supply the test source and recording paths. The [query recipes](.github/skills/sprintr-debug/queries.md)
+also work without an agent.
 
 ### JSON Lines
 
