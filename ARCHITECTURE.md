@@ -7,12 +7,18 @@ is useful for this work. During development we can let the caller wait
 for queue space to preserve evidence. Account for that wait when drawing
 conclusions about timing or concurrency.
 
-The first agent skill should work from a finished recording and the code
-that produced it. For example, a test expects a command to write a file,
-fail and roll back. A nonzero exit and an absent file also fit a command
-that failed before writing anything. Follow the recorded operation, error
+The [debugging skill](.github/skills/sprintr-debug/SKILL.md) works from a
+finished recording and the code that produced it. For example, a test
+expects a command to write a file, fail and roll back. A nonzero exit and
+an absent file also fit a command that failed before writing anything.
+Follow the recorded operation, error
 and effects to distinguish those cases. If the evidence cannot decide,
 identify the missing observation and suggest where to record it.
+
+The [Watertown case study](#watertown-diagnostic-coverage) shows how one
+such investigation changed the instrumentation. The longer-term goal is to
+[compile a query into a live diagnostic](#a-diagnostic-port-from-a-query)
+that a person and an agent can explore in the same way.
 
 sprintr (Structured PRINT in Rust) is a structured printing library that:
 
@@ -1045,6 +1051,64 @@ attachment, durable record retrieval, and OTLP encoding remain later work.
 
 ## Application
 
+### Watertown diagnostic coverage
+
+**Checkpoint, 2026-12-28 UTC.** Can an agent explain *why* the program
+did the work? Count three things separately: the sites available in the
+[compiled catalog](#compiled-catalog), the facts observed in a particular
+recording, and the questions those facts settle. A complete trace can
+still leave the most important decision unexplained.
+
+Before Steward instrumentation, [Watertown integration run 52223548442](https://github.com/jmacd/watertown/actions/runs/52223548442)
+gave us this baseline across 2,459 detailed command recordings. It counts
+invocations, including [repeated Compose fixtures](https://github.com/jmacd/watertown/issues/261),
+not independent test cases.
+
+| Observation | What it establishes |
+|---|---|
+| 3,012,621 events, 76 distinct message templates | DataFusion plan, task and metadata-cache observations accounted for 88% of the events. |
+| 797,877 paired spans, 631,607 ending on a different thread | Starts and ends paired across workers. All 5,410,588 context and argument references resolved. |
+| 260 `pond run` outcomes agreed with their manifests | A query could distinguish success from failure for every recorded run. |
+| 77 failed commands, 17 with exceptions | All 17 were `pond run`. Twelve chains ended in `opaque Rust error`. |
+| 39 `maintain`, 48 `push` and 67 `pull` invocations | Every message template they used also appeared in `pond list`. The plans showed work but omitted the command's decisions. |
+
+**Who did the first write?** In each of [tests 030-032](https://github.com/jmacd/watertown/issues/258),
+both explicit ingest commands reported no changes. Did creating the
+factory already ingest the file? [Steward now records](https://github.com/jmacd/watertown/pull/265)
+the data result before bookkeeping and publication, with an exact reference
+to the attempt that produced it. In [the new recording](https://github.com/jmacd/watertown/actions/runs/52240705377),
+all three fixtures showed a committed `logfile-ingest` child write during
+`mknod`, followed by two unchanged manual writes.
+
+For example, in test 031, execution `82fa8afbed7a48bfadeea7a53b87e832`,
+thread 48, follow `watertown.transaction` from record 1063 (Delta version
+5) to 709 (child begin). Follow `watertown.transaction.parent` to 54
+(parent begin). Match that parent and `watertown.post_commit.execution_sequence = 1`
+to record 1114 (factory succeeded). The two manual attempts both proposed
+sequence 6. A sequence alone would conflate them. The trace identifies
+the writer; the test still needs to assert the persisted state.
+
+**Next investigations.** Keep using the [headless reader and fact tables](.github/skills/sprintr-debug/queries.md)
+on passing as well as failing suites. Add a [wide event](README.md#measurements-on-an-event)
+where the program already knows the answer, then repeat the investigation.
+
+- Which tip did replication compare, which watermark did it trust and
+  which objects moved? Which maintenance candidates were repacked or
+  skipped, and why?
+- Which ingest offset, materialization checkpoint or Sitegen partition
+  dictated reuse? Record [each rollup level's decision](https://github.com/jmacd/watertown/issues/262)
+  so reuse of a finer level can coexist with a coarser rebuild.
+- What did the caller return, and why? Preserve [command outcomes](https://github.com/jmacd/watertown/issues/257)
+  and [specific factory causes](https://github.com/jmacd/watertown/issues/263)
+  as separate facts, respecting the recording profile.
+
+Track discoveries and fixes with [found-with-sprintr](https://github.com/jmacd/watertown/issues?q=is%3Aissue+label%3Afound-with-sprintr).
+Keep discovery separate from repair. Give another reader the recording
+and the question without the diagnosis. Compare with ordinary logs,
+including false alarms and unanswered questions.
+[Watertown plan 0110](https://github.com/jmacd/watertown/blob/8780ae50362a09b49f00cc9d5009f64ad0ec0eab/docs/planning/0110-semantic-instrumentation/README.md)
+tracks the separate Watershop and Selfmon rollout.
+
 ### Graph navigation
 
 The static browser consumes validated sprintr records, not an application's
@@ -1096,6 +1160,59 @@ When loaded together, their records are part of the same global graph
 and can be navigated across the RPC boundary. The exact propagation
 format and mapping to OpenTelemetry tracing are left open; the design
 principle is to express the relationship using ordinary log references.
+
+### A diagnostic port from a query
+
+**Proposed.** A diagnostic port is a continuously maintained query result.
+`/requestz` is the example to design against. Show all live requests
+with their annotations so far, alongside recent completed
+exemplars by operation and latency bucket. Open an exemplar in the tracing
+system, follow an RPC to the peer's live request, then follow a contended
+lock to its holder in another trace. An agent should be able to make the
+same selections, expansions and traversals without a browser.
+
+Identity and location are separate. The application records the peer,
+trace, span, record or shared entity. A reader interprets those relations
+using the deployment's conventions to offer a local record, a remote
+diagnostic port, a historical recording or a trace link. Keep an unresolved
+reference inspectable when the destination is unavailable.
+
+Start with a predicate such as `spans where factory = "rollup" and duration > 10s`
+(illustrative syntax). Compile backwards from the desired view to the
+callsites and typed slots needed to maintain it:
+
+| When | What becomes knowable |
+|---|---|
+| Start | After [sampling](#sampling-a-live-diagnostic-query), a factory name present at start can exclude a span immediately. |
+| Member event | A measurement predicate can use the reading on that event. Missing is different from zero. |
+| Deadline | A reader can identify a still-open span older than ten seconds even if the worker is blocked. |
+| Close | A returned result can decide an error predicate. Cancellation may leave the outcome unknown. Choose which completed exemplars to retain. |
+
+Expansion changes the cost. A duration-only view needs timing state.
+Showing subsequent events enables detail after the threshold. Showing
+the *whole* slow span requires keeping candidate history from the start,
+with explicit limits and visible gaps. A propagated context can carry a
+partial join forward across a handoff. Two concurrent tasks sharing a span
+do not thereby establish an order between their observations.
+
+The worker plan evaluates cheap predicates in the active context. The
+reader plan maintains deadlines, history, exemplars and navigation. Use
+the same query over a complete recording as a correctness check for the
+live result under the same sampling and retention policy. Before enabling
+a plan, explain its [worst-case caller cost](#caller-safety-for-live-diagnostics);
+in particular, revisit the blocking queue and the [shared measurement
+specialization cache](#measurement-arguments) before using them on that path.
+Exercise a stalled consumer and a worker that stops making progress
+mid-span. The former must not stall the application; the latter should
+still become visible when its deadline passes.
+
+Trace expansion is fundamental even without aggregation. Explore OPL as
+a common expression language for recorded data, DFE batches and in-process
+selection. Keep general aggregation, storage placement and recording rules
+separate; see the OTel Arrow proposals
+[open-telemetry/otel-arrow#5087](https://github.com/open-telemetry/otel-arrow/pull/5087),
+[open-telemetry/otel-arrow#5088](https://github.com/open-telemetry/otel-arrow/pull/5088)
+and [open-telemetry/otel-arrow#5150](https://github.com/open-telemetry/otel-arrow/pull/5150).
 
 ### Sampling a live diagnostic query
 
