@@ -22,6 +22,9 @@ and what evidence would change that conclusion?"
 - Identify the build, test case, attempt, command, execution GUID and capture
   profile. Include helper processes and expected failures. Separate retries
   and use a comparable successful run when available.
+- For a suite, inventory each job before counting. Distinguish invocations
+  from distinct cases and repeated jobs. When comparing revisions, report
+  added or missing cases separately from changes in matched cases.
 - Prefer existing captures. For a Watertown suite, find `manifest.json`
   files under the selected run, then use each sibling `capture/`. Check
   `complete`, `events`, `files` and any `INCOMPLETE` marker. Compare the
@@ -57,6 +60,16 @@ argument occurrence, spans by `(trace_id, span_id)`. Never count a trace
 expansion as more direct matches. Chronology, a shared entity and a shared
 trace are useful leads; none alone establishes causal order.
 
+For [investigations across recordings](queries.md#investigating-a-suite),
+try these questions even when every test passed:
+
+| Pattern | What would distinguish the explanations? |
+|---|---|
+| Attempt identity | Can a retry reuse a sequence or name? Follow each terminal record back to its exact begin. Keep unmatched begins visible. Compare attempt IDs within the same resource. |
+| Effect attribution | Did setup, the requested action or a hook produce the effect? Match the version or object at publication to the one later acknowledged. Check the external result independently. |
+| Decision coverage | Which paths actually ran? Compare a cold run, an unchanged repeat and a changed input. Count decisions and reasons separately from output rows or bytes. |
+| Redundant execution | Did an operation trigger itself? Match the explicit target to a child by parent reference and execution ordinal. Compare inputs, effects and intervening work before recommending a skip. |
+
 ## 4. Challenge the finding
 
 - **Test fidelity:** prove setup, intervention and postcondition separately.
@@ -66,7 +79,9 @@ trace are useful leads; none alone establishes causal order.
   Check stderr and seek evidence of the write before blaming rollback.
 - **Application behavior:** find the first divergence from the expected
   sequence. Follow the exact data or transaction identity through the
-  decision and check the stored result independently of the log.
+  decision and check the stored result independently of the log. Compare
+  the failure returned to the caller with the inner operation's failure
+  by exception reference. A shared cause can have different wrappers.
 - **Performance:** compare like inputs and outcomes. Attribute repeated
   reads to requesters, versions, ranges and phases. Identical offsets in two
   different operations do not prove a cache bug. The development recorder
