@@ -11,12 +11,14 @@ The [debugging skill](.github/skills/sprintr-debug/SKILL.md) works from a
 finished recording and the code that produced it. For example, a test
 expects a command to write a file, fail and roll back. A nonzero exit and
 an absent file also fit a command that failed before writing anything.
-Follow the recorded operation, error
-and effects to distinguish those cases. If the evidence cannot decide,
-identify the missing observation and suggest where to record it.
+Follow the recorded operation, error and effects to distinguish those
+cases. If the evidence cannot decide, identify the missing observation
+and suggest where to record it.
 
 The [Watertown case study](#watertown-diagnostic-coverage) shows how one
-such investigation changed the instrumentation. The longer-term goal is to
+such investigation changed the instrumentation. The next implementation
+priority is [batch investigation of finished recordings](#batch-investigation-of-finished-recordings).
+The longer-term goal is to
 [compile a query into a live diagnostic](#a-diagnostic-port-from-a-query)
 that a person and an agent can explore in the same way.
 
@@ -1123,26 +1125,95 @@ to record 1114 (factory succeeded). The two manual attempts both proposed
 sequence 6. A sequence alone would conflate them. The trace identifies
 the writer; the test still needs to assert the persisted state.
 
-**Next investigations.** Keep using the [headless reader and fact tables](.github/skills/sprintr-debug/queries.md)
-on passing as well as failing suites. Add a [wide event](README.md#measurements-on-an-event)
-where the program already knows the answer, then repeat the investigation.
+**Follow-up, 2026-12-30 UTC.** [Watertown added decisions at the sites that
+make them](https://github.com/jmacd/watertown/pull/266). For example, in
+732 the first hourly read reused the one-minute and ten-minute levels
+and rebuilt the hour. The repeat reused all three. Both reads had looked
+identical when only the finest level reported its decision.
 
-- Which tip did replication compare, which watermark did it trust and
-  which objects moved? Which maintenance candidates were repacked or
-  skipped, and why?
-- Which ingest offset, materialization checkpoint or Sitegen partition
-  dictated reuse? Record [each rollup level's decision](https://github.com/jmacd/watertown/issues/262)
-  so reuse of a finer level can coexist with a coarser rebuild.
-- What did the caller return, and why? Preserve [command outcomes](https://github.com/jmacd/watertown/issues/257)
-  and [specific factory causes](https://github.com/jmacd/watertown/issues/263)
-  as separate facts, respecting the recording profile.
+[Following the returned failure](https://github.com/jmacd/watertown/pull/268)
+then exposed a different problem. Compare the same 77 failed invocations
+by job, fixture, command and outcome. Start at the root `span.outcome.error`
+and follow `exception.cause` to the last exception. The earlier count of
+12 above starts at the **run** report; the command root had no such link yet.
+
+| Recording | Opaque root causes | Opaque run causes | Run and root name the same exception |
+|---|---:|---:|---:|
+| [Command outcomes](https://github.com/jmacd/watertown/actions/runs/52410833897) | 74/77 | 8/17 | 8/17 |
+| [Original causes across aborts](https://github.com/jmacd/watertown/actions/runs/52442910999) | 1/77 | 0/17 | 17/17 |
+| [Merged, including the copy refusal](https://github.com/jmacd/watertown/actions/runs/52467725532) | 0/77 | 0/17 | 17/17 |
+
+The [merged source](https://github.com/jmacd/watertown/tree/f2c0fa20a7faf9d5a15e50a961753ba584bee87a)
+produced 2,885,519 events in 2,459 complete command recordings across
+three jobs. An exception more specific than `opaque Rust error` can still
+say only which operation failed. Four copy failures, for example, still
+shared the classification `filesystem`.
+
+**What did a passing test conceal?** In 044 the expected refusal now
+says `apply_copy / overwrite_required`. In execution
+`792d4f6592c04309805dab30c955cf61`, thread 117, the root end at record
+150 points to that reason at 149. But the transaction outcome at 148
+points to the write at 56 and says `dropped`, not `aborted`. The retry
+(`0217a6be0523490489e196f6ebb18731`, thread 132, records 56 and 430)
+committed under the same pond and sequence 3 with a different transaction
+ID. Two defects emerged:
+
+- [Apply left an unfinished write](https://github.com/jmacd/watertown/issues/270).
+  The guard can roll back data on drop but cannot write the asynchronous
+  failure record.
+- [Recovery grouped attempts by sequence](https://github.com/jmacd/watertown/issues/273).
+  Reading the code showed how the retry's terminal record could hide
+  the first attempt. The test did not query recovery between commands.
+
+The [same investigation patterns](.github/skills/sprintr-debug/queries.md#investigating-a-suite)
+also found three differences between the work expected and the work observed:
+
+- [Effect attribution](https://github.com/jmacd/watertown/issues/272).
+  In 500, attaching the backup published the tip. All 47 successful
+  explicit pushes across the three jobs found an exact acknowledgement.
+- [Decision coverage](https://github.com/jmacd/watertown/issues/269).
+  All 12 warm materializations verified history because lineage was
+  unavailable. Appending only new rows proved incremental writes, not
+  incremental reads.
+- [Repeated execution](https://github.com/jmacd/watertown/issues/271).
+  In the container job, 72 of 147 manual logfile ingests ran the same
+  node again after commit. All 72 child writes were unchanged. A changing
+  input or an intervening hook could make the second run necessary.
 
 Track discoveries and fixes with [found-with-sprintr](https://github.com/jmacd/watertown/issues?q=is%3Aissue+label%3Afound-with-sprintr).
 Keep discovery separate from repair. Give another reader the recording
 and the question without the diagnosis. Compare with ordinary logs,
 including false alarms and unanswered questions.
-[Watertown plan 0110](https://github.com/jmacd/watertown/blob/8780ae50362a09b49f00cc9d5009f64ad0ec0eab/docs/planning/0110-semantic-instrumentation/README.md)
+[Watertown plan 0110](https://github.com/jmacd/watertown/blob/f2c0fa20a7faf9d5a15e50a961753ba584bee87a/docs/planning/0110-semantic-instrumentation/README.md)
 tracks the separate Watershop and Selfmon rollout.
+
+### Batch investigation of finished recordings
+
+**Proposed next implementation, before live diagnostics.** Start with a
+suite directory and a question such as "Which writes lack a terminal
+record?" Return the population examined, the matching attempts and the
+addresses needed to open each one in the [native reader](#native-parquet-browser).
+The investigation above needed custom Python, PyArrow and CBOR decoding.
+The existing reader already accepts [multiple named inputs](README.md#otap-parquet);
+reuse its joins and decoding rather than building a second reader.
+
+1. Inventory the inputs. Keep revision, job, fixture, attempt, capture
+   profile and execution GUID with the manifest. Report missing, partial,
+   duplicate or inconsistent inputs separately. Check file digests and
+   event counts where supplied. A failed command can have a complete log.
+2. Make the [facts](.github/skills/sprintr-debug/facts.sql) queryable
+   without running a web server. Process recordings under a memory budget
+   with private scratch space. Preserve typed slots, unresolved references
+   and original record addresses across inputs. Keep application-specific
+   fields and manifest conventions in the recipes and input adapters.
+3. Compare like populations across revisions. Show additions and omissions,
+   distinguish repeated jobs from distinct cases, and let a reader go from
+   an aggregate to the exact evidence and source revision behind it.
+
+For acceptance, reproduce the counts above and the two separate attempts
+in 044. Withhold one recording and require the report to identify the gap
+against the inventory rather than count the missing effect as zero. Use
+the same closed inputs as a reference for later live queries.
 
 ### Graph navigation
 
