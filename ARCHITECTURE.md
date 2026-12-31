@@ -7,12 +7,20 @@ is useful for this work. During development we can let the caller wait
 for queue space to preserve evidence. Account for that wait when drawing
 conclusions about timing or concurrency.
 
-The first agent skill should work from a finished recording and the code
-that produced it. For example, a test expects a command to write a file,
-fail and roll back. A nonzero exit and an absent file also fit a command
-that failed before writing anything. Follow the recorded operation, error
-and effects to distinguish those cases. If the evidence cannot decide,
-identify the missing observation and suggest where to record it.
+The [debugging skill](.github/skills/sprintr-debug/SKILL.md) works from a
+finished recording and the code that produced it. For example, a test
+expects a command to write a file, fail and roll back. A nonzero exit and
+an absent file also fit a command that failed before writing anything.
+Follow the recorded operation, error and effects to distinguish those
+cases. If the evidence cannot decide, identify the missing observation
+and suggest where to record it.
+
+The [Watertown case study](#watertown-diagnostic-coverage) shows how one
+such investigation changed the instrumentation. The next implementation
+priority is [batch investigation of finished recordings](#batch-investigation-of-finished-recordings).
+The longer-term goal is to
+[compile a query into a live diagnostic](#a-diagnostic-port-from-a-query)
+that a person and an agent can explore in the same way.
 
 sprintr (Structured PRINT in Rust) is a structured printing library that:
 
@@ -695,6 +703,41 @@ establish the wire mapping, not a performance result.
    from batch seal and export; report cold versus warm sites, stack-on versus
    stack-off, bytes per record and binary size.
 
+### Why 2,749 events produced 4,376 Parquet files
+
+**Resolved for the Parquet recorder, December 2026.** Two independent
+decisions made thread scheduling determine the file count:
+
+1. The [original sink](https://github.com/jmacd/sprintr/blob/61a98a64a6fab0f3dee7fe387f08438d675c6229/crates/sprintr-otap/src/lib.rs#L182-L209)
+   stored one emitting thread per batch. With one shared sink, `A, B, A`
+   meant three batches even when all three events would fit in one.
+2. The [original writer](https://github.com/jmacd/sprintr/blob/61a98a64a6fab0f3dee7fe387f08438d675c6229/crates/sprintr-otap/src/recording.rs#L38-L80)
+   opened a fresh partition and closed four files per batch. The
+   [reason for isolating batches](https://github.com/jmacd/sprintr/blob/61a98a64a6fab0f3dee7fe387f08438d675c6229/README.md#L373-L389)
+   was correctness: the exporter remapped attribute `parent_id` values
+   but left nested `resource.id` and `scope.id` unchanged. Reusing local
+   IDs could silently assign a later event to the first batch's thread.
+
+In [Watertown's `rollup-0010` append](https://github.com/jmacd/watertown/blob/8780ae50362a09b49f00cc9d5009f64ad0ec0eab/docs/planning/0110-semantic-instrumentation/semantic-instrumentation-plan.md#what-we-know),
+12 threads produced 1,094 partitions, 805 with just one record.
+That is 1,094 times four files created and closed, not 4,376 simultaneous
+open file descriptors.
+
+**Keep thread identity, batch size and file rotation independent.** With
+the [DFE ID fix](https://github.com/jmacd/otel-arrow/commit/d9fd366f2eb5d8d812eddb65bb710b36c1b19615),
+one [consumer](crates/sprintr-otap/src/recording/pipeline.rs) selects a
+scope per emitting thread and appends successive OTAP batches through
+the same `WriterManager` until rotation or close. A [matched comparison](https://github.com/jmacd/watertown/blob/8780ae50362a09b49f00cc9d5009f64ad0ec0eab/docs/planning/0110-semantic-instrumentation/README.md#mixed-thread-parquet-recording)
+recorded all 2,749 events in three batches and four files. The standalone
+`BatchSink` still flushes on a thread switch; the Parquet recorder uses
+the mixed-thread path.
+
+When investigating file counts, separate files per recording from the
+number of recordings and from repeated opens by a reader. The [regression
+cases](crates/sprintr-otap/src/recording/pipeline/tests.rs) alternate
+producers and check both file count and the recovered thread and sequence
+of each event. A small file count alone would miss the attribution bug.
+
 ### Native Parquet browser
 
 For finished large recordings, native DataFusion opens the four OTAP log
@@ -1045,6 +1088,133 @@ attachment, durable record retrieval, and OTLP encoding remain later work.
 
 ## Application
 
+### Watertown diagnostic coverage
+
+**Checkpoint, 2026-12-28 UTC.** Can an agent explain *why* the program
+did the work? Count three things separately: the sites available in the
+[compiled catalog](#compiled-catalog), the facts observed in a particular
+recording, and the questions those facts settle. A complete trace can
+still leave the most important decision unexplained.
+
+Before Steward instrumentation, [Watertown integration run 52223548442](https://github.com/jmacd/watertown/actions/runs/52223548442)
+gave us this baseline across 2,459 detailed command recordings. It counts
+invocations, including [repeated Compose fixtures](https://github.com/jmacd/watertown/issues/261),
+not independent test cases.
+
+| Observation | What it establishes |
+|---|---|
+| 3,012,621 events, 76 distinct message templates | DataFusion plan, task and metadata-cache observations accounted for 88% of the events. |
+| 797,877 paired spans, 631,607 ending on a different thread | Starts and ends paired across workers. All 5,410,588 context and argument references resolved. |
+| 260 `pond run` outcomes agreed with their manifests | A query could distinguish success from failure for every recorded run. |
+| 77 failed commands, 17 with exceptions | All 17 were `pond run`. Twelve chains ended in `opaque Rust error`. |
+| 39 `maintain`, 48 `push` and 67 `pull` invocations | Every message template they used also appeared in `pond list`. The plans showed work but omitted the command's decisions. |
+
+**Who did the first write?** In each of [tests 030-032](https://github.com/jmacd/watertown/issues/258),
+both explicit ingest commands reported no changes. Did creating the
+factory already ingest the file? [Steward now records](https://github.com/jmacd/watertown/pull/265)
+the data result before bookkeeping and publication, with an exact reference
+to the attempt that produced it. In [the new recording](https://github.com/jmacd/watertown/actions/runs/52240705377),
+all three fixtures showed a committed `logfile-ingest` child write during
+`mknod`, followed by two unchanged manual writes.
+
+For example, in test 031, execution `82fa8afbed7a48bfadeea7a53b87e832`,
+thread 48, follow `watertown.transaction` from record 1063 (Delta version
+5) to 709 (child begin). Follow `watertown.transaction.parent` to 54
+(parent begin). Match that parent and `watertown.post_commit.execution_sequence = 1`
+to record 1114 (factory succeeded). The two manual attempts both proposed
+sequence 6. A sequence alone would conflate them. The trace identifies
+the writer; the test still needs to assert the persisted state.
+
+**Follow-up, 2026-12-30 UTC.** [Watertown added decisions at the sites that
+make them](https://github.com/jmacd/watertown/pull/266). For example, in
+732 the first hourly read reused the one-minute and ten-minute levels
+and rebuilt the hour. The repeat reused all three. Both reads had looked
+identical when only the finest level reported its decision.
+
+[Following the returned failure](https://github.com/jmacd/watertown/pull/268)
+then exposed a different problem. Compare the same 77 failed invocations
+by job, fixture, command and outcome. Start at the root `span.outcome.error`
+and follow `exception.cause` to the last exception. The earlier count of
+12 above starts at the **run** report; the command root had no such link yet.
+
+| Recording | Opaque root causes | Opaque run causes | Run and root name the same exception |
+|---|---:|---:|---:|
+| [Command outcomes](https://github.com/jmacd/watertown/actions/runs/52410833897) | 74/77 | 8/17 | 8/17 |
+| [Original causes across aborts](https://github.com/jmacd/watertown/actions/runs/52442910999) | 1/77 | 0/17 | 17/17 |
+| [Merged, including the copy refusal](https://github.com/jmacd/watertown/actions/runs/52467725532) | 0/77 | 0/17 | 17/17 |
+
+The [merged source](https://github.com/jmacd/watertown/tree/f2c0fa20a7faf9d5a15e50a961753ba584bee87a)
+produced 2,885,519 events in 2,459 complete command recordings across
+three jobs. An exception more specific than `opaque Rust error` can still
+say only which operation failed. Four copy failures, for example, still
+shared the classification `filesystem`.
+
+**What did a passing test conceal?** In 044 the expected refusal now
+says `apply_copy / overwrite_required`. In execution
+`792d4f6592c04309805dab30c955cf61`, thread 117, the root end at record
+150 points to that reason at 149. But the transaction outcome at 148
+points to the write at 56 and says `dropped`, not `aborted`. The retry
+(`0217a6be0523490489e196f6ebb18731`, thread 132, records 56 and 430)
+committed under the same pond and sequence 3 with a different transaction
+ID. Two defects emerged:
+
+- [Apply left an unfinished write](https://github.com/jmacd/watertown/issues/270).
+  The guard can roll back data on drop but cannot write the asynchronous
+  failure record.
+- [Recovery grouped attempts by sequence](https://github.com/jmacd/watertown/issues/273).
+  Reading the code showed how the retry's terminal record could hide
+  the first attempt. The test did not query recovery between commands.
+
+The [same investigation patterns](.github/skills/sprintr-debug/queries.md#investigating-a-suite)
+also found three differences between the work expected and the work observed:
+
+- [Effect attribution](https://github.com/jmacd/watertown/issues/272).
+  In 500, attaching the backup published the tip. All 47 successful
+  explicit pushes across the three jobs found an exact acknowledgement.
+- [Decision coverage](https://github.com/jmacd/watertown/issues/269).
+  All 12 warm materializations verified history because lineage was
+  unavailable. Appending only new rows proved incremental writes, not
+  incremental reads.
+- [Repeated execution](https://github.com/jmacd/watertown/issues/271).
+  In the container job, 72 of 147 manual logfile ingests ran the same
+  node again after commit. All 72 child writes were unchanged. A changing
+  input or an intervening hook could make the second run necessary.
+
+Track discoveries and fixes with [found-with-sprintr](https://github.com/jmacd/watertown/issues?q=is%3Aissue+label%3Afound-with-sprintr).
+Keep discovery separate from repair. Give another reader the recording
+and the question without the diagnosis. Compare with ordinary logs,
+including false alarms and unanswered questions.
+[Watertown plan 0110](https://github.com/jmacd/watertown/blob/f2c0fa20a7faf9d5a15e50a961753ba584bee87a/docs/planning/0110-semantic-instrumentation/README.md)
+tracks the separate Watershop and Selfmon rollout.
+
+### Batch investigation of finished recordings
+
+**Proposed next implementation, before live diagnostics.** Start with a
+suite directory and a question such as "Which writes lack a terminal
+record?" Return the population examined, the matching attempts and the
+addresses needed to open each one in the [native reader](#native-parquet-browser).
+The investigation above needed custom Python, PyArrow and CBOR decoding.
+The existing reader already accepts [multiple named inputs](README.md#otap-parquet);
+reuse its joins and decoding rather than building a second reader.
+
+1. Inventory the inputs. Keep revision, job, fixture, attempt, capture
+   profile and execution GUID with the manifest. Report missing, partial,
+   duplicate or inconsistent inputs separately. Check file digests and
+   event counts where supplied. A failed command can have a complete log.
+2. Make the [facts](.github/skills/sprintr-debug/facts.sql) queryable
+   without running a web server. Process recordings under a memory budget
+   with private scratch space. Preserve typed slots, unresolved references
+   and original record addresses across inputs. Keep application-specific
+   fields and manifest conventions in the recipes and input adapters.
+3. Compare like populations across revisions. Show additions and omissions,
+   distinguish repeated jobs from distinct cases, and let a reader go from
+   an aggregate to the exact evidence and source revision behind it.
+
+For acceptance, reproduce the counts above and the two separate attempts
+in 044. Withhold one recording and require the report to identify the gap
+against the inventory rather than count the missing effect as zero. Use
+the same closed inputs as a reference for later live queries.
+
 ### Graph navigation
 
 The static browser consumes validated sprintr records, not an application's
@@ -1096,6 +1266,59 @@ When loaded together, their records are part of the same global graph
 and can be navigated across the RPC boundary. The exact propagation
 format and mapping to OpenTelemetry tracing are left open; the design
 principle is to express the relationship using ordinary log references.
+
+### A diagnostic port from a query
+
+**Proposed.** A diagnostic port is a continuously maintained query result.
+`/requestz` is the example to design against. Show all live requests
+with their annotations so far, alongside recent completed
+exemplars by operation and latency bucket. Open an exemplar in the tracing
+system, follow an RPC to the peer's live request, then follow a contended
+lock to its holder in another trace. An agent should be able to make the
+same selections, expansions and traversals without a browser.
+
+Identity and location are separate. The application records the peer,
+trace, span, record or shared entity. A reader interprets those relations
+using the deployment's conventions to offer a local record, a remote
+diagnostic port, a historical recording or a trace link. Keep an unresolved
+reference inspectable when the destination is unavailable.
+
+Start with a predicate such as `spans where factory = "rollup" and duration > 10s`
+(illustrative syntax). Compile backwards from the desired view to the
+callsites and typed slots needed to maintain it:
+
+| When | What becomes knowable |
+|---|---|
+| Start | After [sampling](#sampling-a-live-diagnostic-query), a factory name present at start can exclude a span immediately. |
+| Member event | A measurement predicate can use the reading on that event. Missing is different from zero. |
+| Deadline | A reader can identify a still-open span older than ten seconds even if the worker is blocked. |
+| Close | A returned result can decide an error predicate. Cancellation may leave the outcome unknown. Choose which completed exemplars to retain. |
+
+Expansion changes the cost. A duration-only view needs timing state.
+Showing subsequent events enables detail after the threshold. Showing
+the *whole* slow span requires keeping candidate history from the start,
+with explicit limits and visible gaps. A propagated context can carry a
+partial join forward across a handoff. Two concurrent tasks sharing a span
+do not thereby establish an order between their observations.
+
+The worker plan evaluates cheap predicates in the active context. The
+reader plan maintains deadlines, history, exemplars and navigation. Use
+the same query over a complete recording as a correctness check for the
+live result under the same sampling and retention policy. Before enabling
+a plan, explain its [worst-case caller cost](#caller-safety-for-live-diagnostics);
+in particular, revisit the blocking queue and the [shared measurement
+specialization cache](#measurement-arguments) before using them on that path.
+Exercise a stalled consumer and a worker that stops making progress
+mid-span. The former must not stall the application; the latter should
+still become visible when its deadline passes.
+
+Trace expansion is fundamental even without aggregation. Explore OPL as
+a common expression language for recorded data, DFE batches and in-process
+selection. Keep general aggregation, storage placement and recording rules
+separate; see the OTel Arrow proposals
+[open-telemetry/otel-arrow#5087](https://github.com/open-telemetry/otel-arrow/pull/5087),
+[open-telemetry/otel-arrow#5088](https://github.com/open-telemetry/otel-arrow/pull/5088)
+and [open-telemetry/otel-arrow#5150](https://github.com/open-telemetry/otel-arrow/pull/5150).
 
 ### Sampling a live diagnostic query
 

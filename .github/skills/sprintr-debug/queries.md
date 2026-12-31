@@ -167,6 +167,137 @@ It writes a new file and exits. This export includes `outcome`
 and `status_code`. Its IDs are binary; use `lower(hex(trace_id))` and
 `lower(hex(span_id))` to match the reader's text IDs.
 
+## Investigating a suite
+
+Use the [DuckDB worksheet](#duckdb-worksheet) with a small selection of
+named inputs. These examples use the [Watertown case study](../../../ARCHITECTURE.md#watertown-diagnostic-coverage).
+For each case, find the invocations in the manifests, then pass their
+`capture/` directories to the reader. For example, use
+`--input refusal=/path/to/a/capture --input retry=/path/to/b/capture`.
+The names below are labels you supply. The examples use the container
+job from [run 52467725532](https://github.com/jmacd/watertown/actions/runs/52467725532),
+attempt 1. For a later run, select by fixture and invocation; the GUIDs
+and record numbers will change. Check the coverage query above against
+each manifest before interpreting a missing row.
+
+### Attempt identity
+
+In [044](https://github.com/jmacd/watertown/issues/270), name the rejected
+copy `refusal` and the overwrite `retry`. Start at the proposed writes
+and join outcomes by the address they reference. A left join keeps a
+begin with no observed outcome. Keep multiple outcomes visible too.
+
+```sql
+CREATE TEMP VIEW write_results AS
+SELECT l.target_record AS begin_at, l.source AS outcome_at, f.token AS outcome
+FROM links l JOIN fields f ON f.address = l.source
+WHERE l.role = 'watertown.transaction'
+  AND f.name = 'watertown.transaction.outcome';
+
+SELECT e.source_name, pond.token AS pond, seqno.int_value AS proposed,
+       id.token AS attempt, e.address AS begin_at, r.outcome, r.outcome_at
+FROM events e
+JOIN fields pond ON pond.address = e.address AND pond.name = 'watertown.pond.id'
+JOIN fields seqno ON seqno.address = e.address AND seqno.name = 'watertown.transaction.sequence'
+JOIN fields id ON id.address = e.address AND id.name = 'watertown.transaction.id'
+LEFT JOIN write_results r ON r.begin_at = e.address
+WHERE e.source_name IN ('refusal', 'retry') AND starts_with(e.template, 'write ')
+ORDER BY pond.token, proposed, e.time_ns;
+```
+
+Compare the two IDs at sequence 3. `s:dropped` is an observed guard drop,
+distinct from a missing outcome or an explicit abort. Check how the
+application matches its own persisted records before inferring recovery
+behavior from the trace.
+
+### Effect attribution
+
+In [500](https://github.com/jmacd/watertown/issues/272), name the backup
+attachment `attach` and the explicit push `push`. Select the same remote
+in both invocations. Inspect the tip, publication and acknowledgement on
+their original records, and count object effects separately.
+
+```sql
+SELECT e.source_name, e.address, f.name, f.token
+FROM events e JOIN fields f USING (address)
+WHERE e.source_name IN ('attach', 'push')
+  AND f.name IN ('watertown.push.tip', 'watertown.push.decision',
+                 'watertown.push.publication', 'watertown.push.acknowledgement',
+                 'watertown.push.acknowledged_tip')
+ORDER BY e.time_ns, e.address, f.name;
+
+SELECT e.source_name, f.token, count(DISTINCT e.address) AS effects
+FROM events e JOIN fields f USING (address)
+WHERE e.source_name IN ('attach', 'push') AND f.name = 'watertown.push.effect'
+GROUP BY ALL;
+```
+
+The attachment created 18 objects. The explicit push found `s:exact`
+for that same tip. Confirm the early return in the source. A populated
+bucket after both commands cannot identify the writer.
+
+### Decision coverage
+
+In [730](https://github.com/jmacd/watertown/issues/269), select the first
+three materializations of `/metrics/cpu.series` as `bootstrap`, `idle`
+and `append`. Pair the decision with its reason and the result with its
+row count. These are two different events.
+
+```sql
+SELECT e.source_name, e.address, choice.name, choice.token AS decision_or_outcome,
+       detail.token AS reason_or_rows
+FROM events e JOIN fields choice USING (address)
+LEFT JOIN fields detail ON detail.address = e.address AND detail.name =
+  CASE choice.name
+    WHEN 'watertown.materialize.decision' THEN 'watertown.materialize.reason'
+    WHEN 'watertown.materialize.outcome' THEN 'watertown.materialize.rows_written'
+  END
+WHERE e.source_name IN ('bootstrap', 'idle', 'append')
+  AND choice.name IN ('watertown.materialize.decision', 'watertown.materialize.outcome')
+ORDER BY e.time_ns, e.address;
+```
+
+Both warm reads chose `s:verify_history` for `s:missing_lineage`, even
+though the idle tick wrote zero rows and the append wrote one. A target
+watermark tail scan and verification of the source history can coexist.
+
+### Redundant execution
+
+In [051](https://github.com/jmacd/watertown/issues/271), use `ingest` for
+the `pond run /system/run/10-well` invocation with execution GUID
+`d64059e84c874c71b03cda84d6eb070b`. Create `write_results` as in
+[Attempt identity](#attempt-identity). Match the child begin to the factory result
+by **both** parent address and execution ordinal. The result names the
+configured path; the child's own outcome links to the child begin.
+
+```sql
+SELECT child.target_record AS parent_at, child.source AS child_at,
+       factory.source AS factory_at, path.token AS node, r.outcome, r.outcome_at
+FROM links child JOIN events e ON e.address = child.source
+JOIN fields n ON n.address = child.source AND n.name = 'watertown.post_commit.execution_sequence'
+JOIN links factory ON factory.target_record = child.target_record
+  AND factory.role = 'watertown.transaction'
+JOIN fields k ON k.address = factory.source AND k.name = n.name AND k.int_value = n.int_value
+JOIN fields path ON path.address = factory.source AND path.name = 'watertown.file.path'
+LEFT JOIN write_results r ON r.begin_at = child.source
+WHERE e.source_name = 'ingest' AND child.role = 'watertown.transaction.parent';
+
+SELECT e.address, f.name, f.token
+FROM events e JOIN fields f USING (address)
+WHERE e.source_name = 'ingest'
+  AND f.name IN ('watertown.ingest.source', 'watertown.ingest.decision',
+                 'watertown.ingest.start_offset', 'watertown.ingest.end_offset',
+                 'watertown.ingest.observed_bytes')
+ORDER BY e.time_ns, e.address, f.name;
+```
+
+Compare the path with the explicit target in the manifest, not just the
+factory type. The parent appended `[3618, 7236)` at `69:479`. The child
+saw size and offset 7236 at `69:1187` and reported `s:unchanged` at
+`69:1189`. Check for different
+arguments, new input or intervening hooks before treating a repeat as
+avoidable.
+
 ## OTAP logs schema and interpretation
 
 - Each `logs` row is one event. Within **one input and `_part_id`**, join
