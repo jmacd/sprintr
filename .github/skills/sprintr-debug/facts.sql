@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: Apache-2.0
--- Run in one live sprintr-serve scratch index directory, not in the raw
--- capture. These temporary DuckDB views reuse the native reader's joins.
+-- Use this file in a live reader's scratch index. Suite exports prepend
+-- their own table bindings. Neither worksheet runs in a raw capture.
 CREATE TEMP VIEW events AS
 SELECT r.address, r.source_name, r.guid, r.tid, r.seq, r.ts AS time_ns,
        r.trace_id, r.span_id, r.logger, r.stmt, s.kind, s.template,

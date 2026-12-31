@@ -22,6 +22,14 @@ use std::{
     sync::Arc,
 };
 
+pub(super) mod suite;
+
+#[derive(Clone, Copy, PartialEq)]
+enum IndexMode {
+    Interactive,
+    Suite,
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct Input {
     pub name: String,
@@ -100,6 +108,26 @@ impl Recording {
                 .canonicalize()
                 .map_err(|e| err(format!("{}: {e}", input.root.display())))?;
         }
+        let mut db = Self::new(inputs, scratch, budget)?;
+        db.index(IndexMode::Interactive).await?;
+        let stats = db
+            .rows(
+                "SELECT count(*) AS n,coalesce(min(ts),0) AS first_ns FROM records",
+                vec![],
+            )
+            .await?
+            .pop()
+            .ok_or_else(|| err("missing recording statistics"))?;
+        db.total = stats["n"]
+            .as_i64()
+            .ok_or_else(|| err("missing recording count"))?;
+        db.first_ns = stats["first_ns"]
+            .as_i64()
+            .ok_or_else(|| err("missing recording origin"))?;
+        Ok(db)
+    }
+
+    fn new(inputs: Vec<Input>, scratch: Option<&Path>, budget: usize) -> io::Result<Self> {
         let tmp = match scratch {
             Some(path) => tempfile::tempdir_in(path)?,
             None => tempfile::tempdir()?,
@@ -244,31 +272,14 @@ impl Recording {
                 Ok(ColumnarValue::Array(Arc::new(out.finish())))
             }),
         ));
-        let mut db = Self {
+        Ok(Self {
             ctx,
             inputs,
             symbols: Default::default(),
             _scratch: tmp,
             total: 0,
             first_ns: 0,
-        };
-        db.register_inputs().await?;
-        db.index().await?;
-        let stats = db
-            .rows(
-                "SELECT count(*) AS n,coalesce(min(ts),0) AS first_ns FROM records",
-                vec![],
-            )
-            .await?
-            .pop()
-            .ok_or_else(|| err("missing recording statistics"))?;
-        db.total = stats["n"]
-            .as_i64()
-            .ok_or_else(|| err("missing recording count"))?;
-        db.first_ns = stats["first_ns"]
-            .as_i64()
-            .ok_or_else(|| err("missing recording origin"))?;
-        Ok(db)
+        })
     }
 
     async fn ddl(&self, sql: &str) -> io::Result<()> {
@@ -337,7 +348,7 @@ impl Recording {
 
     // Namespace the physical partition before any join, including resource and
     // scope attribution. Normalize optional Arrow columns separately per root.
-    async fn register_inputs(&self) -> io::Result<()> {
+    async fn register_inputs(&self, mode: IndexMode) -> io::Result<()> {
         for table in ["logs", "log_attrs", "resource_attrs", "scope_attrs"] {
             let mut selects = Vec::new();
             for (i, input) in self.inputs.iter().enumerate() {
@@ -362,14 +373,20 @@ impl Recording {
                         format!("arrow_cast(NULL,'{ty}')")
                     }
                 };
+                let source_name = if mode == IndexMode::Suite {
+                    // The verified staging tree prefixes each physical part with the manifest GUID.
+                    "substr(_part_id,1,32)".to_owned()
+                } else {
+                    format!("'{}'", input.name.replace('\'', "''"))
+                };
                 let columns=match table{
                     "logs"=>format!(
-                        "'{}' AS source_name,cast(id AS BIGINT) AS rid,cast(time_unix_nano AS BIGINT) AS ts,
+                        "{source_name} AS source_name,cast(id AS BIGINT) AS rid,cast(time_unix_nano AS BIGINT) AS ts,
                          cast(get_field(resource,'id') AS BIGINT) AS resource_id,
                          cast(get_field(scope,'id') AS BIGINT) AS scope_id,
                          cast(get_field(scope,'name') AS VARCHAR) AS logger,
                          encode({},'hex') AS trace_id,encode({},'hex') AS span_id,{} AS flags",
-                        input.name.replace('\'',"''"),optional("trace_id","Binary"),optional("span_id","Binary"),optional("flags","Int64")),
+                        optional("trace_id","Binary"),optional("span_id","Binary"),optional("flags","Int64")),
                     // OTAP may omit an all-zero numeric column. Only rows carrying
                     // the corresponding AnyValue tag denote a measured zero.
                     "log_attrs"=>format!(
@@ -395,7 +412,8 @@ impl Recording {
         Ok(())
     }
 
-    async fn index(&self) -> io::Result<()> {
+    async fn index(&self, mode: IndexMode) -> io::Result<()> {
+        self.register_inputs(mode).await?;
         for (table, key, dim) in [
             ("resource_attrs", "log.guid", "resource"),
             ("scope_attrs", "log.thread", "scope"),
@@ -462,15 +480,17 @@ impl Recording {
             HAVING count(template)<>count(*) OR min(template)<>max(template) OR count(DISTINCT coalesce(kind,''))>1 LIMIT 1",vec![]).await?.is_empty() {
             return Err(err("invalid or conflicting format for a statement definition"));
         }
-        if self.inputs.len() > 1 {
-            if let Some(bad) = self
-                .rows(
-                    "SELECT key FROM attrs WHERE starts_with(key,'defs.log.relation:')
+        if mode == IndexMode::Suite || self.inputs.len() > 1 {
+            // Suite exports compare shapes across all groups, not just these inputs.
+            if mode == IndexMode::Interactive
+                && let Some(bad) = self
+                    .rows(
+                        "SELECT key FROM attrs WHERE starts_with(key,'defs.log.relation:')
                  GROUP BY key HAVING count(DISTINCT sprintr_relation_shape(raw))>1 LIMIT 1",
-                    vec![],
-                )
-                .await?
-                .first()
+                        vec![],
+                    )
+                    .await?
+                    .first()
             {
                 return Err(err(format!(
                     "incompatible recording schemas for {}",
@@ -555,17 +575,24 @@ impl Recording {
             return Err(err(format!("reference at {} {} does not match its declared role",
                 bad["source"],bad["field"])));
         }
-        self.materialize("span_attributes", include_str!("span_attributes.sql"))
-            .await?;
-        // Assign equal long values a single exact token in a spillable sort.
-        // Interactive aggregates need only the short token, never the bulk text.
-        self.materialize("attribute_values", "SELECT address,name,slot_owner,arg_label,field,ty,
+        if mode == IndexMode::Suite {
+            // Keep exact long values for comparisons across independently indexed groups.
+            self.materialize("attribute_values", "SELECT address,name,slot_owner,arg_label,field,ty,
+                concat(CASE ty WHEN 1 THEN 's:' WHEN 2 THEN 'i:' WHEN 3 THEN 'f:' ELSE 'r:' END,val) AS value,
+                substr(val,1,128) AS label,length(val)>128 AS shortened FROM attr_occurrences").await?;
+        } else {
+            self.materialize("span_attributes", include_str!("span_attributes.sql"))
+                .await?;
+            // Assign equal long values a single exact token in a spillable sort.
+            // Interactive aggregates need only the short token, never the bulk text.
+            self.materialize("attribute_values", "SELECT address,name,slot_owner,arg_label,field,ty,
             concat(CASE ty WHEN 1 THEN 's:' WHEN 2 THEN 'i:' WHEN 3 THEN 'f:' ELSE 'r:' END,val) AS value,
             substr(val,1,128) AS label,length(val)>128 AS shortened
             FROM attr_occurrences WHERE length(val)<=256
             UNION ALL
             SELECT address,name,slot_owner,arg_label,field,ty,concat('at:',min(occurrence) OVER (PARTITION BY slot_owner,name,ty,val)) AS value,
             substr(val,1,128) AS label,true AS shortened FROM attr_occurrences WHERE length(val)>256").await?;
+        }
         self.ctx.deregister_table("attr_occurrences").map_err(err)?;
         std::fs::remove_file(self._scratch.path().join("attr_occurrences.parquet"))?;
         self.ddl(include_str!("otel_spans.sql")).await?;
@@ -576,6 +603,9 @@ impl Recording {
                 encode(arrow_cast(s.parent_span_id,'Binary'),'hex') AS parent,
                 substr(s.name,1,512) AS name,s.start_time_unix_nano AS t0,s.end_time_unix_nano AS t1,
                 s.duration_ns,s.start_record,s.end_record,s.starts,s.ends FROM otel_spans s").await?;
+        if mode == IndexMode::Suite {
+            return Ok(());
+        }
         self.materialize(
             "global_types",
             "WITH declarations AS (

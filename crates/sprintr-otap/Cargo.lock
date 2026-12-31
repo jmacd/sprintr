@@ -4553,6 +4553,7 @@ dependencies = [
  "arrow-ipc",
  "arrow-json",
  "axum",
+ "blake3",
  "clap",
  "datafusion",
  "event-listener",
@@ -4572,6 +4573,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-stream",
+ "walkdir",
 ]
 
 [[package]]

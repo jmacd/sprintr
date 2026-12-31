@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Loopback browser for a finished, partitioned sprintr OTAP logs recording.
+//! Browse a finished OTAP recording or export facts from a recorded suite.
 
 mod entity_graph;
 mod pivots;
@@ -28,7 +28,7 @@ use tokio::{net::TcpListener, sync::Semaphore};
 #[derive(Parser)]
 struct Options {
     /// Recording directory containing logs, log_attrs, resource_attrs and scope_attrs.
-    #[arg(required_unless_present = "input", conflicts_with = "input")]
+    #[arg(required_unless_present_any = ["input", "suite"], conflicts_with_all = ["input", "suite"])]
     parquet: Option<PathBuf>,
     /// Named recording directory; repeat to compare recordings.
     #[arg(long, value_name = "NAME=DIRECTORY")]
@@ -48,6 +48,22 @@ struct Options {
     /// Write reconstructed spans to a new Parquet file instead of serving HTTP.
     #[arg(long, value_name = "NEW_FILE")]
     export_spans: Option<PathBuf>,
+    /// Discover Watertown manifests recursively. Repeat for distinct jobs in one run.
+    #[arg(long, value_name = "JOB=DIRECTORY", requires = "export_facts",
+          conflicts_with_all = ["input", "export_spans", "symbols", "port"])]
+    suite: Vec<Input>,
+    /// Validate the suite, export a private Parquet dataset and exit without serving.
+    #[arg(long, value_name = "NEW_DIRECTORY", requires = "suite")]
+    export_facts: Option<PathBuf>,
+    /// Source revision of the recorded program, not the reader.
+    #[arg(long, requires = "suite")]
+    revision: Option<String>,
+    /// CI run attempt for all supplied jobs.
+    #[arg(long, requires = "suite")]
+    attempt: Option<std::num::NonZeroU32>,
+    /// Require the same executions as an earlier inventory of these inputs.
+    #[arg(long, requires = "suite", value_name = "INVENTORY.jsonl")]
+    expect: Option<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -151,6 +167,18 @@ async fn main() -> io::Result<()> {
         .checked_mul(1 << 20)
         .filter(|n| *n > 0)
         .ok_or_else(|| io::Error::other("invalid memory budget"))?;
+    if let Some(out) = o.export_facts {
+        return recording::suite::export(
+            o.suite,
+            &out,
+            o.revision,
+            o.attempt,
+            o.expect.as_deref(),
+            o.scratch.as_deref(),
+            budget,
+        )
+        .await;
+    }
     let mut db = match o.parquet {
         Some(root) => Recording::open(&root, o.scratch.as_deref(), budget).await?,
         None => Recording::open_inputs(o.input, o.scratch.as_deref(), budget).await?,

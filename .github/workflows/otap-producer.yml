@@ -10,7 +10,10 @@ on:
       - crates/sprintr-otap/benches/**
       - crates/sprintr-otap/src/lib.rs
       - crates/sprintr-otap/src/browser/otel_spans.sql
+      - crates/sprintr-otap/src/browser/main.rs
       - crates/sprintr-otap/src/browser/recording.rs
+      - crates/sprintr-otap/src/browser/recording/**
+      - .github/skills/sprintr-debug/facts.sql
       - crates/sprintr-otap/src/browser/queries/canvas/tests.rs
       - crates/sprintr-otap/src/recording.rs
       - crates/sprintr-otap/src/recording/**
@@ -89,5 +92,5 @@ jobs:
           echo '```' >> "$GITHUB_STEP_SUMMARY"
       - name: Check native OTAP and mixed-thread Parquet readback
         run: cargo test --locked --manifest-path crates/sprintr-otap/Cargo.toml --features "$OTAP_TEST_FEATURES" --lib
-      - name: Check projected span results
-        run: cargo test --locked --manifest-path crates/sprintr-otap/Cargo.toml --features "$OTAP_TEST_FEATURES" --bin sprintr-serve -- span_status_comes_only_from_the_returned_result wide_end_keeps_measures_queryable_and_renders_the_linked_failure
+      - name: Check projected span results and suite exports
+        run: cargo test --locked --manifest-path crates/sprintr-otap/Cargo.toml --features "$OTAP_TEST_FEATURES" --bin sprintr-serve -- span_status_comes_only_from_the_returned_result wide_end_keeps_measures_queryable_and_renders_the_linked_failure recording::suite::tests
