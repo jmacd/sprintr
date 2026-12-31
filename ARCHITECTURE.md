@@ -16,8 +16,8 @@ cases. If the evidence cannot decide, identify the missing observation
 and suggest where to record it.
 
 The [Watertown case study](#watertown-diagnostic-coverage) shows how one
-such investigation changed the instrumentation. The next implementation
-priority is [batch investigation of finished recordings](#batch-investigation-of-finished-recordings).
+such investigation changed the instrumentation. The native reader now
+supports [batch investigation of finished recordings](#batch-investigation-of-finished-recordings).
 The longer-term goal is to
 [compile a query into a live diagnostic](#a-diagnostic-port-from-a-query)
 that a person and an agent can explore in the same way.
@@ -1189,31 +1189,35 @@ tracks the separate Watershop and Selfmon rollout.
 
 ### Batch investigation of finished recordings
 
-**Proposed next implementation, before live diagnostics.** Start with a
-suite directory and a question such as "Which writes lack a terminal
-record?" Return the population examined, the matching attempts and the
-addresses needed to open each one in the [native reader](#native-parquet-browser).
-The investigation above needed custom Python, PyArrow and CBOR decoding.
-The existing reader already accepts [multiple named inputs](README.md#otap-parquet);
-reuse its joins and decoding rather than building a second reader.
+**Development branch, 2026-12-31 UTC.** The original investigation used
+custom Python, PyArrow and CBOR decoding. The [offline export](README.md#investigate-a-suite-offline)
+now uses the [native reader](#native-parquet-browser) to answer the same
+questions without a server. The [Watertown adapter](crates/sprintr-otap/src/browser/recording/suite/manifest.rs)
+discovers manifests and verifies file membership, sizes and digests.
+The inventory keeps each execution's GUID, job, fixture, profile and
+relative path, plus revision and CI attempt when supplied.
 
-1. Inventory the inputs. Keep revision, job, fixture, attempt, capture
-   profile and execution GUID with the manifest. Report missing, partial,
-   duplicate or inconsistent inputs separately. Check file digests and
-   event counts where supplied. A failed command can have a complete log.
-2. Make the [facts](.github/skills/sprintr-debug/facts.sql) queryable
-   without running a web server. Process recordings under a memory budget
-   with private scratch space. Preserve typed slots, unresolved references
-   and original record addresses across inputs. Keep application-specific
-   fields and manifest conventions in the recipes and input adapters.
-3. Compare like populations across revisions. Show additions and omissions,
-   distinguish repeated jobs from distinct cases, and let a reader go from
-   an aggregate to the exact evidence and source revision behind it.
+The reader processes whole executions in groups under the DataFusion
+query memory budget. Staging prefixes each physical partition with the
+expected GUID. The reader checks it against the GUID decoded from the
+resource and compares the event count with the manifest. It publishes
+the directory only after every group passes. A failed command can have
+a complete recording.
 
-For acceptance, reproduce the counts above and the two separate attempts
-in 044. Withhold one recording and require the report to identify the gap
-against the inventory rather than count the missing effect as zero. Use
-the same closed inputs as a reference for later live queries.
+The [export worksheet](crates/sprintr-otap/src/browser/recording/suite.sql)
+resolves references and pairs span endpoints across groups before
+exposing the same [facts](.github/skills/sprintr-debug/facts.sql) as the
+interactive reader. Original record addresses lead back to each input.
+Use [population comparisons](.github/skills/sprintr-debug/queries.md#compare-suite-populations)
+to distinguish changes in the work from changes in the jobs that ran.
+
+On the merged Watertown recordings above, the export recovered 2,459
+executions, 2,885,519 events and 789,296 paired spans. All 77 failed
+commands had resolved exception chains. The two writes in 044 retained
+their separate attempt IDs and outcomes. Withholding the rejected copy
+from an 80-recording selection and supplying its previous inventory
+identified the missing GUID and prevented publication. Without an
+independent inventory a wholly absent recording cannot be detected.
 
 ### Graph navigation
 

@@ -40,9 +40,12 @@ and what evidence would change that conclusion?"
 ## 3. Read the facts
 
 Use [the headless reader and query recipes](queries.md) for closed OTAP
-logs. Start with the vocabulary and statement frequencies, then inspect
-one exact record. For bulk analysis, [facts.sql](facts.sql) exposes the
-reader's decoded tables to DuckDB. For JSON Lines, replay the whole stream
+logs. For Watertown suites, [export the facts](../../../README.md#investigate-a-suite-offline)
+once per run and [compare the inventories](queries.md#compare-suite-populations)
+before interpreting changes in counts. Use the export's own `facts.sql`.
+For an active reader's temporary index, use [facts.sql](facts.sql) instead.
+Start with the vocabulary and statement frequencies, then inspect one
+exact record. For JSON Lines, replay the whole stream
 from startup with `sprintr replay FILE`; use [the JSON reader](../../../README.md#json-lines)
 for structured inspection. Never cut off earlier definitions before decoding.
 

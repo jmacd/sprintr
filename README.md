@@ -782,6 +782,51 @@ direct uses. The second brings in the work each request did around them.
 | `--port N` | Loopback port. Default `0` selects an available port. |
 | `--symbols FILE` | Repeat for matching local executables or debug objects. |
 | `--export-spans NEW_FILE` | Write a Parquet file and exit instead of serving. Use separately from `--symbols`. |
+| `--suite JOB=DIRECTORY` | Discover closed Watertown recordings recursively. Repeat for each job in one run. |
+| `--export-facts NEW_DIRECTORY` | With `--suite`, validate the recordings and publish queryable facts without starting HTTP. |
+| `--revision SHA --attempt N` | Optional provenance of the recorded program and CI attempt. |
+| `--expect INVENTORY.jsonl` | Require the same jobs, execution GUIDs and manifest digests as an earlier export of these inputs. |
+
+### Investigate a suite offline
+
+Use the `sprintr-serve` binary built [above](#otap-parquet). Give each
+extracted artifact its own job name. For example, from a directory
+containing three unpacked jobs:
+
+```sh
+"$reader" --suite container=integration --suite compose=compose --suite browser=browser \
+    --revision "$producer_sha" --attempt 1 --export-facts run-0001
+cd run-0001
+duckdb -bail -init facts.sql
+```
+
+Set `reader` to the binary's absolute path and `producer_sha` to the
+revision that produced the recordings. Omit provenance you don't know.
+The Rust export needs neither DuckDB nor a browser. The included DuckDB
+worksheet opens the finished dataset:
+
+```sql
+SELECT job, count(*) AS invocations, count(DISTINCT fixture) AS fixtures,
+       sum(events) AS events, count(*) FILTER (WHERE command_outcome = 'error') AS failures
+FROM inventory GROUP BY job;
+```
+
+The reader checks each `watertown.sprintr.v1` manifest and its sibling
+`capture/`: file membership, sizes, BLAKE3 digests, execution identity,
+event count and statement coverage. A failed command is valid evidence.
+An incomplete, duplicated or inconsistent recording stops publication.
+If a whole invocation disappears, detection needs a prior inventory:
+repeat the export to a new destination with `--expect run-0001/inventory.jsonl`.
+For a different run use the [population comparison](.github/skills/sprintr-debug/queries.md#compare-suite-populations)
+instead; executions will have new identities.
+
+Keep inputs immutable and the output and scratch directories outside them. Treat
+the export as private: the inventory includes the recorded arguments
+and the Parquet files include full field values. `--memory-mib` controls
+the DataFusion pool for each group, not total process memory or a later
+DuckDB session. Allow scratch space for a group of verified inputs and
+its indexes. Use `inventory.job` and `inventory.path` to find the original
+`capture/` under the corresponding job root for closer inspection.
 
 ### Which view answers my question?
 

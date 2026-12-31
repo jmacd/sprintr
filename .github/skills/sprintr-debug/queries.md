@@ -169,8 +169,96 @@ and `status_code`. Its IDs are binary; use `lower(hex(trace_id))` and
 
 ## Investigating a suite
 
-Use the [DuckDB worksheet](#duckdb-worksheet) with a small selection of
-named inputs. These examples use the [Watertown case study](../../../ARCHITECTURE.md#watertown-diagnostic-coverage).
+For a [suite export](../../../README.md#investigate-a-suite-offline), run
+`duckdb -bail -init facts.sql` in the new directory. The export exposes
+`inventory` plus the same `events`, `fields`, `measurements`, `links` and
+`spans` views as the [interactive reader's worksheet](#duckdb-worksheet).
+`events.source_name` is the manifest GUID. Join `events.guid` to
+`inventory.execution_guid` for job, fixture, invocation and source path.
+The export keeps full typed tokens, including long values; `label` can
+still be shortened. Resolve links across all groups before filtering.
+
+### Compare suite populations
+
+In the later export, compare with a sibling `before` export. Count each
+invocation once. Keep the job in the key so a duplicate Compose pass or
+a missing browser job stays visible. Compare the same capture profiles.
+
+```sql
+WITH previous AS (
+  SELECT job, fixture, command, command_outcome, writer, stack_depth, count(*) AS n
+  FROM read_json_auto('../before/inventory.jsonl', format='newline_delimited')
+  GROUP BY ALL
+), current_run AS (
+  SELECT job, fixture, command, command_outcome, writer, stack_depth, count(*) AS n
+  FROM inventory GROUP BY ALL
+)
+SELECT job, fixture, command, command_outcome, writer, stack_depth,
+       coalesce(previous.n, 0) AS before_n, coalesce(current_run.n, 0) AS after_n
+FROM previous FULL JOIN current_run
+  USING (job, fixture, command, command_outcome, writer, stack_depth)
+WHERE previous.n IS DISTINCT FROM current_run.n ORDER BY ALL;
+```
+
+Matching counts are a starting point. Check inputs, order and side effects
+before pairing commands. To check the root outcome against the manifest,
+start with the inventory so an absent span stays visible:
+
+```sql
+WITH roots AS (
+  SELECT e.guid, e.address AS root_at, s.end_record, f.token
+  FROM events e LEFT JOIN spans s ON s.start_record = e.address
+  LEFT JOIN fields f ON f.address = s.end_record AND f.name = 'span.outcome'
+  WHERE e.kind = 'SPAN_START' AND e.template = 'pond'
+)
+SELECT i.job, i.fixture, i.execution_guid, i.command_outcome,
+       count(r.root_at) AS roots, min(r.end_record) AS example_end
+FROM inventory i LEFT JOIN roots r ON i.execution_guid = r.guid
+GROUP BY ALL
+HAVING count(r.root_at) <> 1 OR count(r.token) <> 1
+    OR min(r.token) <> CASE i.command_outcome WHEN 'success' THEN 's:ok' ELSE 's:err' END;
+```
+
+### Follow returned failures
+
+After checking outcomes, keep only the relevant links for the recursive
+walk. A missing target, cycle or depth limit leaves an unanswered question,
+not a terminal cause. Compare the full `target` (including the definition)
+when asking whether two reports refer to the same exception.
+
+```sql
+CREATE TEMP TABLE failures AS
+SELECT source, role, target, target_record, resolved FROM links
+WHERE role IN ('span.outcome.error', 'watertown.run.outcome.error', 'exception.cause');
+
+WITH RECURSIVE chain(guid, role, origin, depth) AS (
+  SELECT e.guid, f.role, f.target_record, 1
+  FROM failures f JOIN events e ON f.source = e.address
+  LEFT JOIN spans s ON e.address = s.end_record
+  WHERE f.role = 'watertown.run.outcome.error'
+     OR (f.role = 'span.outcome.error' AND s.name = 'pond')
+  UNION ALL
+  SELECT c.guid, c.role, f.target_record, c.depth + 1
+  FROM chain c JOIN failures f ON c.origin = f.source
+  WHERE f.role = 'exception.cause' AND c.depth < 32
+)
+SELECT c.role, count(*) AS reports,
+       count(*) FILTER (WHERE e.template = 'opaque Rust error') AS opaque,
+       count(*) FILTER (WHERE e.address IS NULL OR more.source IS NOT NULL) AS unresolved
+FROM chain c LEFT JOIN events e ON e.address = c.origin
+LEFT JOIN failures more ON c.origin = more.source AND more.role = 'exception.cause'
+WHERE more.source IS NULL OR c.depth = 32
+GROUP BY c.role;
+```
+
+Reconcile the report counts with the failed commands in `inventory`.
+An absent `.error` link contributes no row to this walk. For an individual
+diagnosis, select `c.guid`, `c.origin`, `e.template` and the fields at that
+address before grouping.
+
+### Select the examples
+
+These examples use the [Watertown case study](../../../ARCHITECTURE.md#watertown-diagnostic-coverage).
 For each case, find the invocations in the manifests, then pass their
 `capture/` directories to the reader. For example, use
 `--input refusal=/path/to/a/capture --input retry=/path/to/b/capture`.
@@ -180,6 +268,18 @@ attempt 1. For a later run, select by fixture and invocation; the GUIDs
 and record numbers will change. Check the coverage query above against
 each manifest before interpreting a missing row.
 
+Alternatively, in the suite export substitute execution GUIDs for these
+labels in the `source_name` predicates. Locate them with the query below.
+For repeated joins, materialize the few roles and fields you need once
+instead of expanding the full views on every join.
+
+```sql
+SELECT fixture, command, command_outcome, started_at, execution_guid, path
+FROM inventory WHERE job = 'container'
+  AND left(fixture, 3) IN ('044', '051', '500', '730')
+ORDER BY fixture, started_at;
+```
+
 ### Attempt identity
 
 In [044](https://github.com/jmacd/watertown/issues/270), name the rejected
@@ -188,18 +288,24 @@ and join outcomes by the address they reference. A left join keeps a
 begin with no observed outcome. Keep multiple outcomes visible too.
 
 ```sql
-CREATE TEMP VIEW write_results AS
+CREATE TEMP TABLE write_results AS
 SELECT l.target_record AS begin_at, l.source AS outcome_at, f.token AS outcome
 FROM links l JOIN fields f ON f.address = l.source
 WHERE l.role = 'watertown.transaction'
   AND f.name = 'watertown.transaction.outcome';
 
+CREATE TEMP TABLE write_fields AS
+SELECT address, name, token, int_value FROM fields
+WHERE name IN ('watertown.pond.id', 'watertown.transaction.sequence',
+               'watertown.transaction.id', 'watertown.post_commit.execution_sequence',
+               'watertown.file.path');
+
 SELECT e.source_name, pond.token AS pond, seqno.int_value AS proposed,
        id.token AS attempt, e.address AS begin_at, r.outcome, r.outcome_at
 FROM events e
-JOIN fields pond ON pond.address = e.address AND pond.name = 'watertown.pond.id'
-JOIN fields seqno ON seqno.address = e.address AND seqno.name = 'watertown.transaction.sequence'
-JOIN fields id ON id.address = e.address AND id.name = 'watertown.transaction.id'
+JOIN write_fields pond ON pond.address = e.address AND pond.name = 'watertown.pond.id'
+JOIN write_fields seqno ON seqno.address = e.address AND seqno.name = 'watertown.transaction.sequence'
+JOIN write_fields id ON id.address = e.address AND id.name = 'watertown.transaction.id'
 LEFT JOIN write_results r ON r.begin_at = e.address
 WHERE e.source_name IN ('refusal', 'retry') AND starts_with(e.template, 'write ')
 ORDER BY pond.token, proposed, e.time_ns;
@@ -244,10 +350,14 @@ and `append`. Pair the decision with its reason and the result with its
 row count. These are two different events.
 
 ```sql
+CREATE TEMP TABLE materialization AS
+SELECT address, name, token FROM fields
+WHERE starts_with(name, 'watertown.materialize.');
+
 SELECT e.source_name, e.address, choice.name, choice.token AS decision_or_outcome,
        detail.token AS reason_or_rows
-FROM events e JOIN fields choice USING (address)
-LEFT JOIN fields detail ON detail.address = e.address AND detail.name =
+FROM events e JOIN materialization choice USING (address)
+LEFT JOIN materialization detail ON detail.address = e.address AND detail.name =
   CASE choice.name
     WHEN 'watertown.materialize.decision' THEN 'watertown.materialize.reason'
     WHEN 'watertown.materialize.outcome' THEN 'watertown.materialize.rows_written'
@@ -265,20 +375,24 @@ watermark tail scan and verification of the source history can coexist.
 
 In [051](https://github.com/jmacd/watertown/issues/271), use `ingest` for
 the `pond run /system/run/10-well` invocation with execution GUID
-`d64059e84c874c71b03cda84d6eb070b`. Create `write_results` as in
-[Attempt identity](#attempt-identity). Match the child begin to the factory result
+`d64059e84c874c71b03cda84d6eb070b`. Create `write_results` and `write_fields`
+as in [Attempt identity](#attempt-identity). Match the child begin to the factory result
 by **both** parent address and execution ordinal. The result names the
 configured path; the child's own outcome links to the child begin.
 
 ```sql
+CREATE TEMP TABLE handoffs AS
+SELECT source, role, target_record FROM links
+WHERE role IN ('watertown.transaction', 'watertown.transaction.parent');
+
 SELECT child.target_record AS parent_at, child.source AS child_at,
        factory.source AS factory_at, path.token AS node, r.outcome, r.outcome_at
-FROM links child JOIN events e ON e.address = child.source
-JOIN fields n ON n.address = child.source AND n.name = 'watertown.post_commit.execution_sequence'
-JOIN links factory ON factory.target_record = child.target_record
+FROM handoffs child JOIN events e ON e.address = child.source
+JOIN write_fields n ON n.address = child.source AND n.name = 'watertown.post_commit.execution_sequence'
+JOIN handoffs factory ON factory.target_record = child.target_record
   AND factory.role = 'watertown.transaction'
-JOIN fields k ON k.address = factory.source AND k.name = n.name AND k.int_value = n.int_value
-JOIN fields path ON path.address = factory.source AND path.name = 'watertown.file.path'
+JOIN write_fields k ON k.address = factory.source AND k.name = n.name AND k.int_value = n.int_value
+JOIN write_fields path ON path.address = factory.source AND path.name = 'watertown.file.path'
 LEFT JOIN write_results r ON r.begin_at = child.source
 WHERE e.source_name = 'ingest' AND child.role = 'watertown.transaction.parent';
 
