@@ -39,9 +39,10 @@ and what evidence would change that conclusion?"
 
 ## 3. Read the facts
 
-Use [the headless reader and query recipes](queries.md) for closed OTAP
-logs. For Watertown suites, [export the facts](../../../README.md#investigate-a-suite-offline)
-once per run and [compare the inventories](queries.md#compare-suite-populations)
+Start with [`sprintr query` or `sprintr shell`](queries.md#query-the-parquet-directory)
+over the original OTAP Parquet directory. For verified Watertown coverage,
+[export the facts](../../../README.md#investigate-a-suite-offline) once per
+run and [compare the inventories](queries.md#compare-suite-populations)
 before interpreting changes in counts. Use the export's own `facts.sql`.
 For an active reader's temporary index, use [facts.sql](facts.sql) instead.
 Start with the vocabulary and statement frequencies, then inspect one

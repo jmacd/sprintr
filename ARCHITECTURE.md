@@ -16,8 +16,9 @@ cases. If the evidence cannot decide, identify the missing observation
 and suggest where to record it.
 
 The [Watertown case study](#watertown-diagnostic-coverage) shows how one
-such investigation changed the instrumentation. The native reader now
-supports [batch investigation of finished recordings](#batch-investigation-of-finished-recordings).
+such investigation changed the instrumentation. The native reader supports
+[SQL over recorded streams](#sql-over-recorded-streams) and
+[batch investigation of finished recordings](#batch-investigation-of-finished-recordings).
 The longer-term goal is to
 [compile a query into a live diagnostic](#a-diagnostic-port-from-a-query)
 that a person and an agent can explore in the same way.
@@ -737,6 +738,39 @@ number of recordings and from repeated opens by a reader. The [regression
 cases](crates/sprintr-otap/src/recording/pipeline/tests.rs) alternate
 producers and check both file count and the recovered thread and sequence
 of each event. A small file count alone would miss the attribution bug.
+
+### SQL over recorded streams
+
+[`sprintr query` and `sprintr shell`](README.md#sql-over-recordings)
+give DataFusion a directory to read. The writer can push batches through
+DFE; the reader pulls from closed Parquet files. There are three layers:
+
+1. **OTAP partitions.** The [file provider](crates/sprintr-otap/src/browser/recording/files.rs)
+   discovers `logs`, `log_attrs`, `resource_attrs` and `scope_attrs`.
+   It assigns each `(relative directory, _part_id)` a distinct physical
+   partition so independently allocated row IDs can safely repeat.
+2. **Stream history.** Resource `log.guid` identifies an execution, scope
+   `log.thread` identifies a producer thread, and `log.record` orders its
+   records. A file may carry several threads. One thread may span files.
+   Statements and relation declarations belong to the execution. A
+   reference names an exact record and, for an entity, its definition key.
+3. **[Logical views](crates/sprintr-otap/src/browser/recording/query.rs).**
+   SQL selects events, fields, measurements, entities, links, exceptions
+   and spans. A predicate on a later event leaves its earlier definitions
+   available. A missing link target stays visible with `resolved=false`.
+   Span endpoints pair by trace and span IDs across the snapshot.
+
+Opening the directory checks record identity and statement consistency.
+The reader shares temporary Parquet lookups within the snapshot and
+builds span lookups only when needed. `.refresh` replaces the file list
+and lookups together. A failed interactive refresh keeps the previous
+snapshot. Files already in that snapshot must stay immutable.
+
+The direct reader counted 2,459 streams, 2,885,519 events and 99 exception
+occurrences in the merged Watertown recordings. In fixture 044 it recovered
+eight successful `pond` spans and one failure. A full-directory span
+aggregation exceeded a 512 MiB pool during development. The SQL default
+is a starting point, not a demonstrated memory requirement for that join.
 
 ### Native Parquet browser
 

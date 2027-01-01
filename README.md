@@ -18,6 +18,7 @@ Rust SDK. The examples use the current `sprintr-prototype` crate.
 | I want to... | Start here |
 |---|---|
 | Read a real recording | [Two clients, one counter](#two-clients-one-counter) |
+| Query a directory of OTAP Parquet | [SQL over recordings](#sql-over-recordings) |
 | Investigate a bug or verify a test with an agent | [Sprintr debugging skill](.github/skills/sprintr-debug/SKILL.md) · [Headless queries and DuckDB](.github/skills/sprintr-debug/queries.md) |
 | Instrument my Rust program | [First program](#first-program) · [Messages and fields](#messages-and-fields) |
 | Follow an object through several requests | [Entities and names](#entities-and-names) · [Roles and context](#roles-and-context) |
@@ -672,7 +673,7 @@ I/O operation can still leave a partial line. [Buffer examples and allocation be
 | Signed and floating-point measurements | `i64`, finite `f64` | Native integer and double |
 | Local handles, nested `StructuredValue`, `:?` arguments | Yes | Use scalar fields and qualified references instead. |
 | Published entities, record links, spans, outcomes, exceptions | Yes | Yes, with supported fields and an execution GUID for exception links. |
-| Typical reader | `sprintr replay` or `sprintr browse` | `sprintr-serve` over closed Parquet |
+| Typical reader | `sprintr replay` or `sprintr browse` | `sprintr query`, `sprintr shell` or `sprintr-serve` over closed Parquet |
 
 For example, the `rpc_lock --overflow` demo uses local handles and the
 full `u64` range. Use JSON Lines for it. The native browser's `--locks`
@@ -687,7 +688,7 @@ The default SDK needs neither an executor nor the Arrow workspace.
 | `sprintr-prototype` | `log-bridge` | `log_bridge::LogBridge::record` for an existing Rust `log` logger |
 | `sprintr-prototype` | `otap` | OTAP encoder, `Sink`, `ConcurrentSink`, and `LogRow` |
 | `sprintr-otap` | `recording` | Embedded DFE Parquet export, threaded pipeline, and `recording` example |
-| `sprintr-otap` | `browser` | `sprintr-serve` and span export |
+| `sprintr-otap` | `browser` | `sprintr-serve` for SQL, browsing and export |
 | `sprintr-otap` | `send` | The `send` example for a loopback Arrow Logs receiver |
 | Both | `recording-bench` | Producer profiling and [measurement tools](GUIDE.md#direct-otap-producer-baseline) |
 
@@ -777,7 +778,7 @@ direct uses. The second brings in the work each request did around them.
 |---|---|
 | `DIRECTORY` | One closed recording containing `logs`, `log_attrs`, `resource_attrs`, and `scope_attrs`. |
 | `--input NAME=DIRECTORY` | Repeat instead of the positional directory to compare recordings. |
-| `--memory-mib N` | DataFusion query pool, default 128 MiB. Allow additional process memory. |
+| `--memory-mib N` | DataFusion query pool, default 512 MiB for SQL and 128 MiB otherwise. Allow additional process memory. |
 | `--scratch DIR` | Existing directory for temporary indexes and query spill. |
 | `--port N` | Loopback port. Default `0` selects an available port. |
 | `--symbols FILE` | Repeat for matching local executables or debug objects. |
@@ -786,6 +787,49 @@ direct uses. The second brings in the work each request did around them.
 | `--export-facts NEW_DIRECTORY` | With `--suite`, validate the recordings and publish queryable facts without starting HTTP. |
 | `--revision SHA --attempt N` | Optional provenance of the recorded program and CI attempt. |
 | `--expect INVENTORY.jsonl` | Require the same jobs, execution GUIDs and manifest digests as an earlier export of these inputs. |
+
+### SQL over recordings
+
+Point `sprintr` at a recording or a tree of recordings. DataFusion reads
+the original OTAP Parquet files. You can start with the lock example
+[above](#otap-parquet), without starting the HTTP server:
+
+```sh
+cargo build --locked -p sprintr-cli
+export PATH="${CARGO_TARGET_DIR:-$PWD/target}/debug:${CARGO_TARGET_DIR:-$PWD/crates/sprintr-otap/target}/debug:$PATH"
+sprintr query target/locks-0001 'SELECT * FROM streams'
+sprintr query --json target/locks-0001 'SELECT * FROM exceptions LIMIT 10'
+sprintr shell target/locks-0001
+```
+
+`sprintr` looks for the matching `sprintr-serve` beside its executable,
+then on `PATH`. You can also use `sprintr-serve DIRECTORY --query 'SQL'`
+or `sprintr-serve DIRECTORY --shell` directly. Both commands accept
+`--json` for one JSON object per row.
+
+Use `.tables` to list views. Enter one query at a time, ending with `;`.
+Leave the shell with `.quit`.
+
+```sql
+SELECT guid, tid, records, first_seq, last_seq FROM threads;
+SELECT kind, template, count(*) AS n FROM events
+GROUP BY kind, template ORDER BY n DESC LIMIT 10;
+SELECT role, count(*) AS uses, count(target_record) AS resolved
+FROM links GROUP BY role ORDER BY uses DESC;
+```
+
+`streams` groups records by the resource's `log.guid`. `threads` separates
+each `log.thread` within that execution. `events.source_name` is the relative
+directory, `.` for the root. A filter on one directory can still find a
+statement or referenced record in another. See the [SQL recipes](.github/skills/sprintr-debug/queries.md#query-the-parquet-directory)
+for spans, fields, measurements and failures.
+
+SQL is read-only. Keep existing files immutable. The shell keeps a fixed
+file list until `.refresh` discovers newly closed files and rebuilds the
+snapshot. Use `--scratch DIR` outside the input tree for private temporary
+lookups and spill. `--memory-mib` controls the DataFusion pool; large joins
+can need more than the default. For a Watertown inventory with checks
+against the producer's manifests, use the suite export below.
 
 ### Investigate a suite offline
 

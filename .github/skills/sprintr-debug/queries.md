@@ -1,9 +1,44 @@
 # Reading Sprintr facts without a GUI
 
-Use the native reader for the OTAP joins and CBOR decoding. The HTTP
-queries below work without DuckDB. For ad hoc joins use the optional
-[DuckDB worksheet](#duckdb-worksheet). These are local observations, not
-commands to run against the service being investigated.
+Use the native reader for the OTAP joins and CBOR decoding. These are
+local observations, not commands to run against the service being investigated.
+
+## Query the Parquet directory
+
+Use [the CLI and matching reader](../../../README.md#sql-over-recordings).
+Set `capture` to one closed recording or a directory containing several.
+
+```sh
+sprintr query --json "$capture" 'SELECT count(*) AS executions, sum(records) AS events FROM streams'
+sprintr shell "$capture"
+```
+
+In the shell use `.tables` and `DESCRIBE events;`. Keep one statement per
+prompt, with the final semicolon outside quotes and comments. `.refresh`
+discovers new files. These queries read the original recordings, including
+earlier definitions outside the selected events:
+
+```sql
+SELECT source_name, guid, count(*) AS events,
+       count(*) FILTER (WHERE statement_origin IS NULL) AS missing_statements
+FROM events GROUP BY source_name, guid ORDER BY events DESC LIMIT 20;
+
+SELECT name, unit, instrument, temporality, count(*) AS readings
+FROM measurements GROUP BY name, unit, instrument, temporality
+ORDER BY readings DESC LIMIT 20;
+
+SELECT s.name, s.end_record, l.target, l.resolved, x.template, x.cause
+FROM spans s LEFT JOIN links l
+  ON l.source=s.end_record AND l.role='span.outcome.error'
+LEFT JOIN exceptions x ON x.address=l.target_record
+WHERE s.outcome='err' LIMIT 20;
+```
+
+Join `fields.address` to an event for argument slots and exact typed tokens.
+Use `statements` by `(guid, stmt)` and `entities` by `(origin, entity_key)`.
+`source_name` is a relative path; `guid` is the execution. Compare coverage
+to the producer's inventory independently. For verified manifest digests
+and comparisons across runs, see [suite investigations](#investigating-a-suite).
 
 ## Open a recording
 
