@@ -8,8 +8,17 @@ on:
       - crates/sprintr-message/src/argument.rs
       - crates/sprintr-message/src/lib.rs
       - crates/sprintr-otap/benches/**
+      - crates/sprintr-otap/Cargo.toml
+      - crates/sprintr-otap/Cargo.lock
+      - crates/sprintr-otap/examples/recording.rs
       - crates/sprintr-otap/src/lib.rs
+      - crates/sprintr-otap/src/browser/attribute_values.sql
       - crates/sprintr-otap/src/browser/otel_spans.sql
+      - crates/sprintr-otap/src/browser/span_starts.sql
+      - crates/sprintr-otap/src/browser/span_intervals.sql
+      - crates/sprintr-otap/src/browser/sql.rs
+      - crates/sprintr-otap/src/browser/sql/**
+      - crates/sprintr-cli/src/main.rs
       - crates/sprintr-otap/src/browser/main.rs
       - crates/sprintr-otap/src/browser/recording.rs
       - crates/sprintr-otap/src/browser/recording/**
@@ -92,5 +101,17 @@ jobs:
           echo '```' >> "$GITHUB_STEP_SUMMARY"
       - name: Check native OTAP and mixed-thread Parquet readback
         run: cargo test --locked --manifest-path crates/sprintr-otap/Cargo.toml --features "$OTAP_TEST_FEATURES" --lib
-      - name: Check projected span results and suite exports
-        run: cargo test --locked --manifest-path crates/sprintr-otap/Cargo.toml --features "$OTAP_TEST_FEATURES" --bin sprintr-serve -- span_status_comes_only_from_the_returned_result wide_end_keeps_measures_queryable_and_renders_the_linked_failure recording::suite::tests
+      - name: Check SQL, projected span results and suite exports
+        run: cargo test --locked --manifest-path crates/sprintr-otap/Cargo.toml --features "$OTAP_TEST_FEATURES" --bin sprintr-serve -- sql::tests span_status_comes_only_from_the_returned_result wide_end_keeps_measures_queryable_and_renders_the_linked_failure recording::suite::tests
+      - name: Query the lock example through the CLI
+        shell: bash
+        run: |
+          cargo build --locked -p sprintr-cli
+          cargo build --locked --manifest-path crates/sprintr-otap/Cargo.toml \
+            --features "$OTAP_TEST_FEATURES" --bin sprintr-serve --example recording
+          bin="${CARGO_TARGET_DIR:-$PWD/crates/sprintr-otap/target}/debug"
+          export PATH="${CARGO_TARGET_DIR:-$PWD/target}/debug:$bin:$PATH"
+          "$bin/examples/recording" --locks "$RUNNER_TEMP/locks"
+          sprintr query --json "$RUNNER_TEMP/locks" \
+            "SELECT count(*) AS n FROM links WHERE role='recording.released' AND resolved" |
+            jq -e '.n == 1'
