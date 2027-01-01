@@ -7,7 +7,7 @@ mod manifest;
 #[cfg(all(test, feature = "recording"))]
 mod tests;
 
-use super::{IndexMode, Input, Recording, err};
+use super::{IndexMode, Input, Recording, err, private_dir};
 use manifest::Entry;
 use std::{
     collections::BTreeMap,
@@ -18,16 +18,6 @@ use std::{
 };
 
 const WORKSHEET: &str = include_str!("../../../../../.github/skills/sprintr-debug/facts.sql");
-
-fn private_dir(parent: &Path) -> io::Result<tempfile::TempDir> {
-    let mut builder = tempfile::Builder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        builder.permissions(fs::Permissions::from_mode(0o700));
-    }
-    builder.tempdir_in(parent)
-}
 
 pub(crate) async fn export(
     jobs: Vec<Input>,
@@ -141,8 +131,7 @@ async fn export_group(
         name: "suite".into(),
         root: parts.path().canonicalize()?,
     };
-    let db = Recording::new(vec![input], Some(scratch), budget)?;
-    db.index(IndexMode::Suite).await?;
+    let db = Recording::indexed(vec![input], Some(scratch), budget, IndexMode::Suite).await?;
     let stats = db
         .rows(
             "SELECT r.source_name,r.guid,count(*) AS n,count(s.origin) AS defined

@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Browse a finished OTAP recording or export facts from a recorded suite.
+//! Browse, query or export Sprintr OTAP recordings.
 
 mod entity_graph;
 mod pivots;
 mod queries;
 mod recording;
 mod span_query;
+mod sql;
 mod symbols;
 mod trace_map;
 
@@ -27,15 +28,15 @@ use tokio::{net::TcpListener, sync::Semaphore};
 
 #[derive(Parser)]
 struct Options {
-    /// Recording directory containing logs, log_attrs, resource_attrs and scope_attrs.
+    /// OTAP recording directory (SQL also discovers recordings below a directory).
     #[arg(required_unless_present_any = ["input", "suite"], conflicts_with_all = ["input", "suite"])]
     parquet: Option<PathBuf>,
     /// Named recording directory; repeat to compare recordings.
     #[arg(long, value_name = "NAME=DIRECTORY")]
     input: Vec<Input>,
-    /// DataFusion query memory pool in MiB (not an RSS limit).
-    #[arg(long, default_value_t = 128)]
-    memory_mib: usize,
+    /// DataFusion query pool in MiB (512 for SQL, 128 otherwise; not an RSS limit).
+    #[arg(long)]
+    memory_mib: Option<usize>,
     /// Existing directory for temporary Parquet indexes and query spill.
     #[arg(long)]
     scratch: Option<PathBuf>,
@@ -64,6 +65,17 @@ struct Options {
     /// Require the same executions as an earlier inventory of these inputs.
     #[arg(long, requires = "suite", value_name = "INVENTORY.jsonl")]
     expect: Option<PathBuf>,
+    /// Query a snapshot of Sprintr OTAP Parquet without starting HTTP.
+    #[arg(long, group = "sql", requires = "parquet", allow_hyphen_values = true,
+        conflicts_with_all = ["input", "suite", "export_spans", "symbols", "port"])]
+    query: Option<String>,
+    /// Read semicolon-terminated SQL from stdin.
+    #[arg(long, group = "sql", requires = "parquet",
+        conflicts_with_all = ["input", "suite", "export_spans", "symbols", "port"])]
+    shell: bool,
+    /// Stream SQL results as JSON Lines.
+    #[arg(long, requires = "sql")]
+    json: bool,
 }
 
 #[derive(Clone)]
@@ -160,13 +172,43 @@ async fn record_stack(State(app): State<App>, Query(q): Query<entity_graph::Stac
 }
 
 #[tokio::main]
-async fn main() -> io::Result<()> {
-    let o = Options::parse();
+async fn main() -> std::process::ExitCode {
+    match run_reader(Options::parse()).await {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("sprintr-serve: {e}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run_reader(o: Options) -> io::Result<()> {
     let budget = o
         .memory_mib
+        .unwrap_or(if o.query.is_some() || o.shell {
+            512
+        } else {
+            128
+        })
         .checked_mul(1 << 20)
         .filter(|n| *n > 0)
         .ok_or_else(|| io::Error::other("invalid memory budget"))?;
+    if o.query.is_some() || o.shell {
+        return match sql::run(
+            o.parquet
+                .as_deref()
+                .ok_or_else(|| io::Error::other("SQL requires a directory"))?,
+            o.scratch.as_deref(),
+            budget,
+            o.query,
+            o.json,
+        )
+        .await
+        {
+            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+            result => result,
+        };
+    }
     if let Some(out) = o.export_facts {
         return recording::suite::export(
             o.suite,

@@ -10,7 +10,7 @@ publish = false
 [workspace]
 
 [features]
-browser = ["dep:axum", "dep:datafusion", "dep:tokio", "dep:serde", "dep:serde_json", "dep:serde_cbor", "dep:tempfile", "dep:clap", "dep:arrow-json", "dep:hex", "dep:addr2line", "dep:object", "dep:blake3", "dep:walkdir"]
+browser = ["dep:axum", "dep:datafusion", "dep:tokio", "dep:serde", "dep:serde_json", "dep:serde_cbor", "dep:tempfile", "dep:clap", "dep:arrow-json", "dep:hex", "dep:addr2line", "dep:object", "dep:blake3", "dep:walkdir", "dep:async-trait", "dep:tokio-stream"]
 recording = ["dep:otel-arrow-dfe-core-nodes", "dep:arrow", "dep:event-listener", "dep:flume", "dep:object_store", "dep:tokio"]
 recording-bench = ["recording", "sprintr-prototype/recording-bench"]
 send = ["dep:tokio", "dep:tokio-stream"]
@@ -47,6 +47,7 @@ path = "src/browser/main.rs"
 required-features = ["browser"]
 
 [dependencies]
+async-trait = { version = "0.1", optional = true }
 blake3 = { version = "1.8", optional = true }
 walkdir = { version = "2.5", optional = true }
 addr2line = { version = "0.25", optional = true, default-features = false, features = ["loader", "rustc-demangle", "cpp_demangle"] }

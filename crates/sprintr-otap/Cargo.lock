@@ -4552,6 +4552,7 @@ dependencies = [
  "arrow",
  "arrow-ipc",
  "arrow-json",
+ "async-trait",
  "axum",
  "blake3",
  "clap",
