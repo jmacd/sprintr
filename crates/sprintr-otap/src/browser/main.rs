@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Loopback browser for a finished, partitioned sprintr OTAP logs recording.
+//! Browse, query or export Sprintr OTAP recordings.
 
 mod entity_graph;
 mod pivots;
 mod queries;
 mod recording;
 mod span_query;
+mod sql;
 mod symbols;
 mod trace_map;
 
@@ -27,15 +28,15 @@ use tokio::{net::TcpListener, sync::Semaphore};
 
 #[derive(Parser)]
 struct Options {
-    /// Recording directory containing logs, log_attrs, resource_attrs and scope_attrs.
-    #[arg(required_unless_present = "input", conflicts_with = "input")]
+    /// OTAP recording directory (SQL also discovers recordings below a directory).
+    #[arg(required_unless_present_any = ["input", "suite"], conflicts_with_all = ["input", "suite"])]
     parquet: Option<PathBuf>,
     /// Named recording directory; repeat to compare recordings.
     #[arg(long, value_name = "NAME=DIRECTORY")]
     input: Vec<Input>,
-    /// DataFusion query memory pool in MiB (not an RSS limit).
-    #[arg(long, default_value_t = 128)]
-    memory_mib: usize,
+    /// DataFusion query pool in MiB (512 for SQL, 128 otherwise; not an RSS limit).
+    #[arg(long)]
+    memory_mib: Option<usize>,
     /// Existing directory for temporary Parquet indexes and query spill.
     #[arg(long)]
     scratch: Option<PathBuf>,
@@ -48,6 +49,33 @@ struct Options {
     /// Write reconstructed spans to a new Parquet file instead of serving HTTP.
     #[arg(long, value_name = "NEW_FILE")]
     export_spans: Option<PathBuf>,
+    /// Discover Watertown manifests recursively. Repeat for distinct jobs in one run.
+    #[arg(long, value_name = "JOB=DIRECTORY", requires = "export_facts",
+          conflicts_with_all = ["input", "export_spans", "symbols", "port"])]
+    suite: Vec<Input>,
+    /// Validate the suite, export a private Parquet dataset and exit without serving.
+    #[arg(long, value_name = "NEW_DIRECTORY", requires = "suite")]
+    export_facts: Option<PathBuf>,
+    /// Source revision of the recorded program, not the reader.
+    #[arg(long, requires = "suite")]
+    revision: Option<String>,
+    /// CI run attempt for all supplied jobs.
+    #[arg(long, requires = "suite")]
+    attempt: Option<std::num::NonZeroU32>,
+    /// Require the same executions as an earlier inventory of these inputs.
+    #[arg(long, requires = "suite", value_name = "INVENTORY.jsonl")]
+    expect: Option<PathBuf>,
+    /// Query a snapshot of Sprintr OTAP Parquet without starting HTTP.
+    #[arg(long, group = "sql", requires = "parquet", allow_hyphen_values = true,
+        conflicts_with_all = ["input", "suite", "export_spans", "symbols", "port"])]
+    query: Option<String>,
+    /// Read semicolon-terminated SQL from stdin.
+    #[arg(long, group = "sql", requires = "parquet",
+        conflicts_with_all = ["input", "suite", "export_spans", "symbols", "port"])]
+    shell: bool,
+    /// Stream SQL results as JSON Lines.
+    #[arg(long, requires = "sql")]
+    json: bool,
 }
 
 #[derive(Clone)]
@@ -144,13 +172,55 @@ async fn record_stack(State(app): State<App>, Query(q): Query<entity_graph::Stac
 }
 
 #[tokio::main]
-async fn main() -> io::Result<()> {
-    let o = Options::parse();
+async fn main() -> std::process::ExitCode {
+    match run_reader(Options::parse()).await {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("sprintr-serve: {e}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run_reader(o: Options) -> io::Result<()> {
     let budget = o
         .memory_mib
+        .unwrap_or(if o.query.is_some() || o.shell {
+            512
+        } else {
+            128
+        })
         .checked_mul(1 << 20)
         .filter(|n| *n > 0)
         .ok_or_else(|| io::Error::other("invalid memory budget"))?;
+    if o.query.is_some() || o.shell {
+        return match sql::run(
+            o.parquet
+                .as_deref()
+                .ok_or_else(|| io::Error::other("SQL requires a directory"))?,
+            o.scratch.as_deref(),
+            budget,
+            o.query,
+            o.json,
+        )
+        .await
+        {
+            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+            result => result,
+        };
+    }
+    if let Some(out) = o.export_facts {
+        return recording::suite::export(
+            o.suite,
+            &out,
+            o.revision,
+            o.attempt,
+            o.expect.as_deref(),
+            o.scratch.as_deref(),
+            budget,
+        )
+        .await;
+    }
     let mut db = match o.parquet {
         Some(root) => Recording::open(&root, o.scratch.as_deref(), budget).await?,
         None => Recording::open_inputs(o.input, o.scratch.as_deref(), budget).await?,

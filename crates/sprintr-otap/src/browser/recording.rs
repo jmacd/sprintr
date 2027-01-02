@@ -22,6 +22,17 @@ use std::{
     sync::Arc,
 };
 
+mod files;
+pub(super) mod query;
+pub(super) mod suite;
+
+#[derive(Clone, Copy, PartialEq)]
+enum IndexMode {
+    Interactive,
+    Suite,
+    Query,
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct Input {
     pub name: String,
@@ -69,6 +80,16 @@ fn err(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
 }
 
+fn private_dir(parent: &Path) -> io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir_in(parent)
+}
+
 impl Recording {
     pub async fn open(root: &Path, scratch: Option<&Path>, budget: usize) -> io::Result<Self> {
         Self::open_inputs(
@@ -100,10 +121,31 @@ impl Recording {
                 .canonicalize()
                 .map_err(|e| err(format!("{}: {e}", input.root.display())))?;
         }
-        let tmp = match scratch {
-            Some(path) => tempfile::tempdir_in(path)?,
-            None => tempfile::tempdir()?,
-        };
+        let mut db = Self::indexed(inputs, scratch, budget, IndexMode::Interactive).await?;
+        let stats = db
+            .rows(
+                "SELECT count(*) AS n,coalesce(min(ts),0) AS first_ns FROM records",
+                vec![],
+            )
+            .await?
+            .pop()
+            .ok_or_else(|| err("missing recording statistics"))?;
+        db.total = stats["n"]
+            .as_i64()
+            .ok_or_else(|| err("missing recording count"))?;
+        db.first_ns = stats["first_ns"]
+            .as_i64()
+            .ok_or_else(|| err("missing recording origin"))?;
+        Ok(db)
+    }
+
+    async fn indexed(
+        inputs: Vec<Input>,
+        scratch: Option<&Path>,
+        budget: usize,
+        mode: IndexMode,
+    ) -> io::Result<Self> {
+        let tmp = private_dir(scratch.unwrap_or(&std::env::temp_dir()))?;
         let env = RuntimeEnvBuilder::new()
             .with_memory_pool(Arc::new(FairSpillPool::new(budget)))
             .with_temp_file_path(tmp.path())
@@ -112,10 +154,29 @@ impl Recording {
         let mut config = SessionConfig::new()
             .with_target_partitions(if budget <= 32 << 20 { 1 } else { 2 })
             .with_batch_size(1024);
+        if mode == IndexMode::Query {
+            // Planning a lookup runs its own query. Build one at a time so
+            // independent sides of a join don't compete for the same pool.
+            config.options_mut().execution.planning_concurrency = 1;
+            // A directory-wide join can exceed the pool even with small individual files.
+            config.options_mut().optimizer.prefer_hash_join = false;
+            // Sorting sparse selections must not pin source pages of unselected strings.
+            config
+                .options_mut()
+                .execution
+                .parquet
+                .schema_force_view_types = false;
+        }
         // The default 10 MiB reservation *per sorter* crowds out the input
         // buffers of a small query pool before the first run can spill.
-        config.options_mut().execution.sort_spill_reservation_bytes =
-            (budget / 32).clamp(128 << 10, 8 << 20);
+        config.options_mut().execution.sort_spill_reservation_bytes = (budget / 32).clamp(
+            128 << 10,
+            if mode == IndexMode::Query {
+                512 << 10
+            } else {
+                8 << 20
+            },
+        );
         config.options_mut().execution.parquet.max_row_group_size = 8192;
         config
             .options_mut()
@@ -170,6 +231,10 @@ impl Recording {
             ("sprintr_source_line", &["source", "line"]),
             ("sprintr_parent", &["parent.span_id"]),
             ("sprintr_tracestate", &["tracestate"]),
+            ("sprintr_relation_kind", &["kind"]),
+            ("sprintr_instrument", &["instrument"]),
+            ("sprintr_temporality", &["temporality"]),
+            ("sprintr_unit", &["unit"]),
         ] {
             let path: Vec<_> = fields
                 .iter()
@@ -244,7 +309,7 @@ impl Recording {
                 Ok(ColumnarValue::Array(Arc::new(out.finish())))
             }),
         ));
-        let mut db = Self {
+        let db = Self {
             ctx,
             inputs,
             symbols: Default::default(),
@@ -252,22 +317,7 @@ impl Recording {
             total: 0,
             first_ns: 0,
         };
-        db.register_inputs().await?;
-        db.index().await?;
-        let stats = db
-            .rows(
-                "SELECT count(*) AS n,coalesce(min(ts),0) AS first_ns FROM records",
-                vec![],
-            )
-            .await?
-            .pop()
-            .ok_or_else(|| err("missing recording statistics"))?;
-        db.total = stats["n"]
-            .as_i64()
-            .ok_or_else(|| err("missing recording count"))?;
-        db.first_ns = stats["first_ns"]
-            .as_i64()
-            .ok_or_else(|| err("missing recording origin"))?;
+        db.index(mode).await?;
         Ok(db)
     }
 
@@ -337,23 +387,28 @@ impl Recording {
 
     // Namespace the physical partition before any join, including resource and
     // scope attribution. Normalize optional Arrow columns separately per root.
-    async fn register_inputs(&self) -> io::Result<()> {
-        for table in ["logs", "log_attrs", "resource_attrs", "scope_attrs"] {
+    async fn register_inputs(&self, mode: IndexMode) -> io::Result<()> {
+        if mode == IndexMode::Query {
+            files::register(&self.ctx, &self.inputs[0].root).await?;
+        }
+        for table in files::TABLES {
             let mut selects = Vec::new();
             for (i, input) in self.inputs.iter().enumerate() {
-                let path = input.root.join(table);
                 let raw = format!("input_{i}_{table}");
-                let opts = ParquetReadOptions::default()
-                    .table_partition_cols(vec![("_part_id".into(), DataType::Utf8)]);
-                self.ctx
-                    .register_parquet(
-                        &raw,
-                        path.to_str()
-                            .ok_or_else(|| err("non-UTF8 recording path"))?,
-                        opts,
-                    )
-                    .await
-                    .map_err(|e| err(format!("{}: {e}", path.display())))?;
+                if mode != IndexMode::Query {
+                    let path = input.root.join(table);
+                    let opts = ParquetReadOptions::default()
+                        .table_partition_cols(vec![("_part_id".into(), DataType::Utf8)]);
+                    self.ctx
+                        .register_parquet(
+                            &raw,
+                            path.to_str()
+                                .ok_or_else(|| err("non-UTF8 recording path"))?,
+                            opts,
+                        )
+                        .await
+                        .map_err(|e| err(format!("{}: {e}", path.display())))?;
+                }
                 let source = self.ctx.table(&raw).await.map_err(err)?;
                 let optional = |name, ty| {
                     if source.schema().has_column_with_unqualified_name(name) {
@@ -362,14 +417,22 @@ impl Recording {
                         format!("arrow_cast(NULL,'{ty}')")
                     }
                 };
+                let source_name = if mode == IndexMode::Query {
+                    "_source_name".to_owned()
+                } else if mode == IndexMode::Suite {
+                    // The verified staging tree prefixes each physical part with the manifest GUID.
+                    "substr(_part_id,1,32)".to_owned()
+                } else {
+                    format!("'{}'", input.name.replace('\'', "''"))
+                };
                 let columns=match table{
                     "logs"=>format!(
-                        "'{}' AS source_name,cast(id AS BIGINT) AS rid,cast(time_unix_nano AS BIGINT) AS ts,
+                        "{source_name} AS source_name,cast(id AS BIGINT) AS rid,cast(time_unix_nano AS BIGINT) AS ts,
                          cast(get_field(resource,'id') AS BIGINT) AS resource_id,
                          cast(get_field(scope,'id') AS BIGINT) AS scope_id,
                          cast(get_field(scope,'name') AS VARCHAR) AS logger,
                          encode({},'hex') AS trace_id,encode({},'hex') AS span_id,{} AS flags",
-                        input.name.replace('\'',"''"),optional("trace_id","Binary"),optional("span_id","Binary"),optional("flags","Int64")),
+                        optional("trace_id","Binary"),optional("span_id","Binary"),optional("flags","Int64")),
                     // OTAP may omit an all-zero numeric column. Only rows carrying
                     // the corresponding AnyValue tag denote a measured zero.
                     "log_attrs"=>format!(
@@ -395,7 +458,12 @@ impl Recording {
         Ok(())
     }
 
-    async fn index(&self) -> io::Result<()> {
+    async fn index(&self, mode: IndexMode) -> io::Result<()> {
+        self.register_inputs(mode).await?;
+        let relation = async |name: &str, sql: &str| match mode {
+            IndexMode::Query => self.query_relation(name, sql).await,
+            _ => self.materialize(name, sql).await,
+        };
         for (table, key, dim) in [
             ("resource_attrs", "log.guid", "resource"),
             ("scope_attrs", "log.thread", "scope"),
@@ -417,7 +485,7 @@ impl Recording {
                 )));
             }
         }
-        self.materialize("records", "WITH meta AS (
+        relation("records", "WITH meta AS (
               SELECT part,rid,MAX(CASE WHEN key='log.record' THEN intval END) AS seq,
                 MAX(CASE WHEN key='log.statement' THEN intval END) AS stmt,count(*) AS n
               FROM attrs WHERE key IN ('log.record','log.statement') GROUP BY part,rid
@@ -445,7 +513,7 @@ impl Recording {
                 "duplicate logical record address in Parquet; refusing ambiguous links",
             ));
         }
-        self.materialize("definitions", "SELECT r.guid,a.key AS field,r.address AS origin,
+        relation("definitions", "SELECT r.guid,a.key AS field,r.address AS origin,
             CASE WHEN NOT starts_with(a.key,'defs.log.') THEN substr(sprintr_display_name(a.raw),1,128) END AS display_name,
             CASE WHEN starts_with(a.key,'defs.log.statement:') THEN sprintr_format(a.raw) END AS template,
             CASE WHEN starts_with(a.key,'defs.log.statement:') THEN sprintr_kind(a.raw) END AS kind,
@@ -455,15 +523,16 @@ impl Recording {
             CASE WHEN starts_with(a.key,'defs.log.statement:') AND sprintr_target(a.raw) IS NOT NULL
               THEN concat(sprintr_level(a.raw),' ',sprintr_target(a.raw),' (',sprintr_source_file(a.raw),':',sprintr_source_line(a.raw),')') END AS callsite
             FROM attrs a JOIN records r ON a.part=r.part AND a.rid=r.rid WHERE starts_with(a.key,'defs.')").await?;
-        self.materialize("statements", "SELECT guid,field,min(origin) AS origin,min(template) AS template,min(kind) AS kind,min(target) AS target,min(callsite) AS callsite,
+        relation("statements", "SELECT guid,field,min(origin) AS origin,min(template) AS template,min(kind) AS kind,min(target) AS target,min(callsite) AS callsite,
             min(source_file) AS source_file,min(source_line) AS source_line
             FROM definitions WHERE starts_with(field,'defs.log.statement:') GROUP BY guid,field ORDER BY guid,field").await?;
         if !self.rows("SELECT guid,field FROM definitions WHERE starts_with(field,'defs.log.statement:') GROUP BY guid,field
             HAVING count(template)<>count(*) OR min(template)<>max(template) OR count(DISTINCT coalesce(kind,''))>1 LIMIT 1",vec![]).await?.is_empty() {
             return Err(err("invalid or conflicting format for a statement definition"));
         }
-        if self.inputs.len() > 1 {
-            if let Some(bad) = self
+        if mode == IndexMode::Interactive
+            && self.inputs.len() > 1
+            && let Some(bad) = self
                 .rows(
                     "SELECT key FROM attrs WHERE starts_with(key,'defs.log.relation:')
                  GROUP BY key HAVING count(DISTINCT sprintr_relation_shape(raw))>1 LIMIT 1",
@@ -471,22 +540,23 @@ impl Recording {
                 )
                 .await?
                 .first()
-            {
-                return Err(err(format!(
-                    "incompatible recording schemas for {}",
-                    bad["key"]
-                )));
-            }
-            if let Some(bad)=self.rows(
+        {
+            return Err(err(format!(
+                "incompatible recording schemas for {}",
+                bad["key"]
+            )));
+        }
+        if (mode != IndexMode::Interactive || self.inputs.len() > 1)
+            && let Some(bad) = self.rows(
                 "SELECT r.guid,a.key FROM attrs a JOIN records r ON r.part=a.part AND r.rid=a.rid
-                 WHERE starts_with(a.key,'defs.log.statement:') GROUP BY r.guid,a.key
-                 HAVING count(DISTINCT a.raw)>1 LIMIT 1",vec![]).await?.first(){
-                return Err(err(format!("conflicting statement {} for execution {}",bad["key"],bad["guid"])));
-            }
+                 WHERE starts_with(a.key,'defs.log.statement:') OR starts_with(a.key,'defs.log.relation:')
+                 GROUP BY r.guid,a.key HAVING count(DISTINCT a.raw)>1 LIMIT 1",vec![]).await?.first()
+        {
+            return Err(err(format!("conflicting definition {} for execution {}",bad["key"],bad["guid"])));
         }
         // Release sparse source batches before joining and sorting their links.
         // A small live payload can otherwise retain buffers from hundreds of files.
-        self.materialize(
+        relation(
             "ref_rows",
             "SELECT *,sprintr_entity_field(target) AS definition FROM (
                 SELECT part,rid,key AS field,sprintr_ref(raw) AS target FROM attrs WHERE
@@ -494,33 +564,37 @@ impl Recording {
             ) targets",
         )
         .await?;
-        self.materialize(
-            "refs",
-            "SELECT r.address AS source,x.field,x.target,x.definition,d.display_name,
+        if mode != IndexMode::Query {
+            self.materialize(
+                "refs",
+                "SELECT r.address AS source,x.field,x.target,x.definition,d.display_name,
                 CASE WHEN x.definition IS NULL THEN x.target ELSE d.origin END AS target_record
               FROM ref_rows x JOIN records r ON x.part=r.part AND x.rid=r.rid
               LEFT JOIN definitions d
                 ON d.origin=split_part(x.target,'/defs/',1) AND d.field=x.definition
               ORDER BY x.target,r.address",
-        )
-        .await?;
-        self.ctx.deregister_table("ref_rows").map_err(err)?;
-        std::fs::remove_file(self._scratch.path().join("ref_rows.parquet"))?;
-        self.materialize("span_events", "SELECT r.part,r.rid,r.ts,r.address,r.trace_id,r.span_id,r.flags,s.kind,s.template FROM records r JOIN statements s
+            )
+            .await?;
+            self.ctx.deregister_table("ref_rows").map_err(err)?;
+            std::fs::remove_file(self._scratch.path().join("ref_rows.parquet"))?;
+        }
+        relation("span_events", "SELECT r.part,r.rid,r.ts,r.address,r.trace_id,r.span_id,r.flags,s.kind,s.template FROM records r JOIN statements s
             ON r.guid=s.guid AND s.field=concat('defs.log.statement:',cast(r.stmt AS VARCHAR))
             WHERE s.kind IN ('SPAN_START','SPAN_END')").await?;
-        if !self.rows("SELECT address FROM span_events WHERE trace_id IS NULL OR length(trace_id)<>32 OR trace_id=repeat('0',32)
-               OR span_id IS NULL OR length(span_id)<>16 OR span_id=repeat('0',16) LIMIT 1", vec![]).await?.is_empty() {
-            return Err(err("span lifecycle record has missing or invalid native IDs"));
+        if mode != IndexMode::Query {
+            self.validate_spans().await?;
         }
-        if !self.rows(r#"SELECT s.address FROM span_events s LEFT JOIN definitions d
-              ON d.origin=s.address AND d.field=concat('defs.span:[["',s.trace_id,'"],["',s.span_id,'"]]')
-              WHERE s.kind='SPAN_START' AND d.origin IS NULL LIMIT 1"#,vec![]).await?.is_empty() {
-            return Err(err("native span start IDs do not match its recorded entity definition"));
-        }
-        self.materialize("span_intervals", include_str!("span_intervals.sql"))
+        relation("span_intervals", include_str!("span_intervals.sql")).await?;
+        if mode == IndexMode::Query {
+            relation("span_starts", include_str!("span_starts.sql")).await?;
+        } else {
+            self.ddl(concat!(
+                "CREATE VIEW span_starts AS ",
+                include_str!("span_starts.sql")
+            ))
             .await?;
-        self.materialize(
+        }
+        relation(
             "bindings",
             r#"SELECT DISTINCT guid,field,get_field(b,'name') AS name,
             get_field(b,'slot') AS slot,get_field(b,'literal') AS literal,get_field(b,'arg_label') AS arg_label FROM (
@@ -529,16 +603,48 @@ impl Recording {
                 WHERE starts_with(a.key,'defs.log.statement:')) t"#,
         )
         .await?;
-        self.materialize("attr_occurrences", include_str!("attribute_values.sql"))
-            .await?;
-        self.materialize(
-            "declarations",
+        relation("attr_occurrences", include_str!("attribute_values.sql")).await?;
+        let extra = if mode == IndexMode::Query {
+            ",sprintr_relation_kind(a.raw) AS relation_kind,sprintr_unit(a.raw) AS unit,
+             sprintr_instrument(a.raw) AS instrument,sprintr_temporality(a.raw) AS temporality"
+        } else {
+            ""
+        };
+        relation("declarations", &format!(
             "SELECT DISTINCT r.guid,substr(a.key,length('defs.log.relation:')+1) AS name,
-                    sprintr_json(a.raw) AS declaration,sprintr_entity_type(a.raw) AS entity_type
+                    sprintr_json(a.raw) AS declaration,sprintr_entity_type(a.raw) AS entity_type{extra}
              FROM attrs a JOIN records r ON a.part=r.part AND a.rid=r.rid
-             WHERE starts_with(a.key,'defs.log.relation:')",
-        )
-        .await?;
+             WHERE starts_with(a.key,'defs.log.relation:')")).await?;
+        if mode == IndexMode::Query {
+            return self.query_views().await;
+        }
+        self.index_browser(mode).await
+    }
+
+    async fn validate_spans(&self) -> io::Result<()> {
+        if !self.rows("SELECT address FROM span_events WHERE trace_id IS NULL OR length(trace_id)<>32 OR trace_id=repeat('0',32)
+               OR span_id IS NULL OR length(span_id)<>16 OR span_id=repeat('0',16) LIMIT 1", vec![]).await?.is_empty() {
+            return Err(err("span lifecycle record has missing or invalid native IDs"));
+        }
+        if !self
+            .rows(
+                r#"SELECT s.address FROM span_events s LEFT ANTI JOIN attrs d
+              ON d.part=s.part AND d.rid=s.rid AND starts_with(d.key,'defs.span:')
+              AND d.key=concat('defs.span:[["',s.trace_id,'"],["',s.span_id,'"]]')
+              WHERE s.kind='SPAN_START' LIMIT 1"#,
+                vec![],
+            )
+            .await?
+            .is_empty()
+        {
+            return Err(err(
+                "native span start IDs do not match its recorded entity definition",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn index_browser(&self, mode: IndexMode) -> io::Result<()> {
         // A bare exception, like a bare record, can occupy an unbound slot.
         if let Some(bad) = self.rows(
             "SELECT x.source,x.field FROM refs x JOIN records r ON r.address=x.source
@@ -555,17 +661,24 @@ impl Recording {
             return Err(err(format!("reference at {} {} does not match its declared role",
                 bad["source"],bad["field"])));
         }
-        self.materialize("span_attributes", include_str!("span_attributes.sql"))
-            .await?;
-        // Assign equal long values a single exact token in a spillable sort.
-        // Interactive aggregates need only the short token, never the bulk text.
-        self.materialize("attribute_values", "SELECT address,name,slot_owner,arg_label,field,ty,
+        if mode == IndexMode::Suite {
+            // Keep exact long values for comparisons across independently indexed groups.
+            self.materialize("attribute_values", "SELECT address,name,slot_owner,arg_label,field,ty,
+                concat(CASE ty WHEN 1 THEN 's:' WHEN 2 THEN 'i:' WHEN 3 THEN 'f:' ELSE 'r:' END,val) AS value,
+                substr(val,1,128) AS label,length(val)>128 AS shortened FROM attr_occurrences").await?;
+        } else {
+            self.materialize("span_attributes", include_str!("span_attributes.sql"))
+                .await?;
+            // Assign equal long values a single exact token in a spillable sort.
+            // Interactive aggregates need only the short token, never the bulk text.
+            self.materialize("attribute_values", "SELECT address,name,slot_owner,arg_label,field,ty,
             concat(CASE ty WHEN 1 THEN 's:' WHEN 2 THEN 'i:' WHEN 3 THEN 'f:' ELSE 'r:' END,val) AS value,
             substr(val,1,128) AS label,length(val)>128 AS shortened
             FROM attr_occurrences WHERE length(val)<=256
             UNION ALL
             SELECT address,name,slot_owner,arg_label,field,ty,concat('at:',min(occurrence) OVER (PARTITION BY slot_owner,name,ty,val)) AS value,
             substr(val,1,128) AS label,true AS shortened FROM attr_occurrences WHERE length(val)>256").await?;
+        }
         self.ctx.deregister_table("attr_occurrences").map_err(err)?;
         std::fs::remove_file(self._scratch.path().join("attr_occurrences.parquet"))?;
         self.ddl(include_str!("otel_spans.sql")).await?;
@@ -576,6 +689,9 @@ impl Recording {
                 encode(arrow_cast(s.parent_span_id,'Binary'),'hex') AS parent,
                 substr(s.name,1,512) AS name,s.start_time_unix_nano AS t0,s.end_time_unix_nano AS t1,
                 s.duration_ns,s.start_record,s.end_record,s.starts,s.ends FROM otel_spans s").await?;
+        if mode == IndexMode::Suite {
+            return Ok(());
+        }
         self.materialize(
             "global_types",
             "WITH declarations AS (

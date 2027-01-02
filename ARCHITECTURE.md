@@ -16,8 +16,9 @@ cases. If the evidence cannot decide, identify the missing observation
 and suggest where to record it.
 
 The [Watertown case study](#watertown-diagnostic-coverage) shows how one
-such investigation changed the instrumentation. The next implementation
-priority is [batch investigation of finished recordings](#batch-investigation-of-finished-recordings).
+such investigation changed the instrumentation. The native reader supports
+[SQL over recorded streams](#sql-over-recorded-streams) and
+[batch investigation of finished recordings](#batch-investigation-of-finished-recordings).
 The longer-term goal is to
 [compile a query into a live diagnostic](#a-diagnostic-port-from-a-query)
 that a person and an agent can explore in the same way.
@@ -738,6 +739,39 @@ cases](crates/sprintr-otap/src/recording/pipeline/tests.rs) alternate
 producers and check both file count and the recovered thread and sequence
 of each event. A small file count alone would miss the attribution bug.
 
+### SQL over recorded streams
+
+[`sprintr query` and `sprintr shell`](README.md#sql-over-recordings)
+give DataFusion a directory to read. The writer can push batches through
+DFE; the reader pulls from closed Parquet files. There are three layers:
+
+1. **OTAP partitions.** The [file provider](crates/sprintr-otap/src/browser/recording/files.rs)
+   discovers `logs`, `log_attrs`, `resource_attrs` and `scope_attrs`.
+   It assigns each `(relative directory, _part_id)` a distinct physical
+   partition so independently allocated row IDs can safely repeat.
+2. **Stream history.** Resource `log.guid` identifies an execution, scope
+   `log.thread` identifies a producer thread, and `log.record` orders its
+   records. A file may carry several threads. One thread may span files.
+   Statements and relation declarations belong to the execution. A
+   reference names an exact record and, for an entity, its definition key.
+3. **[Logical views](crates/sprintr-otap/src/browser/recording/query.rs).**
+   SQL selects events, fields, measurements, entities, links, exceptions
+   and spans. A predicate on a later event leaves its earlier definitions
+   available. A missing link target stays visible with `resolved=false`.
+   Span endpoints pair by trace and span IDs across the snapshot.
+
+Opening the directory checks record identity and statement consistency.
+The reader shares temporary Parquet lookups within the snapshot and
+builds span lookups only when needed. `.refresh` replaces the file list
+and lookups together. A failed interactive refresh keeps the previous
+snapshot. Files already in that snapshot must stay immutable.
+
+The direct reader counted 2,459 streams, 2,885,519 events and 99 exception
+occurrences in the merged Watertown recordings. In fixture 044 it recovered
+eight successful `pond` spans and one failure. A full-directory span
+aggregation exceeded a 512 MiB pool during development. The SQL default
+is a starting point, not a demonstrated memory requirement for that join.
+
 ### Native Parquet browser
 
 For finished large recordings, native DataFusion opens the four OTAP log
@@ -1189,31 +1223,35 @@ tracks the separate Watershop and Selfmon rollout.
 
 ### Batch investigation of finished recordings
 
-**Proposed next implementation, before live diagnostics.** Start with a
-suite directory and a question such as "Which writes lack a terminal
-record?" Return the population examined, the matching attempts and the
-addresses needed to open each one in the [native reader](#native-parquet-browser).
-The investigation above needed custom Python, PyArrow and CBOR decoding.
-The existing reader already accepts [multiple named inputs](README.md#otap-parquet);
-reuse its joins and decoding rather than building a second reader.
+**Development branch, 2026-12-31 UTC.** The original investigation used
+custom Python, PyArrow and CBOR decoding. The [offline export](README.md#investigate-a-suite-offline)
+now uses the [native reader](#native-parquet-browser) to answer the same
+questions without a server. The [Watertown adapter](crates/sprintr-otap/src/browser/recording/suite/manifest.rs)
+discovers manifests and verifies file membership, sizes and digests.
+The inventory keeps each execution's GUID, job, fixture, profile and
+relative path, plus revision and CI attempt when supplied.
 
-1. Inventory the inputs. Keep revision, job, fixture, attempt, capture
-   profile and execution GUID with the manifest. Report missing, partial,
-   duplicate or inconsistent inputs separately. Check file digests and
-   event counts where supplied. A failed command can have a complete log.
-2. Make the [facts](.github/skills/sprintr-debug/facts.sql) queryable
-   without running a web server. Process recordings under a memory budget
-   with private scratch space. Preserve typed slots, unresolved references
-   and original record addresses across inputs. Keep application-specific
-   fields and manifest conventions in the recipes and input adapters.
-3. Compare like populations across revisions. Show additions and omissions,
-   distinguish repeated jobs from distinct cases, and let a reader go from
-   an aggregate to the exact evidence and source revision behind it.
+The reader processes whole executions in groups under the DataFusion
+query memory budget. Staging prefixes each physical partition with the
+expected GUID. The reader checks it against the GUID decoded from the
+resource and compares the event count with the manifest. It publishes
+the directory only after every group passes. A failed command can have
+a complete recording.
 
-For acceptance, reproduce the counts above and the two separate attempts
-in 044. Withhold one recording and require the report to identify the gap
-against the inventory rather than count the missing effect as zero. Use
-the same closed inputs as a reference for later live queries.
+The [export worksheet](crates/sprintr-otap/src/browser/recording/suite.sql)
+resolves references and pairs span endpoints across groups before
+exposing the same [facts](.github/skills/sprintr-debug/facts.sql) as the
+interactive reader. Original record addresses lead back to each input.
+Use [population comparisons](.github/skills/sprintr-debug/queries.md#compare-suite-populations)
+to distinguish changes in the work from changes in the jobs that ran.
+
+On the merged Watertown recordings above, the export recovered 2,459
+executions, 2,885,519 events and 789,296 paired spans. All 77 failed
+commands had resolved exception chains. The two writes in 044 retained
+their separate attempt IDs and outcomes. Withholding the rejected copy
+from an 80-recording selection and supplying its previous inventory
+identified the missing GUID and prevented publication. Without an
+independent inventory a wholly absent recording cannot be detected.
 
 ### Graph navigation
 
